@@ -139,7 +139,13 @@ def solve(
     # Get matrix properties
     is_sym = self.is_symmetric().all().item() if self.is_batched else self.is_symmetric().item()
     is_pd = self.is_positive_definite().all().item() if self.is_batched else self.is_positive_definite().item()
-    is_spd = is_sym and is_pd
+    # Positive definiteness is a property of Hermitian matrices, and the
+    # Gershgorin test reads only the real part of the diagonal. A complex
+    # matrix with A == A^T is Hermitian only if its entries are real, so it
+    # must not be sent down a Cholesky / CG path as "SPD": a complex symmetric,
+    # diagonally dominant matrix was solved with Cholesky as if Hermitian and
+    # gave a wrong solution. LDL^T (symmetric) and LU stay correct for it.
+    is_spd = is_sym and is_pd and not self.values.is_complex()
 
     from ..linear_solve import spsolve
 
@@ -259,7 +265,8 @@ def solve_batch(
                        self.row_indices, self.col_indices, (M, N))
     is_sym = temp.is_symmetric().item()
     is_pd = temp.is_positive_definite().item()
-    is_spd = is_sym and is_pd
+    # see solve(): no Cholesky / CG path for complex symmetric matrices
+    is_spd = is_sym and is_pd and not temp.values.is_complex()
     
     if values.dim() > 1:
         batch_shape = values.shape[:-1]

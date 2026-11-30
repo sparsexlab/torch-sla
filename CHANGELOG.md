@@ -5,6 +5,30 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **cuDSS did not run with nvmath-python 1.0.** `nvmath.bindings.cudss.matrix_create_csr`
+  gained an `offset_type` argument; the backend passed the earlier twelve
+  arguments and every solve on CUDA, the default one included, raised
+  `TypeError: matrix_create_csr() takes exactly 13 positional arguments (12 given)`.
+  The backend now calls the binding in the form it accepts (both the earlier
+  and the new one).
+- **Wrong gradients through cuDSS for complex symmetric matrices.** The adjoint
+  system is `A^H`; for matrices typed `symmetric` (and for `method="ldlt"`) the
+  backward pass reused `A`, which is `A^H` only for real or Hermitian matrices.
+  A complex symmetric matrix that is not Hermitian (a time-harmonic wave
+  operator with absorbing terms, for instance) got a gradient that did not
+  match finite differences or the SciPy backend. The adjoint now uses the
+  conjugated values. Real matrices are unaffected.
+- **Complex symmetric matrices were solved as if positive definite.** `solve`
+  and `solve_batch` derived "SPD" from `A == A^T` and a Gershgorin test on the
+  real part of the diagonal. A complex symmetric, diagonally dominant matrix
+  passed both, was sent to Cholesky on cuDSS, which factorises it as a
+  Hermitian matrix, and the solution of another system came back without an
+  error. Complex matrices no longer take the SPD shortcut: symmetric ones use
+  `LDL^T`, the others `LU`. (A complex-typed matrix with real entries that is
+  positive definite now also uses `LDL^T`; the result is the same.)
+
 ## [0.4.0] - 2026-10-19
 
 Minor release: one new solver, no changes to existing behaviour.
