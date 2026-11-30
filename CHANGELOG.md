@@ -5,8 +5,21 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
+Patch release. Every entry is a fix, and three of them silently produced wrong
+numbers rather than failing: gradients of `eigsh` and of cuDSS solves with
+complex matrices, and solves of complex symmetric matrices on CUDA.
+
 ### Fixed
 
+- **Wrong `eigsh` gradients for complex Hermitian matrices.** The eigenvalues
+  were right, but the gradient with respect to the matrix values was the
+  complex conjugate of the one PyTorch's convention asks for, so derivatives
+  with respect to imaginary off-diagonal couplings had the wrong sign. The
+  backward pass now returns `v[row] * conj(v[col])`. Real symmetric matrices
+  are unaffected, and eigenvector differentiation is unchanged
+  ([#68](https://github.com/sparsexlab/torch-sla/issues/68)).
 - **cuDSS did not run with nvmath-python 1.0.** `nvmath.bindings.cudss.matrix_create_csr`
   gained an `offset_type` argument; the backend passed the earlier twelve
   arguments and every solve on CUDA, the default one included, raised
