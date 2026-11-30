@@ -241,13 +241,19 @@ class SparseLinearSolveCuDSS(Function):
         matrix_type = ctx.matrix_type
 
         # Adjoint of Ax=b solves A^H gradb = gradu (conjugate transpose).
-        # For real dtypes .conj() is a no-op; for complex it is required for
-        # a correct Wirtinger gradient. For Hermitian (hpd) A^H = A, so the
-        # untransposed solve with the original values is already A^H.
+        # For real dtypes the conjugation is a no-op; for complex it is required
+        # for a correct Wirtinger gradient. For Hermitian types (spd, hpd)
+        # A^H = A, so the untransposed solve with the original values is
+        # already A^H. A symmetric matrix has A^T = A, hence A^H = conj(A):
+        # the same pattern and type with conjugated values. (A complex
+        # symmetric matrix that is not Hermitian, e.g. a time-harmonic wave
+        # operator with absorbing terms, solved here with its own values gave
+        # a wrong gradient.)
         if matrix_type in ['symmetric', 'spd', 'hpd']:
             indices = torch.stack([row, col], 0)
+            adj_val = torch.conj_physical(val) if matrix_type == 'symmetric' else val
             gradb = _adjoint_solve(
-                lambda rhs: cudss.solve(indices, val, m, n, rhs, matrix_type, "default"),
+                lambda rhs: cudss.solve(indices, adj_val, m, n, rhs, matrix_type, "default"),
                 gradu)
         else:
             indices_T = torch.stack([col, row], 0)
@@ -333,11 +339,13 @@ class SparseLinearSolveCuDSSLDLT(Function):
         cudss = get_cudss_module()
         val, row, col, u = ctx.saved_tensors
         m, n = ctx.A_shape
-        # LDLT symmetric/Hermitian: A^H = A for the Hermitian case, so the
-        # untransposed solve is the adjoint. .conj() no-op for real dtypes.
+        # LDL^T is for symmetric matrices (A^T = A), real or complex. The
+        # adjoint system is A^H = conj(A): the same pattern with conjugated
+        # values, again symmetric. The conjugation is a no-op for real dtypes.
         indices = torch.stack([row, col], 0)
+        adj_val = torch.conj_physical(val)
         gradb = _adjoint_solve(
-            lambda rhs: cudss.ldlt(indices, val, m, n, rhs), gradu)
+            lambda rhs: cudss.ldlt(indices, adj_val, m, n, rhs), gradu)
         gradval = -gradb[row] * u[col].conj()
         if gradval.dim() == 2:
             gradval = gradval.sum(-1)

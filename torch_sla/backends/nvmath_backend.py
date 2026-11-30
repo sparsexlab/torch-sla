@@ -68,6 +68,40 @@ def _load_cudss():
     return _cudss
 
 
+# Whether ``cudss.matrix_create_csr`` takes the type of the row offsets as an
+# argument of its own (``offset_type``, nvmath-python >= 1.0) or one integer
+# type for offsets and column indices (earlier releases). Decided at the first
+# call; ``None`` until then.
+_csr_takes_offset_type = None
+
+
+def _create_csr(cudss, m, n, nnz, crow, ccol, cval, value_type, mtype, mview):
+    """``cudss.matrix_create_csr`` for int32 CSR arrays, across nvmath releases.
+
+    nvmath-python 1.0 inserted ``offset_type`` before ``index_type`` (cuDSS
+    can take 64-bit row offsets); calling it with the earlier twelve
+    arguments raises ``TypeError: matrix_create_csr() takes exactly 13
+    positional arguments (12 given)``. The newer form is tried first and the
+    outcome is remembered, so only the first call can pay for a failed
+    attempt (an argument-count ``TypeError`` is raised before cuDSS is
+    entered and has no side effect).
+    """
+    global _csr_takes_offset_type
+    head = (m, n, nnz, crow.data_ptr(), 0, ccol.data_ptr(), cval.data_ptr())
+    tail = (value_type, mtype, mview, cudss.IndexBase.ZERO.value)
+    if _csr_takes_offset_type is not False:
+        try:
+            desc = cudss.matrix_create_csr(*head, CUDA_R_32I, CUDA_R_32I, *tail)
+        except TypeError:
+            if _csr_takes_offset_type:      # that form has worked before: a real error
+                raise
+            _csr_takes_offset_type = False
+        else:
+            _csr_takes_offset_type = True
+            return desc
+    return cudss.matrix_create_csr(*head, CUDA_R_32I, *tail)
+
+
 # ============================================================================
 # Auto matrix-type detection
 # ============================================================================
@@ -166,12 +200,7 @@ def nvmath_solve(val, row, col, shape, b, matrix_type="general"):
     try:
         cudss.set_stream(handle, torch.cuda.current_stream().cuda_stream)
 
-        A_desc = cudss.matrix_create_csr(
-            m, n, nnz,
-            crow.data_ptr(), 0, ccol.data_ptr(), cval.data_ptr(),
-            CUDA_R_32I, value_type,
-            mtype, mview, cudss.IndexBase.ZERO.value
-        )
+        A_desc = _create_csr(cudss, m, n, nnz, crow, ccol, cval, value_type, mtype, mview)
         b_desc = cudss.matrix_create_dn(
             m, nrhs, m, b_col.data_ptr(), value_type, cudss.Layout.COL_MAJOR.value
         )
@@ -264,12 +293,7 @@ def nvmath_factor_solve_many(val, row, col, shape, build_rhs,
     try:
         cudss.set_stream(handle, torch.cuda.current_stream().cuda_stream)
 
-        A_desc = cudss.matrix_create_csr(
-            m, n, nnz,
-            crow.data_ptr(), 0, ccol.data_ptr(), cval.data_ptr(),
-            CUDA_R_32I, value_type,
-            mtype, mview, cudss.IndexBase.ZERO.value
-        )
+        A_desc = _create_csr(cudss, m, n, nnz, crow, ccol, cval, value_type, mtype, mview)
         config = cudss.config_create()
         data = cudss.data_create(handle)
 
