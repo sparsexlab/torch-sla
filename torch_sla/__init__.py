@@ -163,7 +163,7 @@ from .vi_solve import (
     VISolveAdjoint,
 )
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __author__ = "Mingyuan Chi, Shizheng Wen"
 
 __all__ = [
