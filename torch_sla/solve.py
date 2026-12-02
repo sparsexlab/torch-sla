@@ -440,9 +440,10 @@ def solve(
         Max iterations for iterative methods.
     x0 : torch.Tensor, optional
         Initial guess for iterative methods.
-    matrix_type : str
+    matrix_type : str, optional
         Hint for cuDSS / direct solvers: ``"general"``, ``"symmetric"``,
         ``"spd"``, ``"hermitian"``, ``"hpd"``, or ``"auto"`` to detect.
+        Default: not given (treated as ``"general"``).
     mixed_precision : bool
         Run iterative solver in lower precision then refine.
     return_info : bool, default ``False``
@@ -504,7 +505,7 @@ def solve(
     rtol           = _pick("rtol", 1e-6)
     maxiter        = _pick("maxiter", 10_000)
     x0             = _pick("x0", None)
-    matrix_type    = _pick("matrix_type", "general")
+    matrix_type    = _pick("matrix_type", None)
     mixed_precision = _pick("mixed_precision", False)
     return_info    = _pick("return_info", False)
     verbose        = _pick("verbose", False)

@@ -64,6 +64,19 @@ backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
   report the backend and method that produced the result, `fallback`,
   `relative_residual` and cuDSS's `npivots`. With none of these set, a cuDSS
   solve makes exactly the binding calls it made before.
+- **`matrix_type` on `SparseTensor.solve` and `solve_batch`.** The caller can
+  say what the matrix is (`"general"`, `"symmetric"`, `"spd"`, `"hermitian"`,
+  `"hpd"`); the matrix is then not inspected, and the type is trusted as a
+  named method is. It steers the automatic choice of the method: `"spd"` gives
+  Cholesky on cuDSS and CG on the PyTorch backend, `"symmetric"` gives LDL^T on
+  cuDSS. For complex values, `"hermitian"` and `"hpd"` make cuDSS factorise
+  with its Hermitian types (LDL^H, Cholesky) when the method is chosen
+  automatically; LDL^H was out of reach of `solve` before (a complex
+  `method="cholesky"` is the Hermitian Cholesky since the fix below). On any
+  other backend, or with a named method, they mean `"general"`. `"spd"` with
+  complex values raises `ValueError` (the type is `"hpd"`), and so does a name
+  not in the list; `"auto"` is the same as leaving it out. `solve_batch`
+  decides from the dtype of its `values`. `verbose=True` prints the type given.
 
 ### Changed
 
@@ -98,6 +111,39 @@ backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
   `SolveInfo.method` the backend and method that produced the result (after
   `"auto"` was resolved, and `"scipy"` / `"lu"` after a fallback), as its
   docstring said, instead of the requested ones.
+- **Symmetry and definiteness are inspected only when the result is used.**
+  `SparseTensor.solve` and `solve_batch` ran `is_symmetric()` and
+  `is_positive_definite()` on every call, although only the automatic choice of
+  the method (and the `verbose` line) reads them. On a GH200 the two checks
+  cost 0.85 ms per call on a fresh `SparseTensor` at 10 648 unknowns and
+  0.97 ms at 97 336 (7-point Laplacian, median of repeated calls; a first call
+  after allocation took 1.6 to 1.9 ms, and up to 6.8 ms with 11 M non-zeros),
+  a third of the numeric factorisation + solve of the 10 k system once cuDSS's
+  symbolic analysis is reused. They now run only when the method is chosen
+  automatically (`method="auto"`, or a bare backend name such as
+  `method="cudss"`) or for `verbose=True`, and never when `matrix_type` is
+  given. A named method (`"lu"`, `"cg"`, `"cudss_lu"`, ...) skips them, and
+  `is_positive_definite()` runs only for a symmetric matrix with real values,
+  the only case where its answer can change the method. Solutions and
+  gradients are unchanged.
+- **The symmetry test keeps the pairing of a pattern.** Pairing every entry with
+  its transposed entry (two sorts over the non-zeros) depends on the pattern
+  only; it is now kept for the `row` / `col` tensors of up to 8 recent patterns
+  (at most 256 MiB of sort orders, freed with the index tensors), so that a
+  fresh `SparseTensor` built on the same index tensors only compares its values:
+  `is_symmetric()` takes 0.19 ms instead of 0.47 ms at 10 648 unknowns and
+  0.20 ms instead of 0.59 ms at 97 336 (a call that misses the cache costs
+  0.04 to 0.05 ms more than before).
+  Entries are found by object identity and version counter: in-place changes
+  are seen, a change through `.data` is not (`is_symmetric(force_recompute=True)`
+  recomputes). Answers are unchanged.
+- **`spsolve` honours `matrix_type="hermitian"` / `"hpd"` for complex values on
+  cuDSS** when the method is chosen automatically: it factorises with that type
+  instead of the LU that `is_symmetric` / `is_spd` led to while the type was
+  ignored. This reaches `torch_sla.solve(..., matrix_type=...)` and
+  `SolverConfig(matrix_type=...)` too. `spsolve`'s and `torch_sla.solve`'s
+  `matrix_type` now default to `None` (not given; `"general"` as before), and
+  the verbose line prints a type only when one was given.
 
 ### Fixed
 
@@ -126,6 +172,17 @@ backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
   inconsistent (on CUDA a row index `n` put every entry into row 0, a row index
   `-1` produced the column index `-1`). A COO entry outside `[0, n)` now raises
   `ValueError` before cuDSS is called.
+- **Symmetry test with int32 indices from 46 341 unknowns on.** The keys
+  `row * N + col` were computed in the dtype of the indices. With int32
+  indices they overflowed from `N = 46 341` on, and from `N = 65 537` on two
+  positions could share a key, so that entries were paired with the wrong
+  partners and a symmetric matrix could be reported unsymmetric. The keys are
+  now int64.
+- **`solve_batch` with two or more batch dimensions.** For `values` of shape
+  `[B1, B2, nnz]` it raised `IndexError` whatever the method: the detection,
+  which ran at every call, read `values[0]`, itself a batch of matrices. The
+  detection now reads the first matrix of the batch (and a named method skips
+  it).
 
 ## [0.4.1] - 2026-11-30
 

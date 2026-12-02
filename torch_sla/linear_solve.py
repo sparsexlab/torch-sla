@@ -440,7 +440,7 @@ def spsolve(
     atol: float = 1e-10,
     maxiter: int = 10000,
     tol: float = 1e-12,
-    matrix_type: str = "general",
+    matrix_type: Optional[str] = None,
     is_symmetric: bool = False,
     is_spd: bool = False,
     preconditioner: str = "jacobi",
@@ -490,7 +490,12 @@ def spsolve(
     tol : float, optional
         Tolerance for direct solvers, by default 1e-12
     matrix_type : str, optional
-        Matrix type for cuDSS: 'general', 'symmetric', 'spd', by default "general"
+        Matrix type for cuDSS: 'general', 'symmetric', 'spd', 'hermitian',
+        'hpd'; by default None (not given: 'general'). With method 'auto' on
+        the cuDSS backend, a complex matrix typed 'hermitian' or 'hpd' is
+        factorised with that type (LDL^H / Cholesky) instead of a method
+        chosen from ``is_symmetric`` / ``is_spd``. A type given is printed
+        by ``verbose``.
     is_symmetric : bool, optional
         Hint that matrix is symmetric (for auto method selection)
     is_spd : bool, optional
@@ -606,8 +611,12 @@ def spsolve(
     if backend == "auto":
         backend = select_backend(device, n=n)
 
-    # Auto-select method
-    if method == "auto":
+    # Auto-select method. A complex matrix declared Hermitian (matrix_type
+    # "hermitian" / "hpd") keeps "auto" on cuDSS and is factorised with that
+    # type by the generic cuDSS solve below (LDL^H / Cholesky); the methods
+    # select_method picks from treat a matrix as symmetric, not Hermitian.
+    if method == "auto" and not (backend == "cudss" and val.is_complex()
+                                 and matrix_type in ("hermitian", "hpd")):
         method = select_method(backend, is_symmetric=is_symmetric, is_spd=is_spd)
 
     # Validate backend-method combination
@@ -618,9 +627,10 @@ def spsolve(
 
     if verbose:
         dtype_str = str(val.dtype).replace("torch.", "")
+        given = "" if matrix_type is None else f", matrix_type={matrix_type}"
         print(
             f"[torch-sla] solve: n={n}, nnz={val.numel()}, dtype={dtype_str}, "
-            f"device={device.type}, symmetric={bool(is_symmetric)}, spd={bool(is_spd)}, "
+            f"device={device.type}, symmetric={bool(is_symmetric)}, spd={bool(is_spd)}{given}, "
             f"backend={backend}, method={method}"
         )
 
@@ -650,9 +660,11 @@ def spsolve(
             elif method == "ldlt":
                 x = SparseLinearSolveCuDSSLDLT.apply(val, row, col, shape, b, config, cudss_report)
             else:
-                # Use general solver with matrix_type
-                x = SparseLinearSolveCuDSS.apply(val, row, col, shape, b, matrix_type, config,
-                                                 cudss_report)
+                # The generic solver with the matrix type: reached with method
+                # "auto" for a complex matrix typed "hermitian" / "hpd" (LDL^H /
+                # Cholesky); a type not given is "general".
+                x = SparseLinearSolveCuDSS.apply(val, row, col, shape, b, matrix_type or "general",
+                                                 config, cudss_report)
         except _nvmath.CudssError as exc:
             if on_failure != "fallback":
                 raise

@@ -87,6 +87,12 @@ solve
 
    x = A.solve(b)                      # auto: scipy+lu on CPU, cudss on GPU
    x = A.solve(b, backend='pytorch', method='cg', preconditioner='jacobi')
+   x = A.solve(b, matrix_type='spd')   # 已知 A 是 SPD:不做任何检查
+
+``method='auto'`` 会检查矩阵(:ref:`对称性与正定性 <op-predicates>`)来选择方法。已知矩阵是
+什么类型时,用 ``matrix_type``\ (``'general'``、``'symmetric'``、``'spd'``、
+``'hermitian'`` 或 ``'hpd'``)说明即可:这时不做任何检查;指定具体方法同样会跳过检查。在
+GPU 上,这项检查每次调用最多要花几毫秒。
 
 梯度通过伴随法(adjoint method)流经求解过程(O(1) 个计算图节点),既可以通过
 在 values 上设置 ``requires_grad``,也可以通过函数式接口
