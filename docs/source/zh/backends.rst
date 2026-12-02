@@ -239,7 +239,8 @@ cuDSS 的反向传播、CUDA 上行列式的梯度 —— 都从 :data:`torch_sl
 :class:`~torch_sla.CudssFactorizationError`;某个 cuDSS 阶段抛出异常时给出
 :class:`~torch_sla.CudssError`。两种情况下相关的求解器都会被释放。COO 中有重复项时,
 存储的数值由 ``index_add_`` 求和,其舍入在 CUDA 上可能逐次不同:未改变的矩阵可能被再
-分解一次(结果相同), ``torch.use_deterministic_algorithms(True)`` 也可能拒绝该调用。
+分解一次(结果相同)。在 ``torch.use_deterministic_algorithms(True)`` 下 PyTorch 会按确定的
+顺序求和(在 PyTorch 2.12 上测得)。
 
 需要自己持有因子时 —— 多个右端项、伴随求解、同一模式的新数值、梯度 —— 使用
 :meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>`,它返回

@@ -154,8 +154,9 @@ class CudssCache:
 
     **Duplicates.** With duplicate COO entries the stored values are sums
     formed by ``index_add_``, whose rounding may differ from call to call on
-    CUDA: an unchanged matrix can then be refactorised once more (same result),
-    and ``torch.use_deterministic_algorithms(True)`` may refuse the call.
+    CUDA: an unchanged matrix can then be refactorised once more (same result).
+    Under ``torch.use_deterministic_algorithms(True)`` PyTorch sums
+    deterministically (measured with PyTorch 2.12).
 
     **Turning it off.** ``CUDSS_CACHE.enabled = False`` (which also frees every
     plan) or ``TORCH_SLA_CUDSS_CACHE=0`` / ``false`` / ``off`` in the
