@@ -76,7 +76,7 @@ cuDSS / STRUMPACK)。
    * - :ref:`factorize <op-factorize>` **(grad)**
      - :meth:`~torch_sla.SparseTensor.factorize`
      - 保留分解因子(CUDA 上为 cuDSS,CPU 上为 SuperLU),用于重复求解、伴随求解和
-       可微求解;``refactor`` 处理同一模式的新数值。
+       可微求解; ``refactor`` 处理同一模式的新数值。
 
 非线性
 ~~~~~~

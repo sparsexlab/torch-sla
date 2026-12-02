@@ -196,8 +196,8 @@ MSVC 编译的 PyTorch(纯净环境下求解的相对残差约 1.7e-16);经 CI �
 cuDSS:复用分析与分解因子
 ------------------------
 
-cuDSS 求解分三个阶段:**分析**(降低填充的重排序与符号分解,只取决于稀疏模式,
-占首次求解耗时的 85% 到 95%)、**数值分解**(取决于数值)和**求解**(取决于右端项)。
+cuDSS 求解分三个阶段:**分析**\ (降低填充的重排序与符号分解,只取决于稀疏模式,
+占首次求解耗时的 85% 到 95%)、**数值分解**\ (取决于数值)和\ **求解**\ (取决于右端项)。
 所有 cuDSS 求解 —— ``backend="cudss"`` 的 ``solve`` / ``solve_batch`` / ``spsolve``、
 cuDSS 的反向传播、CUDA 上行列式的梯度 —— 都从 :data:`torch_sla.CUDSS_CACHE` 取求解器,
 它按稀疏模式保留最近用过的 cuDSS 状态(分析与因子一起):
@@ -232,14 +232,14 @@ cuDSS 的反向传播、CUDA 上行列式的梯度 —— 都从 :data:`torch_sl
    CUDSS_CACHE.enabled = False  # keep nothing (also frees every plan)
 
 **关闭。** ``CUDSS_CACHE.enabled = False``,或在导入 ``torch_sla`` 之前设置环境变量
-``TORCH_SLA_CUDSS_CACHE=0``(或 ``false``、``off``),即恢复 0.4.1 的行为:每次求解
+``TORCH_SLA_CUDSS_CACHE=0``\ (或 ``false``、``off``),即恢复 0.4.1 的行为:每次求解
 都重新分析、分解、求解,不在 GPU 上保留任何东西。
 
 **失败。** cuDSS 报告失败的分解(``INFO != 0``,例如对非正定矩阵做 Cholesky)抛出
 :class:`~torch_sla.CudssFactorizationError`;某个 cuDSS 阶段抛出异常时给出
 :class:`~torch_sla.CudssError`。两种情况下相关的求解器都会被释放。COO 中有重复项时,
 存储的数值由 ``index_add_`` 求和,其舍入在 CUDA 上可能逐次不同:未改变的矩阵可能被再
-分解一次(结果相同),``torch.use_deterministic_algorithms(True)`` 也可能拒绝该调用。
+分解一次(结果相同), ``torch.use_deterministic_algorithms(True)`` 也可能拒绝该调用。
 
 需要自己持有因子时 —— 多个右端项、伴随求解、同一模式的新数值、梯度 —— 使用
 :meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>`,它返回

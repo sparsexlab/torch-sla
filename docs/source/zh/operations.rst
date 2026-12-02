@@ -212,8 +212,8 @@ factorize
 
 分解一次并保留因子:CUDA 矩阵用 cuDSS(因子留在 GPU 上),CPU 矩阵用 SciPy 的
 SuperLU,接口相同。``solve`` 接受 ``[N]``、``[N, K]`` 或(``batched=True``)
-``[..., N]`` 的右端项,实数或复数均可;``adjoint=True`` 求解 ``A^H``;对 ``b`` 和矩阵
-数值**可微**(用同一组因子做一次求解即得到两个梯度)。``refactor`` 接受同一稀疏模式的
+``[..., N]`` 的右端项,实数或复数均可; ``adjoint=True`` 求解 ``A^H``;对 ``b`` 和矩阵
+数值\ **可微**\ (用同一组因子做一次求解即得到两个梯度)。``refactor`` 接受同一稀疏模式的
 新数值,只做数值分解。
 
 **示例**
@@ -235,7 +235,7 @@ SuperLU,接口相同。``solve`` 接受 ``[N]``、``[N, K]`` 或(``batched=True`
 ``RuntimeError``。``matrix_type`` 在 cuDSS 上选择 LU、LDLᵀ、Cholesky 或 LDLᴴ
 (``"auto"`` 自动检测);SciPy 总是用 LU。
 
-**可用于** :class:`~torch_sla.SparseTensor`(方阵、非批量、非块;float32 / float64 /
+**可用于** :class:`~torch_sla.SparseTensor`\ (方阵、非批量、非块;float32 / float64 /
 complex64 / complex128)。
 
 **API** :meth:`~torch_sla.SparseTensor.factorize`、:class:`~torch_sla.SparseFactorization`;
