@@ -1177,7 +1177,10 @@ def test_batch_same_layout_cudss_branches(fake, method, dtype):
     assert fake.count("execute", "ANALYSIS") == (2 if kind == "general" else 1)
 
 
-def test_batch_same_layout_cudss_needs_cuda(fake):
+def test_batch_same_layout_cudss_needs_cuda(fake, monkeypatch):
+    # The gate applies while the stand-in's flag is off (PR 2, P4: with the flag
+    # on, the cudss_* methods reach the stand-in on host tensors).
+    monkeypatch.setattr(nvmath_backend, "_ALLOW_HOST_TENSORS", False)
     val, row, col, n = _matrix("general", n=5)
     with pytest.raises(ValueError, match="CUDA"):
         torch_sla.spsolve_batch_same_layout(val[None], row, col, (n, n), _rhs(n, val.dtype)[None],

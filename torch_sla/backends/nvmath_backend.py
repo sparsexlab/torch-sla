@@ -18,7 +18,9 @@ Requirements:
 """
 
 import contextlib
+import math
 import numbers
+import os
 import sys
 import threading
 import time
@@ -330,16 +332,26 @@ def _normalise_matrix_type(matrix_type, dtype):
 def _freeze_config(config):
     """A hashable form of a solver configuration.
 
-    ``config`` is ``None``, a mapping ``{ConfigParam name: value}`` or a
-    sequence of ``(ConfigParam name, value)`` pairs; names are cuDSS
-    ``ConfigParam`` member names (``"IR_N_STEPS"``). The result is a tuple of
-    ``(NAME, value)`` pairs: mapping items sorted by the upper-cased name,
-    sequences in their order. Values must be hashable.
+    ``config`` is ``None``, a :class:`~torch_sla.CudssOptions` (its
+    :meth:`~torch_sla.CudssOptions.to_config`), a mapping ``{ConfigParam name:
+    value}`` or a sequence of ``(ConfigParam name, value)`` pairs; names are cuDSS
+    ``ConfigParam`` member names (``"IR_N_STEPS"``, or an enum member of the
+    binding) or the reserved ``"THREADING_LIB"`` (the path of the threading
+    layer, a ``str`` or ``os.PathLike``). The result is a tuple of ``(NAME,
+    value)`` pairs: mapping items sorted by the upper-cased name, sequences in
+    their order.
+
+    Raises ``ValueError`` for a name given twice (case-insensitively,
+    ``THREADING_LIB`` included), a ``bool`` value, a non-finite float, an empty
+    or non-path ``THREADING_LIB`` and an unhashable value.
     """
     if config is None:
         return ()
+    from .cudss_options import THREADING_LIB, CudssOptions, config_name
+    if isinstance(config, CudssOptions):
+        return config.to_config()
     if isinstance(config, Mapping):
-        items = sorted(config.items(), key=lambda kv: str(getattr(kv[0], "name", kv[0])).upper())
+        items = sorted(config.items(), key=lambda kv: str(config_name(kv[0])).upper())
     else:
         try:
             items = list(config)
@@ -348,35 +360,99 @@ def _freeze_config(config):
                 "config must be None, a mapping of cuDSS ConfigParam names to values or a "
                 f"sequence of (name, value) pairs, got {type(config).__name__}") from None
     frozen = []
+    seen = set()
     for item in items:
         try:
             name, value = item
         except (TypeError, ValueError):
             raise ValueError(f"config entries must be (name, value) pairs, got {item!r}") from None
-        name = getattr(name, "name", name)
-        if not isinstance(name, str):
+        name = config_name(name)
+        if not isinstance(name, str) or not name:
             raise ValueError(f"config names must be cuDSS ConfigParam names, got {name!r}")
+        name = name.upper()
+        if name in seen:
+            raise ValueError(f"the cuDSS configuration names {name} more than once")
+        seen.add(name)
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"config value of {name} must be a number, not a bool: {value!r}")
+        if name == THREADING_LIB:
+            try:
+                value = os.fspath(value)
+            except TypeError:
+                raise ValueError(f"{THREADING_LIB} must be a path, got {value!r}") from None
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{THREADING_LIB} must be a non-empty path, got {value!r}")
+        elif isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+            raise ValueError(f"config value of {name} must be finite, got {value!r}")
         try:
             hash(value)
         except TypeError:
             raise ValueError(f"config value of {name} must be hashable, got {value!r}") from None
-        frozen.append((name.upper(), value))
+        frozen.append((name, value))
     return tuple(frozen)
 
 
-def _resolve_config(cudss, frozen):
-    """``[(ConfigParam member, one-element NumPy buffer)]`` for ``config_set``.
+def _enum_value(cudss, name, value):
+    """The integer of the binding's enum member an option string stands for.
 
-    Raises ``ValueError`` for an unknown name, and for a value the parameter's
-    dtype cannot hold exactly: a ``bool``, a non-integral number or one out of
-    range for an integer parameter, a non-number for a floating-point one.
+    ``ValueError`` for a parameter that takes no string or an unknown string;
+    :class:`CudssError` when the binding lacks the enum or the member.
     """
+    from .cudss_options import ENUM_PARAMS
+    spec = ENUM_PARAMS.get(name)
+    if spec is None:
+        raise ValueError(f"cuDSS parameter {name} takes a number, got {value!r}")
+    enum_name, members = spec
+    member_name = members.get(value)
+    if member_name is None:
+        raise ValueError(
+            f"unknown value {value!r} for cuDSS parameter {name}; expected one of {sorted(members)}")
+    enum_cls = getattr(cudss, enum_name, None)
+    member = getattr(enum_cls, member_name, None) if enum_cls is not None else None
+    if member is None:
+        raise _cudss_error(
+            f"this cuDSS binding has no {enum_name}.{member_name} (needed for {name}={value!r})",
+            "setup")
+    return _ev(member)
+
+
+def _resolve_config(cudss, frozen):
+    """The threading-layer path and ``[(ConfigParam member, one-element NumPy
+    buffer)]`` for ``config_set``: ``(path or None, params)``.
+
+    The reserved name ``THREADING_LIB`` gives the path (a non-empty string).
+    String values of the enum-valued parameters (``PIVOT_TYPE``,
+    ``PIVOT_EPSILON_ALG``, ``MATCHING_ALG``, ``REORDERING_ALG``) are the
+    lower-case option strings of :class:`~torch_sla.CudssOptions`, resolved to
+    the binding's enum members here.
+
+    Raises ``ValueError`` for an unknown name or option string, and for a value
+    the parameter's dtype cannot hold exactly: a ``bool``, a non-integral number
+    or one out of range for an integer parameter, a non-number or a value that
+    is not finite (also after the conversion to the parameter's dtype) for a
+    floating-point one; :class:`CudssError` for an enum member the binding
+    lacks. Nothing is created here, so nothing needs releasing.
+    """
+    from .cudss_options import THREADING_LIB, finite_float
     resolved = []
+    library = None
     with _LOCK:
         for name, value in frozen:
+            if name == THREADING_LIB:
+                try:
+                    value = os.fspath(value)
+                except TypeError:
+                    value = None
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{THREADING_LIB} must be the path of the threading layer, "
+                                     f"got {value!r}")
+                library = value
+                continue
             param = getattr(cudss.ConfigParam, name, None)
             if param is None:
                 raise ValueError(f"unknown cuDSS configuration parameter {name!r}")
+            if isinstance(value, str):
+                value = _enum_value(cudss, name, value)
             dtype = np.dtype(cudss.get_config_param_dtype(param))
             if np.issubdtype(dtype, np.integer):
                 if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
@@ -386,15 +462,19 @@ def _resolve_config(cudss, frozen):
                     raise ValueError(
                         f"cuDSS parameter {name} takes an integer in [{info.min}, {info.max}], "
                         f"got {value!r}")
-            elif isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Number):
-                raise ValueError(f"cuDSS parameter {name} takes a number, got {value!r}")
+            elif (isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real)
+                    or finite_float(value) is None):
+                raise ValueError(f"cuDSS parameter {name} takes a finite number, got {value!r}")
             buf = np.zeros(1, dtype=dtype)
             try:
-                buf[0] = value
+                with np.errstate(over="ignore"):
+                    buf[0] = value
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"cuDSS parameter {name} cannot take {value!r}: {exc}") from None
+            if np.issubdtype(dtype, np.inexact) and not np.isfinite(buf[0]):
+                raise ValueError(f"cuDSS parameter {name} cannot take {value!r}: it overflows {dtype}")
             resolved.append((param, buf))
-    return resolved
+    return library, resolved
 
 
 def _device_context(device):
@@ -547,9 +627,12 @@ class CudssEngine:
         matrix_type : str
             ``general``, ``symmetric``, ``spd``, ``hermitian``, ``hpd`` or ``auto``.
             The symmetric and Hermitian types read the lower triangle only.
-        config : mapping or sequence of pairs, optional
-            Raw cuDSS settings ``{ConfigParam name: value}``, applied with
-            ``config_set`` once at construction.
+        config : CudssOptions, mapping or sequence of pairs, optional
+            cuDSS settings: a :class:`~torch_sla.CudssOptions` or raw
+            ``{ConfigParam name: value}``, applied with ``config_set`` once at
+            construction. The reserved name ``"THREADING_LIB"`` installs cuDSS's
+            threading layer from that path (``set_threading_layer`` right after
+            ``create()``, before any ``config_set``).
 
         Returns
         -------
@@ -564,10 +647,13 @@ class CudssEngine:
             A shape that is not square, inputs that are not one-dimensional, of
             unequal length or on different devices, host tensors (cuDSS reads
             device memory), an empty pattern, indices out of range, ``n`` or the
-            number of stored entries above ``2**31 - 1``, an unknown matrix type
-            or configuration parameter.
+            number of stored entries above ``2**31 - 1``, an unknown matrix type,
+            configuration parameter or option string; ``host_nthreads`` without
+            a threading layer.
         CudssError
-            cuDSS failed while the solver was set up.
+            cuDSS failed while the solver was set up (also a ``config_set`` or
+            ``set_threading_layer`` call that raised, and an enum member the
+            binding lacks); nothing stays allocated.
         """
         n = _square_size(shape)
         _check_coo(val, row, col, n, bounds=True)
@@ -578,7 +664,7 @@ class CudssEngine:
         mtype = _normalise_matrix_type(matrix_type, val.dtype)
         frozen = _freeze_config(config)
         cudss, mtype_map = _load_cudss()
-        params = _resolve_config(cudss, frozen)
+        library, params = _resolve_config(cudss, frozen)
 
         with _plain_tensors():
             key = row.long() * n + col.long()
@@ -628,10 +714,10 @@ class CudssEngine:
             self.cval = self._csr_values(val)
             self._scratch_x = torch.zeros(1, n, dtype=val.dtype, device=device)
             self._scratch_b = torch.zeros(1, n, dtype=val.dtype, device=device)
-        self._construct(params)
+        self._construct(params, library)
         return self
 
-    def _construct(self, params):
+    def _construct(self, params, library=None):
         cudss = self._cudss
         res = _Resources(cudss, self.device)
         res.keep = (self.crow, self.ccol, self.cval, self._scratch_x, self._scratch_b)
@@ -640,6 +726,9 @@ class CudssEngine:
         try:
             with _LOCK, _device_context(self.device):
                 res.handle = cudss.create()
+                if library is not None:
+                    # the threading layer goes in before any configuration
+                    cudss.set_threading_layer(res.handle, library)
                 if self._on_cuda:
                     cudss.set_stream(res.handle, self._stream())
                 res.config = cudss.config_create()
@@ -1008,6 +1097,16 @@ class CudssEngine:
                 "has_twin": twin is not None,
             }
 
+    def npivots(self):
+        """cuDSS's count of perturbed pivots of the last factorization (one
+        ``data_get`` of ``NPIVOTS``), or ``None`` when it is unknown (not
+        factorised yet, freed, or cuDSS gives nothing)."""
+        with _LOCK:
+            if self.freed or self._res is None or self.generation == 0:
+                return None
+            with _device_context(self.device):
+                return self._data_get_int("NPIVOTS", np.int32)
+
     def free(self):
         """Destroy the cuDSS objects and release the engine's buffers now.
 
@@ -1069,7 +1168,8 @@ def detect_matrix_type(val, row, col, shape):
 # Solve
 # ============================================================================
 
-def nvmath_solve(val, row, col, shape, b, matrix_type="general", *, adjoint=False, config=None):
+def nvmath_solve(val, row, col, shape, b, matrix_type="general", *, adjoint=False, config=None,
+                 info=None):
     """Solve the sparse linear system ``A x = b`` (or ``A^H x = b``) with cuDSS.
 
     The cuDSS solver comes from :data:`torch_sla.CUDSS_CACHE`: the analysis
@@ -1095,8 +1195,13 @@ def nvmath_solve(val, row, col, shape, b, matrix_type="general", *, adjoint=Fals
         Solve ``A^H x = b`` for the matrix given by ``val`` (pass the forward
         values, not conjugated ones). A general matrix uses a cache entry of
         its own for ``A^H``.
-    config : mapping or sequence of pairs, optional
-        Raw cuDSS settings ``{ConfigParam name: value}``; part of the cache key.
+    config : CudssOptions, mapping or sequence of pairs, optional
+        cuDSS settings (a :class:`~torch_sla.CudssOptions` or raw
+        ``{ConfigParam name: value}``); part of the cache key.
+    info : dict, optional
+        If given, ``info["npivots"]`` is set to cuDSS's count of perturbed pivots
+        of the factorization used (``None`` if unknown). Reading it is one
+        binding call, made only when ``info`` is given.
 
     Returns
     -------
@@ -1114,6 +1219,7 @@ def nvmath_solve(val, row, col, shape, b, matrix_type="general", *, adjoint=Fals
         Shapes, devices or indices that do not fit.
     """
     n = _square_size(shape)
+    config = _freeze_config(config)                # options are checked before any work
     auto = isinstance(matrix_type, str) and matrix_type.lower() == "auto"
     _check_coo(val, row, col, n, bounds=auto)      # the lease checks the bounds on a miss
     if auto:
@@ -1137,9 +1243,13 @@ def nvmath_solve(val, row, col, shape, b, matrix_type="general", *, adjoint=Fals
             val_h = torch.conj_physical(val.detach()) if val.is_complex() else val.detach()
         with CUDSS_CACHE.lease(val_h, col, row, (n, n), "general", config) as engine:
             X = engine.solve(B)
+            if info is not None:
+                info["npivots"] = engine.npivots()
     else:
         with CUDSS_CACHE.lease(val, row, col, (n, n), mtype, config) as engine:
             X = engine.solve(B, adjoint=adjoint)
+            if info is not None:
+                info["npivots"] = engine.npivots()
     return X[0] if one else X.t().contiguous()
 
 

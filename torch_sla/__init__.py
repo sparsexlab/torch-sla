@@ -76,6 +76,9 @@ from .solver_cache import SOLVER_CACHE  # singleton; the class itself is interna
 # solve raises; the engine and cache classes are internal.
 from .backends.cudss_cache import CUDSS_CACHE
 from .backends.nvmath_backend import CudssError, CudssFactorizationError
+# Named cuDSS options, and the residual check / fallback of the solves.
+from .backends.cudss_options import CudssOptions
+from .accuracy import SolveAccuracyError, SolveAccuracyWarning, SolverFallbackWarning
 
 from .batch_solve import (
     spsolve_batch_same_layout,
@@ -183,6 +186,11 @@ __all__ = [
     "CUDSS_CACHE",
     "CudssError",
     "CudssFactorizationError",
+    # cuDSS options, residual checks and fallbacks
+    "CudssOptions",
+    "SolveAccuracyError",
+    "SolveAccuracyWarning",
+    "SolverFallbackWarning",
     "auto_select_method",
     "estimate_direct_solver_memory",
     "get_available_gpu_memory",

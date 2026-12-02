@@ -38,7 +38,7 @@ from .nvmath_backend import _LOCK, CudssEngine
 __all__ = ["CUDSS_CACHE", "CudssCache"]
 
 _COUNTERS = ("pattern_hits", "pattern_misses", "value_hits", "analyses", "factorizations",
-             "solves", "evictions", "temporary", "oom_clears")
+             "solves", "evictions", "temporary", "oom_clears", "fallbacks")
 
 
 class _DeviceBytes(dict):
@@ -110,6 +110,13 @@ def _versions(row, col):
     if _nvb._is_inference(row) or _nvb._is_inference(col):
         return None
     return (row._version, col._version)
+
+
+def _config_key(frozen):
+    """The configuration's part of a plan's key: every value with its type, so that
+    ``1``, ``1.0`` and ``True`` (equal in Python) never share a plan and a value
+    the binding refuses cannot ride on the plan of an accepted equal one."""
+    return tuple((name, type(value), value) for name, value in frozen)
 
 
 class CudssCache:
@@ -263,7 +270,11 @@ class CudssCache:
             ``pattern_misses`` (lookups), ``value_hits`` (solves without a
             numeric factorization), ``analyses``, ``factorizations``, ``solves``,
             ``evictions`` (plans freed for the limits), ``temporary`` (solvers
-            built for one call and not kept), ``oom_clears``.
+            built for one call and not kept), ``oom_clears``, ``fallbacks``
+            (cuDSS solves of :func:`torch_sla.spsolve` and the functions built on
+            it that were redone by SciPy, ``on_failure="fallback"``; the
+            fallbacks of a :class:`~torch_sla.SparseFactorization` count in its
+            own :meth:`~torch_sla.SparseFactorization.info`).
         """
         with _LOCK:
             nbytes = _DeviceBytes()
@@ -281,9 +292,15 @@ class CudssCache:
             return out
 
     def reset_stats(self):
-        """Set the counters of :meth:`stats` to zero (the plans are kept)."""
+        """Set the counters of :meth:`stats` to zero (the plans are kept; the
+        gauges ``plans``, ``bytes``, the limits and ``enabled`` are unchanged)."""
         with _LOCK:
             self._counters = dict.fromkeys(_COUNTERS, 0)
+
+    def _count_fallback(self):
+        """One cuDSS solve of ``spsolve`` was redone by SciPy (internal)."""
+        with _LOCK:
+            self._counters["fallbacks"] += 1
 
     def __len__(self):
         with _LOCK:
@@ -306,7 +323,9 @@ class CudssCache:
         numeric factorization. New pattern: analysis + factorization. While
         leased, the plan is not handed out, changed or freed by anybody else; a
         second request for it (another thread, a re-entrant call) gets a
-        temporary engine. The lock is not held while the body runs.
+        temporary engine. The lock is not held while the body runs. ``config``
+        is ``None``, a :class:`~torch_sla.CudssOptions` or a raw configuration
+        (see :meth:`CudssEngine.from_coo`); equal configurations share plans.
         """
         n = _nvb._square_size(shape)
         auto = isinstance(matrix_type, str) and matrix_type.lower() == "auto"
@@ -343,7 +362,8 @@ class CudssCache:
 
     def _acquire_once(self, val, row, col, n, mtype, frozen, counted):
         binding = _nvb._load_cudss()[0]
-        key = (binding, val.device, n, row.numel(), val.dtype, row.dtype, col.dtype, mtype, frozen)
+        key = (binding, val.device, n, row.numel(), val.dtype, row.dtype, col.dtype, mtype,
+               _config_key(frozen))
         entry = None
         with _LOCK:
             enabled = self._enabled

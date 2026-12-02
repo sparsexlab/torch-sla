@@ -302,6 +302,21 @@ turn it off.
 
 .. autoexception:: torch_sla.CudssFactorizationError
 
+cuDSS options and residual checks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Named cuDSS settings, and what a failed ``check_residual`` raises or warns; see
+:ref:`cudss-accuracy`.
+
+.. autoclass:: torch_sla.CudssOptions
+   :members: to_config
+
+.. autoexception:: torch_sla.SolveAccuracyError
+
+.. autoexception:: torch_sla.SolveAccuracyWarning
+
+.. autoexception:: torch_sla.SolverFallbackWarning
+
 ----
 
 Utility Functions

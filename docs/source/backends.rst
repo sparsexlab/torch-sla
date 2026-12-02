@@ -277,6 +277,171 @@ against the cache) and released by ``free()`` or a ``with`` block.
 
 ----
 
+.. _cudss-accuracy:
+
+cuDSS: options, residual checks and the fallback
+------------------------------------------------
+
+**Named options.** :class:`~torch_sla.CudssOptions` names the cuDSS settings
+worth changing -- iterative refinement, pivoting, matching, reordering and the
+host threads of the reordering. ``solve``, ``solve_batch``, ``spsolve``, the
+``spsolve_batch_*`` functions, :func:`torch_sla.solve` and
+:class:`~torch_sla.SolverConfig` take it as ``cudss_options=``,
+:meth:`~torch_sla.SparseTensor.factorize` as ``options=``. The options apply to
+the forward and the adjoint solve and are part of the key of a plan in
+:data:`~torch_sla.CUDSS_CACHE` (equal options share a plan, different ones do
+not). Other backends ignore them.
+
+.. code-block:: python
+
+   from torch_sla import CudssOptions
+
+   opts = CudssOptions(ir_n_steps=1)                  # one refinement step per solve
+   x = A.solve(b, backend="cudss", cudss_options=opts)
+   with A.factorize(options=opts) as fac:
+       x = fac.solve(b)
+
+   # a faster first solve of a new pattern: 16 host threads for the reordering
+   opts = CudssOptions(host_nthreads=16, threading_lib="/path/to/libcudss_mtlayer_gomp.so.1")
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 26 48
+
+   * - Field
+     - cuDSS parameter
+     - Values
+   * - ``ir_n_steps``
+     - ``IR_N_STEPS``
+     - refinement steps per solve, ``>= 0`` (cuDSS's default: 0)
+   * - ``pivot_type``
+     - ``PIVOT_TYPE``
+     - ``"auto"``, ``"none"``, ``"col"``, ``"row"``, ``"diagonal"``,
+       ``"local_block"``, ``"bunch_kaufman"``
+   * - ``pivot_threshold``, ``pivot_epsilon``
+     - ``PIVOT_THRESHOLD``, ``PIVOT_EPSILON``
+     - finite numbers
+   * - ``pivot_epsilon_alg``
+     - ``PIVOT_EPSILON_ALG``
+     - ``"default"``, ``"scaled"``, ``"static"``
+   * - ``matching``
+     - ``MATCHING_ALG``
+     - ``"auto"``, ``"none"``, ``"max_diag_count"``, ``"max_diag_product"``,
+       ``"max_diag_sum"``, ``"max_min_diag"``, ``"max_min_diag_alt"``
+   * - ``reordering``
+     - ``REORDERING_ALG``
+     - ``"default"``, ``"nd"``, ``"amd"``, ``"colamd"``, ``"btf_colamd"``, ``"none"``
+   * - ``host_nthreads``
+     - ``HOST_NTHREADS``
+     - ``>= 1``; needs the threading layer (``threading_lib`` or the
+       environment variable ``CUDSS_THREADING_LIB``)
+   * - ``extra``
+     - any ``ConfigParam``
+     - raw ``{name: number}`` settings, passed through at your own risk (not the
+       parameters the fields above set)
+
+**When to use** ``ir_n_steps=1``. cuDSS's factors are occasionally much less
+accurate than usual. On 1344 complex symmetric Maxwell systems (13 853
+unknowns, LDLᵀ) the relative residual ``||A x - b||_inf / ||b||_inf`` had a
+median of 2.7e-13 but reached 5.9e-10, for matrices no worse conditioned than
+the typical ones, and it varied between solves with the same factors; no
+pivoting, matching or threshold setting removed it. One step of cuDSS's
+iterative refinement brought the worst of them to 4e-14 for about 8 % more
+time per factorize + solve (LU the same; more steps did not improve further).
+On a symmetric indefinite saddle-point system (a 2-D Laplacian with
+multipliers on a ``-1e-8`` diagonal, 1 125 and 12 500 unknowns) it took the
+residual from 3e-8 to 5e-8 down to 3e-16 to 5e-16 (SciPy's SuperLU: 1e-15). A
+solve with kept factors pays relatively more: 1.5 to 1.9 times the time of a
+plain solve there (refinement adds a sparse product and a second triangular
+solve), against 9 to 16 % more for a refactor + solve.
+Turn it on when you need residuals near machine precision -- generating
+training data, differentiating through many solves -- or whenever a residual
+check (below) fails. What cuDSS refuses -- ``"bunch_kaufman"`` and the global
+``"col"`` / ``"row"`` pivoting for the symmetric types (cuDSS 0.8) -- raises
+:class:`~torch_sla.CudssError`. ``DETERMINISTIC_MODE`` is not offered: it
+aborted the process on cuDSS 0.8.
+
+**Host threads.** cuDSS reorders on the host, and the reordering is most of the
+first solve of a new pattern. With cuDSS's threading layer
+(``libcudss_mtlayer_gomp.so``, shipped next to ``libcudss``) and
+``host_nthreads=16`` it ran 2.4 to 5.4 times faster on 10 k to 1 M unknowns.
+Give the library as ``threading_lib`` or in ``CUDSS_THREADING_LIB``; without
+either, ``host_nthreads`` raises ``ValueError`` when a cuDSS solve uses the
+options.
+
+**Residual checks.** ``check_residual=tol`` (on ``solve``, ``solve_batch``,
+``spsolve``, :func:`torch_sla.solve`, :class:`~torch_sla.SolverConfig` and
+``SparseFactorization.solve``) checks, after the solve, for every right-hand
+side ``j``
+
+.. math::
+
+   \rho_j = \frac{\lVert b_j - A x_j \rVert_\infty}{\lVert b_j \rVert_\infty} \le \mathrm{tol}
+
+(``A^H`` for an adjoint solve of a factorization; non-finite data gives NaN,
+which fails; ``b_j = 0`` gives 0 or infinity). It costs one sparse product,
+records no graph and works with every backend. The product sums with
+``index_add_``, which adds atomically on CUDA, so the reported residual may
+differ in its last bits between calls; under
+``torch.use_deterministic_algorithms(True)`` PyTorch uses its deterministic
+implementation instead (measured with PyTorch 2.12: the check runs, it is not
+refused). ``on_failure`` says what a failed check does:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 42 38
+
+   * - ``on_failure``
+     - failed check
+     - :class:`~torch_sla.CudssError`
+   * - ``"raise"`` (default)
+     - :class:`~torch_sla.SolveAccuracyError` (``relative_residual``,
+       ``tolerance``, ``backend``)
+     - propagates
+   * - ``"warn"``
+     - :class:`~torch_sla.SolveAccuracyWarning`; the result is returned
+     - propagates
+   * - ``"fallback"``
+     - solved again by SciPy's SuperLU
+     - solved again by SciPy's SuperLU (also without ``check_residual``)
+
+**The fallback** is cuDSS's only (other backends treat ``"fallback"`` as
+``"raise"``): the system is solved again by SciPy's sparse LU on the CPU and the
+result moved back to the device; once SciPy has solved, a
+:class:`~torch_sla.SolverFallbackWarning` says why (the residual and the
+tolerance, or the cuDSS error) and ``CUDSS_CACHE.stats()["fallbacks"]`` counts
+it. An exactly singular matrix makes SciPy raise its own error, without a
+warning or a count. The fallback's result is checked too
+(:class:`~torch_sla.SolveAccuracyError` with ``backend="scipy"`` if it fails),
+and its backward pass runs on SciPy as well. An out-of-memory condition is not a
+cuDSS error and always propagates. ``spsolve(..., info={})`` and
+``torch_sla.solve(..., return_info=True)`` report the backend and method that
+produced the result, ``fallback``, ``relative_residual`` and ``npivots`` (read
+from cuDSS only when asked for).
+
+In a batch (a batched ``SparseTensor``, ``solve_batch``) each system is checked
+on its own: ``"raise"`` stops at the first failing system, ``"warn"`` warns for
+each failing system, ``"fallback"`` solves only the failing ones again.
+
+:meth:`SparseFactorization.solve <torch_sla.SparseFactorization.solve>` checks
+against the object's own copy of the matrix. With ``"fallback"`` a failed check
+is solved again with SuperLU factors of that copy, built at the first fallback
+and kept until ``refactor()`` / ``free()``; later solves still try cuDSS first,
+and ``info()`` reports ``relative_residual`` and ``fallbacks``. A cuDSS error
+during ``fac.solve`` frees the factors and propagates whatever ``on_failure``
+says (the object keeps no copy of the values to rebuild from).
+
+.. code-block:: python
+
+   x = A.solve(b, backend="cudss", check_residual=1e-10, on_failure="fallback")
+
+   with SolverConfig(backend="cudss", cudss_options=CudssOptions(ir_n_steps=1),
+                     check_residual=1e-10, on_failure="warn"):
+       x, info = torch_sla.solve(A, b, return_info=True)
+   info.relative_residual, info.fallback, info.npivots
+
+----
+
 .. _direct-vs-iterative:
 
 Direct vs iterative: accuracy and complexity

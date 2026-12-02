@@ -117,15 +117,28 @@ class SolveInfo:
         Whether the solver reported convergence within the requested
         tolerance / maxiter.
     method : str
-        Method actually used (after ``method='auto'`` resolution).
+        Method actually used (after ``method='auto'`` resolution; ``"lu"``
+        after a fallback).
     backend : str
-        Backend actually dispatched to (after ``backend='auto'``).
+        Backend actually dispatched to (after ``backend='auto'``; ``"scipy"``
+        after a fallback).
+    fallback : bool
+        Whether a failed cuDSS solve was redone by SciPy
+        (``on_failure="fallback"``).
+    relative_residual : float
+        ``max_j ||b_j - A x_j||_inf / ||b_j||_inf`` of the residual check
+        (``check_residual``), ``nan`` when no check ran.
+    npivots : int or None
+        cuDSS's count of perturbed pivots of the factorization used, when known.
     """
     iter_count: int = 0
     residual: float = float("nan")
     converged: bool = True
     method: str = ""
     backend: str = ""
+    fallback: bool = False
+    relative_residual: float = float("nan")
+    npivots: Optional[int] = None
 
 
 # ====================================================================== #
@@ -201,6 +214,14 @@ class SolverConfig:
             solve(A, b)                            # method=cg, atol=1e-8 (back to decorator)
 
         my_pipeline()                              # after return: no active scope
+
+    The accuracy controls of :func:`solve` scope the same way:
+    ``cudss_options`` (a :class:`~torch_sla.CudssOptions`),
+    ``check_residual`` and ``on_failure`` (``None`` = not set here)::
+
+        with SolverConfig(backend="cudss", cudss_options=CudssOptions(ir_n_steps=1),
+                          check_residual=1e-10, on_failure="fallback"):
+            x = solve(A, b)        # refined cuDSS solve, checked, SciPy if it fails
     """
 
     method: Optional[str] = None
@@ -215,6 +236,10 @@ class SolverConfig:
     mixed_precision: Optional[bool] = None
     return_info: Optional[bool] = None
     verbose: Optional[bool] = None
+    # Accuracy controls (``None``: not set by this scope).
+    cudss_options: Optional["CudssOptions"] = None     # noqa: F821 (str ref)
+    check_residual: Optional[float] = None
+    on_failure: Optional[str] = None
     # Private state powering the chainable preset builders attached by
     # ``torch_sla.presets`` (``SolverConfig.spd().gpu().direct()`` etc).
     # ``compare=False`` keeps them out of __eq__ and ``repr=False`` keeps
@@ -225,6 +250,14 @@ class SolverConfig:
         default=None, compare=False, repr=False)
     _direct: Optional[bool] = dataclasses.field(
         default=None, compare=False, repr=False)
+
+    def __post_init__(self):
+        # The accuracy controls are checked here already (and again by solve()).
+        from .accuracy import check_arguments
+        from .backends.cudss_options import check_options
+        check_options(self.cudss_options)
+        check_arguments(self.check_residual,
+                        "raise" if self.on_failure is None else self.on_failure)
 
     def _kwargs(self) -> dict:
         """Return only the fields the user actually set."""
@@ -375,6 +408,9 @@ def solve(
     return_info: Any = _UNSET,
     verbose: Any = _UNSET,
     restart: Any = _UNSET,
+    cudss_options: Any = _UNSET,
+    check_residual: Any = _UNSET,
+    on_failure: Any = _UNSET,
 ) -> Union[Tensor, Tuple[Tensor, SolveInfo]]:
     """Solve ``A x = b`` with autograd support; the user-facing entry point.
 
@@ -413,11 +449,24 @@ def solve(
         If ``True``, return ``(x, SolveInfo)`` instead of just ``x``.
     verbose : bool
         Print backend / method dispatch diagnostics.
+    cudss_options : CudssOptions, optional
+        Named cuDSS settings (iterative refinement, pivoting, reordering, host
+        threads); other backends ignore them.
+    check_residual : float, optional
+        Check ``max_j ||b_j - A x_j||_inf / ||b_j||_inf <= check_residual``
+        after the solve (default ``None``: no check; an explicit ``None``
+        overrides an enclosing :class:`SolverConfig`). Not supported for a
+        distributed :class:`~torch_sla.DSparseTensor` (``NotImplementedError``).
+    on_failure : str, default ``"raise"``
+        ``"raise"``, ``"warn"`` or ``"fallback"`` (cuDSS: solve again with
+        SciPy's SuperLU), see :func:`torch_sla.spsolve`.
 
     Returns
     -------
     torch.Tensor or (torch.Tensor, SolveInfo)
-        Solution, plus diagnostic info if ``return_info=True``.
+        Solution, plus diagnostic info if ``return_info=True`` (the backend and
+        method that produced it, ``fallback``, ``relative_residual``,
+        ``npivots``).
 
     Examples
     --------
@@ -442,7 +491,12 @@ def solve(
         "matrix_type": matrix_type, "mixed_precision": mixed_precision,
         "return_info": return_info, "verbose": verbose,
         "restart": restart,
+        "cudss_options": cudss_options, "check_residual": check_residual,
+        "on_failure": on_failure,
     }
+    cudss_options  = _pick("cudss_options", None)
+    check_residual = _pick("check_residual", None)
+    on_failure     = _pick("on_failure", "raise")
     method         = _pick("method", "auto")
     backend        = _pick("backend", "auto")
     preconditioner = _pick("preconditioner", None)
@@ -456,6 +510,12 @@ def solve(
     verbose        = _pick("verbose", False)
     restart        = _pick("restart", 30)
 
+    # The accuracy controls are checked before any coercion or dispatch.
+    from .accuracy import check_arguments
+    from .backends.cudss_options import check_options
+    check_options(cudss_options)
+    check_residual, on_failure = check_arguments(check_residual, on_failure)
+
     # Distributed dispatch: when ``A`` is a :class:`DSparseTensor` with a
     # real ``DSparseSpec`` (built via ``from_local`` / ``partition`` on a
     # multi-rank job), route to its in-class Shard(0) Krylov path. The
@@ -467,6 +527,10 @@ def solve(
     except ImportError:
         _has_dsparse = False
     if _has_dsparse and isinstance(A, _DSparseTensor) and A.spec is not None:
+        if check_residual is not None:
+            raise NotImplementedError(
+                "check_residual is not supported for a distributed DSparseTensor yet; "
+                "check the result yourself or pass check_residual=None")
         shard_method = "cg" if method == "auto" else method
         x_dt = A.solve_distributed_shard(
             b,
@@ -509,6 +573,7 @@ def solve(
 
     # Delegate to the existing dispatcher (which handles all backends + autograd).
     from .linear_solve import spsolve
+    report = {} if return_info else None      # NPIVOTS is read only when it is reported
     x = spsolve(
         val, row, col, sh, b,
         backend=backend, method=method,
@@ -517,6 +582,10 @@ def solve(
         preconditioner=pc_str,
         mixed_precision=mixed_precision,
         verbose=verbose,
+        cudss_options=cudss_options,
+        check_residual=check_residual,
+        on_failure=on_failure,
+        info=report,
     )
 
     if not return_info:
@@ -537,7 +606,10 @@ def solve(
         iter_count=0,
         residual=residual,
         converged=(residual == residual and residual < max(atol, rtol * float(b.norm().item()))),
-        method=method,
-        backend=backend,
+        method=report.get("method", method),
+        backend=report.get("backend", backend),
+        fallback=bool(report.get("fallback", False)),
+        relative_residual=report.get("relative_residual", float("nan")),
+        npivots=report.get("npivots"),
     )
     return x, info

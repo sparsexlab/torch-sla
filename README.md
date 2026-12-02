@@ -444,6 +444,17 @@ matrix again runs only the triangular solves, new values of the pattern only
 the numeric factorization. `CUDSS_CACHE.enabled = False` (or
 `TORCH_SLA_CUDSS_CACHE=0`) turns this off.
 
+Accuracy controls for the cuDSS path: named options (`CudssOptions`: iterative
+refinement, pivoting, reordering, host threads) and an opt-in residual check
+that raises, warns or falls back to SciPy's SuperLU:
+
+```python
+from torch_sla import CudssOptions
+
+x = A.solve(b, backend="cudss", cudss_options=CudssOptions(ir_n_steps=1))  # one refinement step
+x = A.solve(b, backend="cudss", check_residual=1e-10, on_failure="fallback")
+```
+
 ## Benchmark Results
 
 2D Poisson equation (5-point stencil), NVIDIA H200 (140GB), float64:
@@ -532,6 +543,8 @@ torchrun --standalone --nproc_per_node=4 examples/distributed/distributed_solve.
 - `SparseFactorization` - Kept factors from `A.factorize()` (cuDSS on CUDA, SuperLU on the CPU): repeated, adjoint and differentiable solves, `refactor()` for new values
 - `CUDSS_CACHE` - cuDSS analyses and factors kept per sparsity pattern behind every cuDSS solve (`stats()`, `clear()`, `set_limits()`, `enabled`)
 - `CudssError` / `CudssFactorizationError` - A failed cuDSS phase / a factorization cuDSS reports as failed
+- `CudssOptions` - Named cuDSS settings (`ir_n_steps`, pivoting, matching, reordering, `host_nthreads`) for `cudss_options=` / `factorize(options=)`
+- `SolveAccuracyError` / `SolveAccuracyWarning` / `SolverFallbackWarning` - A failed `check_residual` (raised / warned) / a cuDSS solve redone by SciPy (`on_failure="fallback"`)
 
 #### Class Hierarchy
 
