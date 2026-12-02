@@ -117,8 +117,9 @@ class SolveInfo:
         Whether the solver reported convergence within the requested
         tolerance / maxiter.
     method : str
-        Method actually used (after ``method='auto'`` resolution; ``"lu"``
-        after a fallback).
+        Method actually used (after ``method='auto'`` resolution: on cuDSS,
+        ``"ldlh"`` / ``"cholesky"`` for a complex matrix typed ``"hermitian"``
+        / ``"hpd"``; ``"lu"`` after a fallback).
     backend : str
         Backend actually dispatched to (after ``backend='auto'``; ``"scipy"``
         after a fallback).

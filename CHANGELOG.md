@@ -143,7 +143,9 @@ backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
   ignored. This reaches `torch_sla.solve(..., matrix_type=...)` and
   `SolverConfig(matrix_type=...)` too. `spsolve`'s and `torch_sla.solve`'s
   `matrix_type` now default to `None` (not given; `"general"` as before), and
-  the verbose line prints a type only when one was given.
+  the verbose line prints a type only when one was given. The verbose line,
+  `info["method"]` and `SolveInfo.method` name the factorisation of such a
+  solve: `"ldlh"` or `"cholesky"`.
 
 ### Fixed
 

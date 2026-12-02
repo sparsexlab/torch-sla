@@ -1359,7 +1359,7 @@ def test_spsolve_and_verbose_line_of_the_hermitian_route(monkeypatch, capsys):
     assert _rel(x, torch.linalg.solve(_dense(val, row, col, N), b)) < 1e-10
     SparseTensor(val, row, col, (N, N)).solve(b, matrix_type="hermitian", verbose=True)
     out = capsys.readouterr().out
-    assert "matrix_type=hermitian, backend=cudss, method=auto" in out
+    assert "matrix_type=hermitian, backend=cudss, method=ldlh" in out
 
 
 @needs_cuda

@@ -527,7 +527,9 @@ def spsolve(
         condition always propagates.
     info : dict, optional
         Filled with ``backend`` and ``method`` (those that produced the result:
-        ``"scipy"`` / ``"lu"`` after a fallback), ``fallback`` (bool),
+        ``"scipy"`` / ``"lu"`` after a fallback; for a complex matrix typed
+        ``"hermitian"`` / ``"hpd"`` on cuDSS with an automatic method, the
+        factorisation, ``"ldlh"`` / ``"cholesky"``), ``fallback`` (bool),
         ``relative_residual`` (``max_j rho_j`` of the check, NaN when none ran)
         and ``npivots`` (cuDSS's count of perturbed pivots, read only when
         ``info`` is given; ``None`` on other backends and after a fallback).
@@ -625,17 +627,23 @@ def spsolve(
         raise ValueError(f"Method '{method}' not supported by backend '{backend}'. "
                         f"Available methods: {valid_methods}")
 
+    # The generic cuDSS solve (method still "auto") factorises with the matrix
+    # type: the verbose line and ``info`` name that factorisation.
+    shown_method = method
+    if backend == "cudss" and method not in ("lu", "cholesky", "ldlt"):
+        shown_method = _cudss_factorisation(matrix_type, val.dtype)
+
     if verbose:
         dtype_str = str(val.dtype).replace("torch.", "")
         given = "" if matrix_type is None else f", matrix_type={matrix_type}"
         print(
             f"[torch-sla] solve: n={n}, nnz={val.numel()}, dtype={dtype_str}, "
             f"device={device.type}, symmetric={bool(is_symmetric)}, spd={bool(is_spd)}{given}, "
-            f"backend={backend}, method={method}"
+            f"backend={backend}, method={shown_method}"
         )
 
     # What produced the result, for ``info`` (updated after a fallback).
-    report = {"backend": backend, "method": method, "fallback": False,
+    report = {"backend": backend, "method": shown_method, "fallback": False,
               "relative_residual": float("nan"), "npivots": None}
 
     # ========================================================================
@@ -795,6 +803,22 @@ def spsolve(
 def _publish(info, report):
     if info is not None:
         info.update(report)
+
+
+# The factorisation the generic cuDSS solve runs for a (normalised) matrix type.
+_CUDSS_FACTORISATIONS = {"general": "lu", "symmetric": "ldlt", "spd": "cholesky",
+                         "hermitian": "ldlh", "hpd": "cholesky"}
+
+
+def _cudss_factorisation(matrix_type, dtype):
+    """``"lu"``, ``"ldlt"``, ``"cholesky"`` or ``"ldlh"``: what the generic cuDSS
+    solve factorises with for ``matrix_type`` (``None``: general) and values of
+    ``dtype`` (a complex ``spd`` is ``hpd``, a real ``hermitian`` / ``hpd`` is
+    ``symmetric`` / ``spd``); ``"auto"`` while a type is still to be detected."""
+    mt = "general" if matrix_type is None else matrix_type
+    if isinstance(mt, str) and mt.lower() == "auto":
+        return "auto"
+    return _CUDSS_FACTORISATIONS[_nvmath._normalise_matrix_type(mt, dtype)]
 
 
 def _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
