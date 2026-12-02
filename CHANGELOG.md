@@ -5,6 +5,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-02
+
 cuDSS solves stop redoing work they have already done. The symbolic analysis is
 85 to 95 % of a cuDSS solve of 0.4.1; a repeated solve now costs only the
 triangular solves, and new values of a known pattern only the numeric
