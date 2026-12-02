@@ -249,6 +249,146 @@ cuDSS 的反向传播、CUDA 上行列式的梯度 —— 都从 :data:`torch_sl
 
 ----
 
+.. _cudss-accuracy:
+
+cuDSS:选项、残差检查与回退
+--------------------------
+
+**具名选项。** :class:`~torch_sla.CudssOptions` 给出值得调整的 cuDSS 设置 —— 迭代精化、
+选主元、匹配、重排序以及重排序所用的主机线程数。``solve``、``solve_batch``、``spsolve``、
+``spsolve_batch_*`` 系列函数、:func:`torch_sla.solve` 和 :class:`~torch_sla.SolverConfig`
+通过 ``cudss_options=`` 接受它, :meth:`~torch_sla.SparseTensor.factorize` 通过
+``options=`` 接受它。选项同时作用于前向和伴随求解,并且是 :data:`~torch_sla.CUDSS_CACHE`
+中计划键的一部分(相同的选项共享计划,不同的选项不共享)。其他后端忽略它。
+
+.. code-block:: python
+
+   from torch_sla import CudssOptions
+
+   opts = CudssOptions(ir_n_steps=1)                  # one refinement step per solve
+   x = A.solve(b, backend="cudss", cudss_options=opts)
+   with A.factorize(options=opts) as fac:
+       x = fac.solve(b)
+
+   # a faster first solve of a new pattern: 16 host threads for the reordering
+   opts = CudssOptions(host_nthreads=16, threading_lib="/path/to/libcudss_mtlayer_gomp.so.1")
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 26 48
+
+   * - 字段
+     - cuDSS 参数
+     - 取值
+   * - ``ir_n_steps``
+     - ``IR_N_STEPS``
+     - 每次求解的精化步数, ``>= 0`` (cuDSS 默认 0)
+   * - ``pivot_type``
+     - ``PIVOT_TYPE``
+     - ``"auto"``、``"none"``、``"col"``、``"row"``、``"diagonal"``、
+       ``"local_block"``、``"bunch_kaufman"``
+   * - ``pivot_threshold``、``pivot_epsilon``
+     - ``PIVOT_THRESHOLD``、``PIVOT_EPSILON``
+     - 有限数值
+   * - ``pivot_epsilon_alg``
+     - ``PIVOT_EPSILON_ALG``
+     - ``"default"``、``"scaled"``、``"static"``
+   * - ``matching``
+     - ``MATCHING_ALG``
+     - ``"auto"``、``"none"``、``"max_diag_count"``、``"max_diag_product"``、
+       ``"max_diag_sum"``、``"max_min_diag"``、``"max_min_diag_alt"``
+   * - ``reordering``
+     - ``REORDERING_ALG``
+     - ``"default"``、``"nd"``、``"amd"``、``"colamd"``、``"btf_colamd"``、``"none"``
+   * - ``host_nthreads``
+     - ``HOST_NTHREADS``
+     - ``>= 1``;需要线程层(``threading_lib`` 或环境变量 ``CUDSS_THREADING_LIB``)
+   * - ``extra``
+     - 任意 ``ConfigParam``
+     - 原样传入的 ``{name: number}`` 设置,风险自负(不能设置上面字段所对应的参数)
+
+**何时使用** ``ir_n_steps=1``。cuDSS 的因子偶尔会比平常差得多。在 1344 个复对称 Maxwell
+系统(13 853 个未知数,LDLᵀ)上,相对残差 ``||A x - b||_inf / ||b||_inf`` 的中位数是
+2.7e-13,最大却到 5.9e-10,而这些矩阵的条件数并不比典型矩阵差,且用同一组因子多次求解时
+残差会变化;任何选主元、匹配或阈值设置都消除不了它。cuDSS 的一步迭代精化把其中最差的降到
+4e-14,每次分解 + 求解多花约 8% 时间(LU 相同;更多步数没有进一步改善)。在一个对称不定的
+鞍点系统(带 ``-1e-8`` 对角乘子的二维 Laplace 算子,1 125 和 12 500 个未知数)上,它把残差
+从 3e-8 到 5e-8 降到 3e-16 到 5e-16(SciPy 的 SuperLU:1e-15)。保留因子的求解相对代价更高:
+那里是普通求解的 1.5 到 1.9 倍(精化多做一次稀疏乘积和一次三角求解),而重新分解 + 求解只多
+9% 到 16%。需要接近机器精度的
+残差时(生成训练数据、对大量求解求导)或残差检查(见下)失败时请打开它。cuDSS 拒绝的设置 ——
+对称类型的 ``"bunch_kaufman"`` 以及全局 ``"col"`` / ``"row"`` 选主元(cuDSS 0.8)——
+抛出 :class:`~torch_sla.CudssError`。不提供 ``DETERMINISTIC_MODE``:它在 cuDSS 0.8 上
+使进程中止。
+
+**主机线程。** cuDSS 在主机上做重排序,而重排序占新模式首次求解的大部分时间。使用 cuDSS 的
+线程层(``libcudss_mtlayer_gomp.so``,与 ``libcudss`` 一同发布)和 ``host_nthreads=16``
+时,它在 1 万到 100 万未知数上快了 2.4 到 5.4 倍。库路径通过 ``threading_lib`` 或
+``CUDSS_THREADING_LIB`` 给出;两者都没有时,cuDSS 求解使用这些选项时 ``host_nthreads``
+抛出 ``ValueError``。
+
+**残差检查。** ``check_residual=tol`` (``solve``、``solve_batch``、``spsolve``、
+:func:`torch_sla.solve`、:class:`~torch_sla.SolverConfig` 和 ``SparseFactorization.solve``
+均支持)在求解之后对每个右端项 ``j`` 检查
+
+.. math::
+
+   \rho_j = \frac{\lVert b_j - A x_j \rVert_\infty}{\lVert b_j \rVert_\infty} \le \mathrm{tol}
+
+(分解的伴随求解用 ``A^H``;非有限数据给出 NaN,判为失败; ``b_j = 0`` 给出 0 或无穷大)。
+它只花一次稀疏乘积,不记录计算图,对所有后端都可用。该乘积用 ``index_add_`` 求和,
+其 CUDA 实现使用原子加法,所以报告的残差最后几位可能逐次不同;在
+``torch.use_deterministic_algorithms(True)`` 下 PyTorch 改用其确定性实现(PyTorch 2.12
+实测:检查照常运行,不会被拒绝)。``on_failure`` 决定检查失败时的行为:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 42 38
+
+   * - ``on_failure``
+     - 检查失败
+     - :class:`~torch_sla.CudssError`
+   * - ``"raise"`` (默认)
+     - :class:`~torch_sla.SolveAccuracyError` (``relative_residual``、
+       ``tolerance``、``backend``)
+     - 向上传播
+   * - ``"warn"``
+     - :class:`~torch_sla.SolveAccuracyWarning`;返回结果
+     - 向上传播
+   * - ``"fallback"``
+     - 用 SciPy 的 SuperLU 重新求解
+     - 用 SciPy 的 SuperLU 重新求解(没有 ``check_residual`` 时也是)
+
+**回退** 只针对 cuDSS(其他后端把 ``"fallback"`` 当作 ``"raise"``):系统在 CPU 上由
+SciPy 的稀疏 LU 重新求解,结果移回原设备;SciPy 求解完成后, :class:`~torch_sla.SolverFallbackWarning`
+说明原因(残差和容差,或 cuDSS 的错误), ``CUDSS_CACHE.stats()["fallbacks"]`` 计数。
+精确奇异的矩阵使 SciPy 抛出它自己的错误,不发警告也不计数。
+回退的结果同样被检查(失败则抛出 ``backend="scipy"`` 的
+:class:`~torch_sla.SolveAccuracyError`),其反向传播也在 SciPy 上进行。显存不足不是 cuDSS
+错误,总是向上传播。``spsolve(..., info={})`` 和 ``torch_sla.solve(..., return_info=True)``
+报告产生结果的后端和方法、``fallback``、``relative_residual`` 和 ``npivots`` (只在请求时
+从 cuDSS 读取)。
+
+批量中(批量 ``SparseTensor``、``solve_batch``)每个系统单独检查:``"raise"`` 在第一个
+失败的系统处停止, ``"warn"`` 对每个失败的系统发出警告, ``"fallback"`` 只重新求解失败的系统。
+
+:meth:`SparseFactorization.solve <torch_sla.SparseFactorization.solve>` 用对象自己保存的
+矩阵副本做检查。使用 ``"fallback"`` 时,检查失败的求解改用该副本的 SuperLU 因子重新求解,
+这些因子在第一次回退时建立并保留到 ``refactor()`` / ``free()``;之后的求解仍然先用 cuDSS,
+``info()`` 报告 ``relative_residual`` 和 ``fallbacks``。``fac.solve`` 中的 cuDSS 错误
+无论 ``on_failure`` 为何都会释放因子并向上传播(对象没有保留可用于重建的数值副本)。
+
+.. code-block:: python
+
+   x = A.solve(b, backend="cudss", check_residual=1e-10, on_failure="fallback")
+
+   with SolverConfig(backend="cudss", cudss_options=CudssOptions(ir_n_steps=1),
+                     check_residual=1e-10, on_failure="warn"):
+       x, info = torch_sla.solve(A, b, return_info=True)
+   info.relative_residual, info.fallback, info.npivots
+
+----
+
 .. _direct-vs-iterative:
 
 直接法 vs 迭代法:精度与复杂度

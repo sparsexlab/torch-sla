@@ -16,14 +16,22 @@ import numpy as np
 import torch
 from torch.autograd.function import Function
 
+from . import accuracy as _acc
 from .backends import is_cudss_available, is_scipy_available
 from .backends import nvmath_backend as _nvb
+from .backends.cudss_options import check_options
 
 __all__ = ["SparseFactorization"]
 
 _FLOAT_DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
 _MATRIX_TYPES = ("general", "symmetric", "spd", "hermitian", "hpd")
 _REAL_OF = {torch.complex64: torch.float32, torch.complex128: torch.float64}
+
+_FREED = "this SparseFactorization was freed"
+_FREED_IN_BACKWARD = (
+    "the backward pass of a SparseFactorization.solve needs the factors the solve "
+    "used, but the factorization was freed (free(), the end of its `with` block, or "
+    "a failed cuDSS phase) before the backward pass ran; run backward first")
 
 
 def _precision(dtype):
@@ -71,6 +79,29 @@ def _check_pattern(values, row, col, n):
             f"col in [{lo_hi[1]}, {lo_hi[3]}]")
 
 
+def _superlu_solve(lu, B, adjoint, n, device, dtype):
+    """``X = A^{-1} B`` (or ``A^{-H} B``) with SuperLU factors; ``B`` / ``X`` as ``[K, n]``."""
+    Bn = B.detach().resolve_conj().resolve_neg().cpu().numpy()      # [K, n]
+    Xn = lu.solve(np.asfortranarray(Bn.T), trans="H" if adjoint else "N")
+    Xn = np.asarray(Xn).reshape(n, -1)
+    return torch.from_numpy(np.ascontiguousarray(Xn.T)).to(device=device, dtype=dtype)
+
+
+def _csc_relative_residual(A, dtype, B, X, adjoint):
+    """``max_j rho_j`` (see :mod:`torch_sla.accuracy`) for a SciPy matrix ``A`` of
+    torch dtype ``dtype``, ``B`` / ``X`` as ``[K, n]``; computed on the CPU."""
+    with torch.no_grad():
+        work = _acc._promoted(torch.empty(0, dtype=dtype), B, X)
+        Bc = B.detach().to(device="cpu", dtype=work)
+        Xc = X.detach().to(device="cpu", dtype=work)
+        if Bc.shape[0] == 0:
+            return 0.0
+        op = A.conj().transpose() if adjoint else A
+        Xn = Xc.resolve_conj().resolve_neg().numpy()
+        AX = torch.from_numpy(np.ascontiguousarray(np.asarray(op @ Xn.T).T)).to(work)
+        return _acc.relative_residual(Bc, Xc, AX)
+
+
 # ============================================================================
 # Engines behind a SparseFactorization
 # ============================================================================
@@ -99,12 +130,7 @@ class _Core:
 
     def check(self, generation, during_backward=False):
         if self.freed:
-            if during_backward:
-                raise RuntimeError(
-                    "the backward pass of a SparseFactorization.solve needs the factors the solve "
-                    "used, but the factorization was freed (free(), the end of its `with` block, or "
-                    "a failed cuDSS phase) before the backward pass ran; run backward first")
-            raise RuntimeError("this SparseFactorization was freed")
+            raise RuntimeError(_FREED_IN_BACKWARD if during_backward else _FREED)
         if self.generation != generation:
             raise RuntimeError(
                 f"the SparseFactorization was refactored after this solve (generation "
@@ -115,9 +141,11 @@ class _Core:
 class _CudssCore(_Core):
     backend = "cudss"
 
-    def __init__(self, values, row, col, n, matrix_type):
+    def __init__(self, values, row, col, n, matrix_type, config=None):
         super().__init__(row, col, n, values.dtype, values.device, matrix_type)
         self.engine = None
+        self.config = config
+        self._csr_coo = None            # (rows, cols) of the CSR pattern as int64, for checks
         with _nvb._LOCK:
             try:
                 self.engine = self._build(values)
@@ -130,7 +158,7 @@ class _CudssCore(_Core):
 
     def _build(self, values):
         engine = _nvb.CudssEngine.from_coo(values, self.row, self.col, (self.n, self.n),
-                                           self.matrix_type)
+                                           self.matrix_type, config=self.config)
         try:
             engine.factorize()
         except BaseException:
@@ -173,6 +201,29 @@ class _CudssCore(_Core):
                 raise
             self.generation += 1
 
+    def residual(self, B, X, adjoint, generation):
+        """``max_j rho_j`` of a solve of generation ``generation`` against the
+        engine's own CSR copy of the matrix (all stored entries, as given), on its
+        device. The stale ``RuntimeError`` if the values moved on, before or while
+        the product ran. The expanded CSR rows are built once (without a device
+        synchronisation) and kept until :meth:`free`."""
+        with _nvb._LOCK:
+            self.check(generation)
+            engine = self.engine
+            if self._csr_coo is None:
+                crow = engine.crow
+                with _nvb._plain_tensors():
+                    rows = torch.repeat_interleave(
+                        torch.arange(self.n, device=crow.device), (crow[1:] - crow[:-1]).long(),
+                        output_size=engine.nnz_csr)
+                    self._csr_coo = (rows, engine.ccol.long())
+            rows, cols = self._csr_coo
+            cval = engine.cval
+        rr = _acc.coo_relative_residual(rows, cols, cval, B, X, adjoint)
+        with _nvb._LOCK:
+            self.check(generation)
+        return rr
+
     def info(self):
         with _nvb._LOCK:
             out = self.engine.info() if self.engine is not None else {
@@ -188,6 +239,7 @@ class _CudssCore(_Core):
             if self.engine is not None:
                 self.engine.free()
             self.row = self.col = None
+            self._csr_coo = None
 
 
 class _ScipyCore(_Core):
@@ -200,6 +252,7 @@ class _ScipyCore(_Core):
         self._row_np = self.row.cpu().numpy()
         self._col_np = self.col.cpu().numpy()
         self.lu = None
+        self.A = None
         self.csc_nnz = None
         self._factor(values)
         self.generation = 1
@@ -211,14 +264,26 @@ class _ScipyCore(_Core):
         A = sp.coo_matrix((v, (self._row_np, self._col_np)), shape=(self.n, self.n)).tocsc()
         A.sum_duplicates()
         self.lu = spla.splu(A)
+        self.A = A                      # the matrix of the residual checks (P7)
         self.csc_nnz = int(A.nnz)
 
     def solve(self, B, adjoint, generation):
         self.check(generation)
-        Bn = B.detach().resolve_conj().resolve_neg().cpu().numpy()      # [K, n]
-        Xn = self.lu.solve(np.asfortranarray(Bn.T), trans="H" if adjoint else "N")
-        Xn = np.asarray(Xn).reshape(self.n, -1)
-        return torch.from_numpy(np.ascontiguousarray(Xn.T)).to(device=self.device, dtype=self.dtype)
+        lu = self.lu                    # a local reference: free() may run concurrently
+        if lu is None:
+            raise RuntimeError(_FREED)
+        return _superlu_solve(lu, B, adjoint, self.n, self.device, self.dtype)
+
+    def residual(self, B, X, adjoint, generation):
+        """``max_j rho_j`` of a solve of generation ``generation`` against the kept
+        CSC matrix (on the CPU); the stale ``RuntimeError`` if the values moved on."""
+        self.check(generation)
+        A = self.A
+        if A is None:
+            raise RuntimeError(_FREED)
+        rr = _csc_relative_residual(A, self.dtype, B, X, adjoint)
+        self.check(generation)
+        return rr
 
     def refactor(self, values):
         self.check(self.generation)
@@ -242,8 +307,85 @@ class _ScipyCore(_Core):
     def free(self):
         self._freed = True
         self.lu = None
+        self.A = None
         self.row = self.col = None
         self._row_np = self._col_np = None
+
+
+class _FallbackCore:
+    """SuperLU of a cuDSS core's own CSR copy of the matrix: what a
+    :class:`SparseFactorization` on cuDSS falls back to after a failed residual
+    check (``on_failure="fallback"``).
+
+    Built at the first fallback, kept for later ones, discarded by the owner's
+    ``refactor()`` / ``free()``. It factorises all stored entries as given (the
+    matrix of the residual check) with LU, solves on the CPU and returns results
+    on the owner's device and dtype. The generation, the CSR values (copied) and
+    the COO pattern are read in one acquisition of the lock, so the factors
+    always belong to :attr:`generation`; its graphs are checked against the
+    owner's generation, so the backward pass of a fallen-back solve uses these
+    factors and raises after a refactor or free like any other.
+    """
+
+    backend = "scipy"
+
+    def __init__(self, owner):
+        if not is_scipy_available():
+            raise RuntimeError("SciPy is not available. Install with: pip install scipy")
+        import scipy.sparse as sp
+        import scipy.sparse.linalg as spla
+        with _nvb._LOCK:
+            if owner.freed:
+                raise RuntimeError(_FREED)
+            generation = owner.generation
+            engine = owner.engine
+            with _nvb._plain_tensors():
+                # copies: on host tensors .cpu().numpy() would alias the engine's buffers
+                crow = engine.crow.detach().to("cpu", copy=True).numpy().astype(np.int64)
+                ccol = engine.ccol.detach().to("cpu", copy=True).numpy().astype(np.int64)
+                cval = engine.cval.detach().to("cpu", copy=True).numpy()
+            row, col = owner.row, owner.col
+        n = owner.n
+        A = sp.csr_matrix((cval, ccol, crow), shape=(n, n)).tocsc()
+        self.lu = spla.splu(A)
+        self.A = A
+        self.owner = owner
+        self.row, self.col = row, col      # the COO pattern of the values (for gradients)
+        self.n = n
+        self.dtype = owner.dtype
+        self.device = owner.device
+        self.generation = generation
+
+    @property
+    def freed(self):
+        return self.lu is None or self.owner.freed
+
+    def check(self, generation, during_backward=False):
+        self.owner.check(generation, during_backward)
+        if self.generation != generation:
+            raise RuntimeError("the SciPy fallback factors belong to another generation of this "
+                               "SparseFactorization")
+        if self.lu is None:
+            raise RuntimeError("the SciPy fallback factors of this SparseFactorization were released")
+
+    def solve(self, B, adjoint, generation):
+        self.check(generation)
+        lu = self.lu                    # a local reference: free() may run concurrently
+        if lu is None:
+            raise RuntimeError("the SciPy fallback factors of this SparseFactorization were released")
+        return _superlu_solve(lu, B, adjoint, self.n, self.device, self.dtype)
+
+    def residual(self, B, X, adjoint, generation):
+        self.check(generation)
+        A = self.A
+        if A is None:
+            raise RuntimeError("the SciPy fallback factors of this SparseFactorization were released")
+        return _csc_relative_residual(A, self.dtype, B, X, adjoint)
+
+    def free(self):
+        self.lu = None
+        self.A = None
+        self.row = self.col = None
 
 
 # ============================================================================
@@ -280,14 +422,20 @@ class _FactorizationSolve(Function):
         if not (need_values or need_B):
             return None, None, None, None, None
         core.check(ctx.generation, during_backward=True)
+        # local references: a concurrent free() must give a RuntimeError, not a
+        # None index (which would broadcast into a wrongly shaped gradient)
+        row, col = core.row, core.col
+        if row is None or col is None:
+            core.check(ctx.generation, during_backward=True)
+            raise RuntimeError(_FREED_IN_BACKWARD)
         L = _FactorizationSolve.apply(values if need_values else None, grad_X, core,
                                       ctx.generation, not ctx.adjoint)
         grad_values = None
         if need_values:
             if not ctx.adjoint:
-                grad_values = -(L[:, core.row] * X[:, core.col].conj()).sum(0)
+                grad_values = -(L[:, row] * X[:, col].conj()).sum(0)
             else:
-                grad_values = -(L[:, core.col].conj() * X[:, core.row]).sum(0)
+                grad_values = -(L[:, col].conj() * X[:, row]).sum(0)
         return grad_values, (L if need_B else None), None, None, None
 
 
@@ -302,7 +450,10 @@ def _resolve_backend(backend, device, device_checks=True):
     if bk == "auto":
         bk = "cudss" if device.type == "cuda" else "scipy"
     if bk == "cudss":
-        if device_checks:
+        # The stand-in binding of the tests reads host memory: while it is
+        # installed (_ALLOW_HOST_TENSORS), the device and availability gates
+        # are not applied.
+        if device_checks and not _nvb._ALLOW_HOST_TENSORS:
             if device.type != "cuda":
                 raise ValueError(
                     f"backend='cudss' needs a CUDA matrix, got one on {device}; use backend='scipy' "
@@ -370,6 +521,9 @@ class SparseFactorization:
     backend : str, optional
         ``"auto"`` (default: ``"cudss"`` for a CUDA matrix, ``"scipy"`` for a
         CPU matrix), ``"cudss"`` or ``"scipy"``.
+    options : CudssOptions, optional
+        Named cuDSS settings of the factorization and of every solve with it
+        (e.g. ``CudssOptions(ir_n_steps=1)``); the SciPy backend ignores them.
 
     Attributes
     ----------
@@ -401,7 +555,8 @@ class SparseFactorization:
         ``A`` is batched or block-sparse.
     TypeError
         ``A`` has a dtype other than float32, float64, complex64, complex128,
-        or index tensors that are not integer tensors.
+        index tensors that are not integer tensors, or ``options`` that is not a
+        :class:`~torch_sla.CudssOptions`.
     RuntimeError
         ``backend="cudss"`` and cuDSS (nvmath-python) is not installed, or the
         factorization failed (:class:`~torch_sla.CudssFactorizationError` when
@@ -442,6 +597,24 @@ class SparseFactorization:
     come from :data:`~torch_sla.CUDSS_CACHE` and do not count against its
     budget.
 
+    **Accuracy.** ``solve(b, check_residual=tol)`` checks
+    ``||b_j - op(A) x_j||_inf / ||b_j||_inf <= tol`` for every right-hand side
+    against the object's own copy of the matrix (all stored entries as given).
+    With ``on_failure="fallback"`` a cuDSS factorization that fails the check
+    solves again with SciPy's SuperLU of that copy (built at the first fallback
+    and kept until :meth:`refactor` / :meth:`free`; the cuDSS factors stay in
+    use for later solves), and the backward pass of such a solve uses the
+    SuperLU factors. A :class:`~torch_sla.CudssError` during a solve still
+    releases the factors and propagates. :meth:`info` reports the last check's
+    ``relative_residual`` and the number of ``fallbacks``.
+
+    **Threads.** :meth:`solve` may run from several threads at once (the calls
+    into cuDSS are serialised). :meth:`refactor` and :meth:`free` must not run
+    while a solve of the same object is in progress; if one does, the solve,
+    its residual check, its fallback or a later backward pass raises the
+    ``RuntimeError`` of a refactored or freed factorization rather than return
+    results that belong to other values.
+
     Examples
     --------
     >>> import torch
@@ -454,13 +627,18 @@ class SparseFactorization:
     torch.Size([3, 4])
     """
 
-    def __init__(self, A, matrix_type="auto", backend="auto"):
-        self._setup(A, matrix_type, backend, device_checks=True)
+    def __init__(self, A, matrix_type="auto", backend="auto", options=None):
+        self._setup(A, matrix_type, backend, device_checks=True, options=options)
 
-    def _setup(self, A, matrix_type, backend, device_checks=True):
+    def _setup(self, A, matrix_type, backend, device_checks=True, options=None):
         from .sparse_tensor import SparseTensor
         self._core = None
         self._values = None
+        self._fallback = None
+        self._relative_residual = float("nan")
+        self._fallbacks = 0
+        check_options(options, "options")
+        self.options = options
         if not isinstance(A, SparseTensor):
             raise TypeError(f"A must be a SparseTensor, got {type(A).__name__}")
         if not A.is_square:
@@ -478,10 +656,13 @@ class SparseFactorization:
         bk = _resolve_backend(backend, device, device_checks)
         n = int(A.sparse_shape[0])
         values = A.values
+        # cuDSS only: the configuration (ValueError for host_nthreads without a
+        # threading layer) before anything is built; other backends ignore it.
+        config = options.to_config() if (bk == "cudss" and options is not None) else None
         _check_pattern(values, A.row_indices, A.col_indices, n)
         mtype = _resolve_matrix_type(matrix_type, A)
         if bk == "cudss":
-            core = _CudssCore(values, A.row_indices, A.col_indices, n, mtype)
+            core = _CudssCore(values, A.row_indices, A.col_indices, n, mtype, config)
         else:
             core = _ScipyCore(values, A.row_indices, A.col_indices, n, mtype)
         self._core = core
@@ -520,11 +701,19 @@ class SparseFactorization:
             ``factorization_seconds``, ``has_twin``.
             SciPy: ``matrix_type`` (as given or detected), ``n``, ``nnz``,
             ``factor_nnz``, ``generation``.
+            Both: ``relative_residual`` (``max_j rho_j`` of the last solve with
+            ``check_residual``, also one that raised -- after a fallback that of
+            the fallback's result; NaN before any checked solve and after
+            :meth:`refactor`) and ``fallbacks`` (solves redone by SciPy over the
+            object's life).
         """
-        return self._core.info()
+        out = dict(self._core.info())
+        out["relative_residual"] = self._relative_residual
+        out["fallbacks"] = self._fallbacks
+        return out
 
     # ------------------------------------------------------------------ #
-    def solve(self, b, *, adjoint=False, batched=False):
+    def solve(self, b, *, adjoint=False, batched=False, check_residual=None, on_failure="raise"):
         r"""Solve ``A x = b`` (or ``A^H x = b``) with the kept factors.
 
         Parameters
@@ -540,6 +729,21 @@ class SparseFactorization:
             Solve with the conjugate transpose ``A^H``.
         batched : bool, optional
             Interpret ``b`` as a batch of vectors (last dimension ``N``).
+        check_residual : float, optional
+            Check the result: ``||b_j - op(A) x_j||_inf / ||b_j||_inf <=
+            check_residual`` for every right-hand side ``j`` (``op(A) = A^H`` for
+            an adjoint solve), against the object's own copy of the matrix and
+            without recording a graph; every entry must be finite. On cuDSS the
+            product sums with ``index_add_``, which adds atomically on CUDA;
+            under ``torch.use_deterministic_algorithms(True)`` PyTorch uses its
+            deterministic implementation instead (measured with PyTorch 2.12).
+        on_failure : {"raise", "warn", "fallback"}, optional
+            What a failed check does: raise
+            :class:`~torch_sla.SolveAccuracyError` (default), warn
+            (:class:`~torch_sla.SolveAccuracyWarning`) and return the result,
+            or -- on cuDSS -- solve again with SciPy's SuperLU
+            (:class:`~torch_sla.SolverFallbackWarning`; the result is checked
+            too). On the SciPy backend ``"fallback"`` raises.
 
         Returns
         -------
@@ -551,12 +755,17 @@ class SparseFactorization:
         Raises
         ------
         ValueError
-            A 0-dimensional ``b``, a shape that does not fit, or ``b`` on another device.
+            A 0-dimensional ``b``, a shape that does not fit, or ``b`` on another
+            device; an invalid ``check_residual`` / ``on_failure``.
         TypeError
             ``b`` of another precision (or not floating point / complex).
         RuntimeError
             The factorization was freed.
+        SolveAccuracyError
+            A failed check with ``on_failure="raise"``, or a fallback whose
+            result failed it too.
         """
+        check_residual, on_failure = _acc.check_arguments(check_residual, on_failure)
         if self.freed:
             raise RuntimeError("solve() on a freed SparseFactorization")
         if not isinstance(b, torch.Tensor):
@@ -576,6 +785,8 @@ class SparseFactorization:
             raise ValueError(f"b must be on {self.device}, got {b.device}")
         result_dtype = torch.promote_types(self.dtype, b.dtype)
         if b.numel() == 0:
+            if check_residual is not None:
+                self._relative_residual = 0.0          # no right-hand side
             return b.to(result_dtype).clone()
 
         if batched:
@@ -595,28 +806,84 @@ class SparseFactorization:
             def finish(X):
                 return X.t()
 
-        if self.dtype.is_complex and not b.dtype.is_complex:
-            X = self._apply(B.to(self.dtype), adjoint)
-        elif not self.dtype.is_complex and b.dtype.is_complex:
-            K = B.shape[0]
-            R = B.resolve_conj().resolve_neg()
-            X2 = self._apply(torch.cat([R.real, R.imag], dim=0), adjoint)
-            X = torch.complex(X2[:K], X2[K:])
-        else:
-            X = self._apply(B, adjoint)
+        generation = self._core.generation      # everything below belongs to this generation
+        X = self._solve_rows(self._core, B, adjoint, generation)
+        if check_residual is not None:
+            X = self._checked(X, B, adjoint, check_residual, on_failure, generation)
         return finish(X)
 
-    def _apply(self, B, adjoint):
-        core = self._core
+    def _solve_rows(self, core, B, adjoint, generation):
+        """``X`` (``[K, n]``) for right-hand sides ``B`` (``[K, n]``, any dtype of the precision)."""
+        if self.dtype.is_complex and not B.dtype.is_complex:
+            return self._apply(core, B.to(self.dtype), adjoint, generation)
+        if not self.dtype.is_complex and B.dtype.is_complex:
+            K = B.shape[0]
+            R = B.resolve_conj().resolve_neg()
+            X2 = self._apply(core, torch.cat([R.real, R.imag], dim=0), adjoint, generation)
+            return torch.complex(X2[:K], X2[K:])
+        return self._apply(core, B, adjoint, generation)
+
+    def _checked(self, X, B, adjoint, tol, on_failure, generation):
+        """The residual check of :meth:`solve` (of generation ``generation``) and
+        what a failure does. The fallback warns and counts once SciPy has solved."""
+        rr = self._core.residual(B, X, adjoint, generation)
+        self._relative_residual = rr
+        if _acc.passes(rr, tol):
+            return X
+        if on_failure == "fallback" and self.backend == "cudss":
+            fallback = self._fallback_core(generation)
+            X = self._solve_rows(fallback, B, adjoint, generation)
+            _acc.warn_fallback(rr, tol, stacklevel=4)
+            with _nvb._LOCK:
+                self._fallbacks += 1
+            rr = fallback.residual(B, X, adjoint, generation)
+            self._relative_residual = rr
+            if not _acc.passes(rr, tol):
+                raise _acc.accuracy_error(rr, tol, "scipy")
+            return X
+        if on_failure == "warn":
+            _acc.warn_accuracy(rr, tol, self.backend, stacklevel=4)
+            return X
+        raise _acc.accuracy_error(rr, tol, self.backend)
+
+    def _fallback_core(self, generation):
+        """The SciPy fallback factors of generation ``generation``: the kept ones,
+        or new ones, installed only while the object is alive and still at that
+        generation (else they are freed and the stale ``RuntimeError`` raised)."""
+        with _nvb._LOCK:
+            kept = self._fallback
+            if kept is not None and not kept.freed and kept.generation == generation:
+                return kept
+        new = _FallbackCore(self._core)             # SuperLU runs outside the lock
+        with _nvb._LOCK:
+            core = self._core
+            if core.freed or core.generation != generation or new.generation != generation:
+                new.free()
+                core.check(generation)
+                raise RuntimeError(
+                    "the SparseFactorization changed while its SciPy fallback was built")
+            old, self._fallback = self._fallback, new
+        if old is not None:
+            old.free()
+        return new
+
+    def _apply(self, core, B, adjoint, generation):
         values = self._values
         try:
             if torch.is_grad_enabled() and (B.requires_grad or (values is not None and values.requires_grad)):
-                return _FactorizationSolve.apply(values, B, core, core.generation, bool(adjoint))
-            return core.solve(B, bool(adjoint), core.generation)
+                return _FactorizationSolve.apply(values, B, core, generation, bool(adjoint))
+            return core.solve(B, bool(adjoint), generation)
         except BaseException:
-            if core.freed:                     # a failed solve released the factors
+            if self._core.freed:               # a failed solve released the factors
                 self._values = None
+                self._drop_fallback()
             raise
+
+    def _drop_fallback(self):
+        with _nvb._LOCK:
+            fallback, self._fallback = self._fallback, None
+        if fallback is not None:
+            fallback.free()
 
     # ------------------------------------------------------------------ #
     def refactor(self, values):
@@ -675,6 +942,8 @@ class SparseFactorization:
             raise ValueError(
                 f"refactor() needs values of shape [{self._core.nnz}], got {tuple(values.shape)}")
         self._values = None
+        self._drop_fallback()                  # SciPy factors of the old values
+        self._relative_residual = float("nan")
         self._core.refactor(values)
         self._values = values if values.requires_grad else None
         if new_row is not None:
@@ -712,6 +981,7 @@ class SparseFactorization:
         :meth:`refactor` calls, and backward passes of earlier solves, raise."""
         if self._core is not None:
             self._core.free()
+        self._drop_fallback()
         self._values = None
 
     def __enter__(self):

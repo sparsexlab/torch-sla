@@ -37,10 +37,14 @@ Usage:
 """
 
 import warnings
+from collections.abc import MutableMapping
+
 import torch
 from torch.autograd.function import Function
 from typing import Tuple, Optional, Union, Literal
 
+from . import accuracy as _acc
+from .backends.cudss_options import check_options
 from .backends import (
     is_scipy_available,
     is_pytorch_available,
@@ -220,19 +224,21 @@ class SparseLinearSolvePyAMG(Function):
         return gradval, None, None, None, gradb, None, None, None
 
 
-def _cudss_backward(val, row, col, shape, u, gradu, matrix_type):
+def _cudss_backward(val, row, col, shape, u, gradu, matrix_type, config=None):
     """Gradients of a cuDSS solve ``A u = b`` of the given matrix type.
 
     The adjoint system ``A^H gradb = gradu`` is solved by ``nvmath_solve`` with
-    the forward values and ``adjoint=True``: Hermitian types and real symmetric
-    matrices reuse the forward factors as they are, complex symmetric ones by
-    conjugating the right-hand side and the result (``A^H = conj(A)``), and a
-    general matrix uses the plan of ``A^H`` (a second cache entry). With
-    ``CUDSS_CACHE`` enabled no analysis runs for a pattern the forward pass has
-    seen.
+    the forward values, the forward configuration (``config``: the cuDSS
+    options apply to the adjoint solve as well) and ``adjoint=True``: Hermitian
+    types and real symmetric matrices reuse the forward factors as they are,
+    complex symmetric ones by conjugating the right-hand side and the result
+    (``A^H = conj(A)``), and a general matrix uses the plan of ``A^H`` (a second
+    cache entry). With ``CUDSS_CACHE`` enabled no analysis runs for a pattern
+    the forward pass has seen.
     """
     gradb = _adjoint_solve(
-        lambda rhs: _nvmath.nvmath_solve(val, row, col, shape, rhs, matrix_type, adjoint=True),
+        lambda rhs: _nvmath.nvmath_solve(val, row, col, shape, rhs, matrix_type, adjoint=True,
+                                         config=config),
         gradu)
     gradval = -gradb[row] * u[col].conj()
     if gradval.dim() == 2:
@@ -245,69 +251,76 @@ class SparseLinearSolveCuDSS(Function):
 
     ``matrix_type="auto"`` is resolved once in ``forward``; the backward pass
     solves the adjoint system with the same type and the same cuDSS plan.
+    ``config`` is the frozen cuDSS configuration (``CudssOptions.to_config()``)
+    of both solves; ``report``, a dict or ``None``, receives ``npivots``.
     """
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b, matrix_type):
+    def forward(ctx, val, row, col, shape, b, matrix_type, config=None, report=None):
         if isinstance(matrix_type, str) and matrix_type.lower() == "auto":
             matrix_type = _nvmath.detect_matrix_type(val, row, col, shape)
-        u = _nvmath.nvmath_solve(val, row, col, shape, b, matrix_type)
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, matrix_type, config=config, info=report)
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
         ctx.matrix_type = matrix_type
+        ctx.config = config
         return u
 
     @staticmethod
     def backward(ctx, gradu):
         val, row, col, u = ctx.saved_tensors
-        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, ctx.matrix_type)
-        return gradval, None, None, None, gradb, None
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, ctx.matrix_type,
+                                         ctx.config)
+        return gradval, None, None, None, gradb, None, None, None
 
 
 class SparseLinearSolveCuDSSLU(Function):
     """cuDSS LU solver with gradient support"""
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b):
-        u = _nvmath.nvmath_solve(val, row, col, shape, b, "general")
+    def forward(ctx, val, row, col, shape, b, config=None, report=None):
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, "general", config=config, info=report)
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
+        ctx.config = config
         return u
 
     @staticmethod
     def backward(ctx, gradu):
         val, row, col, u = ctx.saved_tensors
         # A^H through the cached plan of A^H (cuDSS cannot transpose its factors).
-        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "general")
-        return gradval, None, None, None, gradb
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "general", ctx.config)
+        return gradval, None, None, None, gradb, None, None
 
 
 class SparseLinearSolveCuDSSCholesky(Function):
     """cuDSS Cholesky solver with gradient support"""
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b):
-        u = _nvmath.nvmath_solve(val, row, col, shape, b, "spd")
+    def forward(ctx, val, row, col, shape, b, config=None, report=None):
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, "spd", config=config, info=report)
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
+        ctx.config = config
         return u
 
     @staticmethod
     def backward(ctx, gradu):
         val, row, col, u = ctx.saved_tensors
         # Cholesky is Hermitian PD: A^H = A, the forward factors solve the adjoint.
-        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "spd")
-        return gradval, None, None, None, gradb
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "spd", ctx.config)
+        return gradval, None, None, None, gradb, None, None
 
 
 class SparseLinearSolveCuDSSLDLT(Function):
     """cuDSS LDLT solver with gradient support"""
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b):
-        u = _nvmath.nvmath_solve(val, row, col, shape, b, "symmetric")
+    def forward(ctx, val, row, col, shape, b, config=None, report=None):
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, "symmetric", config=config, info=report)
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
+        ctx.config = config
         return u
 
     @staticmethod
@@ -316,8 +329,9 @@ class SparseLinearSolveCuDSSLDLT(Function):
         # LDL^T is for symmetric matrices (A^T = A), real or complex: A^H =
         # conj(A), solved with the forward factors on a conjugated right-hand
         # side (a no-op for real dtypes).
-        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "symmetric")
-        return gradval, None, None, None, gradb
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "symmetric",
+                                         ctx.config)
+        return gradval, None, None, None, gradb, None, None
 
 
 class SparseLinearSolvePyTorch(Function):
@@ -432,6 +446,10 @@ def spsolve(
     preconditioner: str = "jacobi",
     mixed_precision: bool = False,
     verbose: bool = False,
+    cudss_options=None,
+    check_residual: Optional[float] = None,
+    on_failure: str = "raise",
+    info: Optional[dict] = None,
 ) -> torch.Tensor:
     """
     Solve the Sparse Linear Equation Ax = b with gradient support.
@@ -477,11 +495,53 @@ def spsolve(
         Hint that matrix is symmetric (for auto method selection)
     is_spd : bool, optional
         Hint that matrix is symmetric positive definite
+    cudss_options : CudssOptions, optional
+        Named cuDSS settings (iterative refinement, pivoting, reordering, host
+        threads, ...) for the cuDSS backend, applied to the forward and the
+        adjoint solve. Other backends ignore it. See :class:`~torch_sla.CudssOptions`.
+    check_residual : float, optional
+        Check the result: for every right-hand side ``j``, ``rho_j = ||b_j -
+        A x_j||_inf / ||b_j||_inf`` (computed after the solve, without a graph;
+        one sparse product) must be ``<= check_residual``, and every entry
+        finite. ``None`` (default): no check. The product sums with
+        ``index_add_``, which adds atomically on CUDA (the residual may differ
+        in its last bits between calls); under
+        ``torch.use_deterministic_algorithms(True)`` PyTorch uses its
+        deterministic implementation instead (measured with PyTorch 2.12: the
+        check runs, it is not refused).
+    on_failure : {"raise", "warn", "fallback"}, optional
+        What a failed check does: ``"raise"`` (default) raises
+        :class:`~torch_sla.SolveAccuracyError`; ``"warn"`` warns
+        (:class:`~torch_sla.SolveAccuracyWarning`) and returns the result;
+        ``"fallback"`` solves the system again with SciPy's SuperLU on the CPU
+        (:class:`~torch_sla.SolverFallbackWarning`, counted in
+        ``CUDSS_CACHE.stats()["fallbacks"]``; its result is checked too and is
+        differentiable through SciPy) -- on the cuDSS backend, also after a
+        :class:`~torch_sla.CudssError`, with or without a check. Any other
+        backend treats ``"fallback"`` as ``"raise"``. An out-of-memory
+        condition always propagates.
+    info : dict, optional
+        Filled with ``backend`` and ``method`` (those that produced the result:
+        ``"scipy"`` / ``"lu"`` after a fallback), ``fallback`` (bool),
+        ``relative_residual`` (``max_j rho_j`` of the check, NaN when none ran)
+        and ``npivots`` (cuDSS's count of perturbed pivots, read only when
+        ``info`` is given; ``None`` on other backends and after a fallback).
 
     Returns
     -------
     torch.Tensor
         [n] or [n, K] Solution vector (or matrix for multiple RHS)
+
+    Raises
+    ------
+    TypeError
+        ``cudss_options`` that is not ``None`` or a ``CudssOptions``.
+    ValueError
+        ``check_residual`` that is not ``None`` or a finite number ``>= 0``, an
+        unknown ``on_failure`` (both before any work).
+    SolveAccuracyError
+        The check failed with ``on_failure="raise"`` (or the result of a fallback
+        failed it).
 
     Examples
     --------
@@ -508,6 +568,12 @@ def spsolve(
     >>> b_cuda = b.cuda()
     >>> x_cuda = spsolve(val_cuda, row_cuda, col_cuda, shape, b_cuda, backend='cudss', method='lu')
     """
+    # The accuracy controls are checked before any work, on every backend.
+    check_options(cudss_options)
+    check_residual, on_failure = _acc.check_arguments(check_residual, on_failure)
+    if info is not None and not isinstance(info, MutableMapping):
+        raise TypeError(f"info must be None or a dict, got {type(info).__name__}")
+
     # Input validation
     assert val.dim() == 1, f"val must be 1D tensor, got {val.dim()}"
     assert row.dim() == 1, f"row must be 1D tensor, got {row.dim()}"
@@ -558,6 +624,57 @@ def spsolve(
             f"backend={backend}, method={method}"
         )
 
+    # What produced the result, for ``info`` (updated after a fallback).
+    report = {"backend": backend, "method": method, "fallback": False,
+              "relative_residual": float("nan"), "npivots": None}
+
+    # ========================================================================
+    # cuDSS backend (CUDA): options, checked solve, fallback to SciPy
+    # ========================================================================
+    if backend == "cudss":
+        # The stand-in binding of the tests reads host memory (P4: the device and
+        # availability gates are not applied while it is installed).
+        if not _nvmath._ALLOW_HOST_TENSORS:
+            if not val.is_cuda:
+                raise ValueError("cuDSS backend requires CUDA tensors")
+            if not is_cudss_available():
+                raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
+        # ValueError (host_nthreads without a threading layer) before any cache lookup
+        config = cudss_options.to_config() if cudss_options is not None else None
+        cudss_report = {} if info is not None else None
+        try:
+            if method == "lu":
+                x = SparseLinearSolveCuDSSLU.apply(val, row, col, shape, b, config, cudss_report)
+            elif method == "cholesky":
+                x = SparseLinearSolveCuDSSCholesky.apply(val, row, col, shape, b, config, cudss_report)
+            elif method == "ldlt":
+                x = SparseLinearSolveCuDSSLDLT.apply(val, row, col, shape, b, config, cudss_report)
+            else:
+                # Use general solver with matrix_type
+                x = SparseLinearSolveCuDSS.apply(val, row, col, shape, b, matrix_type, config,
+                                                 cudss_report)
+        except _nvmath.CudssError as exc:
+            if on_failure != "fallback":
+                raise
+            return _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
+                                      error=exc)
+        if cudss_report is not None:
+            report["npivots"] = cudss_report.get("npivots")
+        if check_residual is not None:
+            rr = _acc.coo_relative_residual(row, col, val, _acc.as_rows(b), _acc.as_rows(x))
+            report["relative_residual"] = rr
+            if not _acc.passes(rr, check_residual):
+                if on_failure == "fallback":
+                    return _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
+                                              failed_residual=rr)
+                _publish(info, report)
+                if on_failure == "warn":
+                    _acc.warn_accuracy(rr, check_residual, "cudss")
+                else:
+                    raise _acc.accuracy_error(rr, check_residual, "cudss")
+        _publish(info, report)
+        return x
+
     # ========================================================================
     # SciPy backend (CPU)
     # ========================================================================
@@ -572,28 +689,9 @@ def spsolve(
         if not is_scipy_available():
             raise RuntimeError("SciPy is not available. Install with: pip install scipy")
 
-        return SparseLinearSolveScipySuperLU.apply(
+        x = SparseLinearSolveScipySuperLU.apply(
             val, row, col, shape, b, method, atol, maxiter
         )
-
-    # ========================================================================
-    # cuDSS backend (CUDA)
-    # ========================================================================
-    elif backend == "cudss":
-        if not val.is_cuda:
-            raise ValueError("cuDSS backend requires CUDA tensors")
-        if not is_cudss_available():
-            raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
-
-        if method == "lu":
-            return SparseLinearSolveCuDSSLU.apply(val, row, col, shape, b)
-        elif method == "cholesky":
-            return SparseLinearSolveCuDSSCholesky.apply(val, row, col, shape, b)
-        elif method == "ldlt":
-            return SparseLinearSolveCuDSSLDLT.apply(val, row, col, shape, b)
-        else:
-            # Use general solver with matrix_type
-            return SparseLinearSolveCuDSS.apply(val, row, col, shape, b, matrix_type)
 
     # ========================================================================
     # PyTorch backend (CPU & CUDA - iterative)
@@ -604,7 +702,7 @@ def spsolve(
             warnings.warn("Using float64 is recommended for good precision with iterative solvers")
 
         rtol = 1e-10  # Relative tolerance (stricter for better accuracy)
-        return SparseLinearSolvePyTorch.apply(val, row, col, shape, b, method, atol, rtol, maxiter, preconditioner, mixed_precision)
+        x = SparseLinearSolvePyTorch.apply(val, row, col, shape, b, method, atol, rtol, maxiter, preconditioner, mixed_precision)
 
     # ========================================================================
     # AmgX backend (Linux + Windows + NVIDIA CUDA only)
@@ -625,9 +723,10 @@ def spsolve(
         amgx_pc = preconditioner or "amg"
         if amgx_pc == "jacobi":   # torch-sla's generic name -> AmgX
             amgx_pc = "jacobi_l1"
-        return SparseLinearSolveAmgX.apply(val, row, col, shape, b,
-                                           atol, maxiter, amgx_method,
-                                           amgx_pc)
+        report["method"] = amgx_method
+        x = SparseLinearSolveAmgX.apply(val, row, col, shape, b,
+                                        atol, maxiter, amgx_method,
+                                        amgx_pc)
 
     # ========================================================================
     # PyAMG-hybrid backend (CPU setup + torch.sparse V-cycle; cross-platform)
@@ -645,8 +744,9 @@ def spsolve(
                                                  "ruge_stuben") else method
         if amg_method == "sa":
             amg_method = "smoothed_aggregation"
-        return SparseLinearSolvePyAMG.apply(val, row, col, shape, b,
-                                            atol, maxiter, amg_method)
+        report["method"] = amg_method
+        x = SparseLinearSolvePyAMG.apply(val, row, col, shape, b,
+                                         atol, maxiter, amg_method)
 
     # ========================================================================
     # STRUMPACK backend (sparse direct; CPU / CUDA / ROCm via torch-strumpack)
@@ -658,13 +758,71 @@ def spsolve(
                 "pip install torch-strumpack    "
                 "# cpu / cuda / rocm wheel (portable direct solver, incl. AMD)"
             )
-        return SparseLinearSolveStrumpack.apply(val, row, col, shape, b)
+        x = SparseLinearSolveStrumpack.apply(val, row, col, shape, b)
 
     else:
         raise ValueError(
             f"Unknown backend: {backend}. "
             f"Available: scipy, pytorch, cudss, pyamg, amgx, strumpack"
         )
+
+    # The residual check of the other backends ("fallback" is cuDSS's only).
+    if check_residual is not None:
+        rr = _acc.coo_relative_residual(row, col, val, _acc.as_rows(b), _acc.as_rows(x))
+        report["relative_residual"] = rr
+        if not _acc.passes(rr, check_residual):
+            _publish(info, report)
+            if on_failure == "warn":
+                _acc.warn_accuracy(rr, check_residual, backend)
+            else:
+                raise _acc.accuracy_error(rr, check_residual, backend)
+    _publish(info, report)
+    return x
+
+
+def _publish(info, report):
+    if info is not None:
+        info.update(report)
+
+
+def _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
+                       failed_residual=float("nan"), error=None):
+    """The fallback of a cuDSS solve: strict SuperLU of the same system on the CPU.
+
+    ``SparseTensor(val.cpu(), row.cpu(), col.cpu(), shape).factorize("general",
+    backend="scipy").solve(b.cpu())``, moved back to the device of ``b``: the
+    shapes ``[n]`` / ``[n, K]`` are kept, lazy conjugates resolved, and the
+    result is differentiable with respect to ``val`` and ``b`` through ordinary
+    autograd, so its backward pass runs on SciPy too. An error of ``splu`` (an
+    exactly singular matrix) propagates, without a warning and without being
+    counted; missing SciPy is a ``RuntimeError``. Once SciPy has solved, the
+    ``SolverFallbackWarning`` (the failed check's residual, or ``error``) is
+    issued and the fallback counted; then the result is checked when a check
+    was requested (``SolveAccuracyError`` with ``backend="scipy"`` if it fails).
+    """
+    from .sparse_tensor import SparseTensor
+    from .backends.cudss_cache import CUDSS_CACHE
+    if not is_scipy_available():
+        raise RuntimeError("SciPy is not available. Install with: pip install scipy")
+    fac = SparseTensor(val.cpu(), row.cpu(), col.cpu(), tuple(shape)).factorize(
+        matrix_type="general", backend="scipy")
+    x = fac.solve(b.cpu())
+    if not x.requires_grad:
+        fac.free()                     # no graph refers to the factors
+    x = x.to(b.device)
+    _acc.warn_fallback(failed_residual, float("nan") if check_residual is None else check_residual,
+                       error=error, stacklevel=4)
+    CUDSS_CACHE._count_fallback()
+    report.update(backend="scipy", method="lu", fallback=True, npivots=None,
+                  relative_residual=float("nan"))
+    if check_residual is not None:
+        rr = _acc.coo_relative_residual(row, col, val, _acc.as_rows(b), _acc.as_rows(x))
+        report["relative_residual"] = rr
+        if not _acc.passes(rr, check_residual):
+            _publish(info, report)
+            raise _acc.accuracy_error(rr, check_residual, "scipy")
+    _publish(info, report)
+    return x
 
 
 def spsolve_coo(A: torch.Tensor, b: torch.Tensor, **kwargs) -> torch.Tensor:

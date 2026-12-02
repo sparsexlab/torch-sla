@@ -113,7 +113,7 @@ def test_factorize_returns_a_scipy_factorization_on_the_cpu():
     assert fac.shape == (8, 8) and fac.dtype == torch.float64 and fac.device == torch.device("cpu")
     assert fac.matrix_type == A.detect_matrix_type() == "general"
     info = fac.info()
-    assert set(info) == {"matrix_type", "n", "nnz", "factor_nnz", "generation"}
+    assert set(info) >= {"matrix_type", "n", "nnz", "factor_nnz", "generation"}
     assert info["n"] == 8 and info["nnz"] == A.nnz and info["factor_nnz"] >= A.nnz
     assert info["generation"] == 1
     assert "SparseFactorization" in repr(fac)

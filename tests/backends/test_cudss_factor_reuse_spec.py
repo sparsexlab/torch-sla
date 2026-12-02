@@ -1823,8 +1823,11 @@ def test_batch_solve_cudss_branches(fake, method, kind, dtype):
 
 @pytest.mark.parametrize("method", ["cudss_lu", "cudss_cholesky", "cudss_ldlt"])
 def test_batch_cudss_methods_require_cuda_tensors(fake, method):
-    """C7: ``spsolve_batch_same_layout`` raises for ``cudss_*`` on host tensors like
-    ``spsolve`` does, before any binding call (even with the stand-in flag set)."""
+    """C7: with the stand-in flag off, ``spsolve_batch_same_layout`` raises for ``cudss_*`` on
+    host tensors like ``spsolve`` does, before any binding call. The flag is switched off here
+    (the ``fake`` fixture restores it): while it is on, PR 2 (13.5 P4) lifts these gates, which
+    the PR 2 tests check from the other side."""
+    nvmath_backend._ALLOW_HOST_TENSORS = False
     lay = standin.SystemLayout(6)
     vals = torch.stack([lay.values("spd", lay.theta0("spd", seed=s)) for s in range(2)])
     b = torch.stack([standin.rhs(6, None, seed=s) for s in range(2)])

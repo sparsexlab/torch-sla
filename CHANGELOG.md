@@ -35,6 +35,35 @@ backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
   index tensors, or equal copies), never by a hash.
 - **`torch_sla.CudssError` and `torch_sla.CudssFactorizationError`** for a
   cuDSS phase that fails and for a factorization cuDSS reports as failed.
+- **`torch_sla.CudssOptions`**: named cuDSS settings -- `ir_n_steps` (iterative
+  refinement), `pivot_type`, `pivot_threshold`, `pivot_epsilon`,
+  `pivot_epsilon_alg`, `matching`, `reordering`, `host_nthreads` with
+  `threading_lib` (cuDSS's threading layer, default `$CUDSS_THREADING_LIB`) and
+  raw `extra` settings -- validated without the binding and hashable. `solve`,
+  `solve_batch`, `spsolve`, the `spsolve_batch_*` functions, `torch_sla.solve`
+  and `SolverConfig` take them as `cudss_options=`, `factorize` as `options=`;
+  they apply to the forward and the adjoint solve and are part of the cache key.
+  One refinement step (`CudssOptions(ir_n_steps=1)`) brought the worst relative
+  residuals of 1344 complex symmetric Maxwell systems from about 1e-10 to 4e-14
+  for 8 % more time per factorize + solve, and those of a symmetric indefinite
+  saddle-point system from 5e-8 to 5e-16 (a solve with kept factors then takes
+  1.5 to 1.9 times as long; `benchmarks/solvers/benchmark_cudss_accuracy.py`);
+  16 host threads made the reordering 2.4 to 5.4 times faster.
+- **An opt-in residual check**: `check_residual=tol` on `solve`, `solve_batch`,
+  `spsolve`, `torch_sla.solve`, `SolverConfig` and `SparseFactorization.solve`
+  checks `||b_j - A x_j||_inf / ||b_j||_inf <= tol` for every right-hand side
+  after the solve (one sparse product, no graph, every backend), and
+  `on_failure` says what a failed check does: `"raise"` (default,
+  `SolveAccuracyError`), `"warn"` (`SolveAccuracyWarning`) or `"fallback"`.
+- **An explicit fallback from cuDSS to SciPy**: with `on_failure="fallback"` a
+  cuDSS solve that fails its check, or raises a `CudssError`, is solved again by
+  SciPy's SuperLU on the CPU, with a `SolverFallbackWarning`, a count in
+  `CUDSS_CACHE.stats()["fallbacks"]` (`SparseFactorization.info()["fallbacks"]`
+  for a factorization), a check of its own and gradients from SciPy.
+  `spsolve(..., info={})` and `torch_sla.solve(..., return_info=True)` (`SolveInfo`)
+  report the backend and method that produced the result, `fallback`,
+  `relative_residual` and cuDSS's `npivots`. With none of these set, a cuDSS
+  solve makes exactly the binding calls it made before.
 
 ### Changed
 
@@ -65,6 +94,10 @@ backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
   idle plans and retries once).
 - `spsolve_batch_same_layout(..., method="cudss_*")` checks for CUDA tensors and
   for cuDSS like `spsolve(..., backend="cudss")` does.
+- `torch_sla.solve(..., return_info=True)` reports in `SolveInfo.backend` and
+  `SolveInfo.method` the backend and method that produced the result (after
+  `"auto"` was resolved, and `"scipy"` / `"lu"` after a fallback), as its
+  docstring said, instead of the requested ones.
 
 ### Fixed
 

@@ -300,6 +300,21 @@ cuDSS 计划缓存
 
 .. autoexception:: torch_sla.CudssFactorizationError
 
+cuDSS 选项与残差检查
+~~~~~~~~~~~~~~~~~~~~
+
+具名的 cuDSS 设置，以及 ``check_residual`` 失败时抛出或发出的内容；见
+:ref:`cudss-accuracy`。
+
+.. autoclass:: torch_sla.CudssOptions
+   :members: to_config
+
+.. autoexception:: torch_sla.SolveAccuracyError
+
+.. autoexception:: torch_sla.SolveAccuracyWarning
+
+.. autoexception:: torch_sla.SolverFallbackWarning
+
 ----
 
 工具函数

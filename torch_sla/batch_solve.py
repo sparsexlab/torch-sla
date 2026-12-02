@@ -28,6 +28,7 @@ from .backends import (
     BACKEND_METHODS,
 )
 from .backends import nvmath_backend as _nvmath
+from .backends.cudss_options import check_options
 
 # PyTorch-native methods are device-agnostic (CPU / CUDA / ROCm).
 _PYTORCH_METHODS = set(BACKEND_METHODS.get(
@@ -71,8 +72,10 @@ class BatchSparseLinearSolveSameLayout(Function):
                 b_batch: torch.Tensor,     # [batch, m]
                 method: str,
                 atol: float,
-                maxiter: int):
-        
+                maxiter: int,
+                config=None):              # frozen cuDSS configuration (cudss_* only)
+        ctx.config = config
+
         batch_size = val_batch.size(0)
         m, n = shape
 
@@ -105,7 +108,8 @@ class BatchSparseLinearSolveSameLayout(Function):
                 crow, ccol, cval = _sp._coo_to_csr(val, row, col, (m, n))
                 x = _sp.solve(_sp.factor(crow, ccol, cval, n), b)
             elif method in _CUDSS_MATRIX_TYPES:
-                x = _nvmath.nvmath_solve(val, row, col, (m, n), b, _CUDSS_MATRIX_TYPES[method])
+                x = _nvmath.nvmath_solve(val, row, col, (m, n), b, _CUDSS_MATRIX_TYPES[method],
+                                         config=config)
             else:
                 raise ValueError(f"Unknown method: {method}")
             
@@ -141,7 +145,7 @@ class BatchSparseLinearSolveSameLayout(Function):
                     val_batch, col, row, (n, m), rhs, atol=atol, maxiter=maxiter),
                 gradu_batch, dim=1)
             gradval_batch = -gradb_batch[:, row] * u_batch[:, col]
-            return gradval_batch, None, None, None, gradb_batch, None, None, None
+            return gradval_batch, None, None, None, gradb_batch, None, None, None, None
 
         gradval_list = []
         gradb_list = []
@@ -172,7 +176,7 @@ class BatchSparseLinearSolveSameLayout(Function):
                 mtype = _CUDSS_MATRIX_TYPES[method]
                 gradb = _adjoint_solve(
                     lambda rhs: _nvmath.nvmath_solve(val, row, col, (m, n), rhs, mtype,
-                                                     adjoint=True),
+                                                     adjoint=True, config=ctx.config),
                     gradu)
             else:
                 raise ValueError(f"Unknown method: {method}")
@@ -183,8 +187,8 @@ class BatchSparseLinearSolveSameLayout(Function):
         
         gradval_batch = torch.stack(gradval_list, dim=0)
         gradb_batch = torch.stack(gradb_list, dim=0)
-        
-        return gradval_batch, None, None, None, gradb_batch, None, None, None
+
+        return gradval_batch, None, None, None, gradb_batch, None, None, None, None
 
 
 def spsolve_batch_same_layout(
@@ -195,7 +199,8 @@ def spsolve_batch_same_layout(
     b_batch: torch.Tensor,
     method: MethodType = "bicgstab",
     atol: float = 1e-10,
-    maxiter: int = 10000
+    maxiter: int = 10000,
+    cudss_options=None,
 ) -> torch.Tensor:
     """
     Batch solve sparse linear systems with the SAME sparsity pattern.
@@ -229,12 +234,15 @@ def spsolve_batch_same_layout(
         Absolute tolerance for iterative solvers
     maxiter : int
         Maximum iterations for iterative solvers
-        
+    cudss_options : CudssOptions, optional
+        Named cuDSS settings of the ``cudss_*`` methods (forward and adjoint
+        solves); ignored by the other methods.
+
     Returns
     -------
     torch.Tensor
         [batch_size, n] Solution vectors
-        
+
     Example
     -------
     >>> import torch
@@ -253,6 +261,8 @@ def spsolve_batch_same_layout(
     >>> x_batch = spsolve_batch_same_layout(val_batch, row, col, (n, n), b_batch)
     """
     
+    check_options(cudss_options)
+
     # Validation
     assert val_batch.dim() == 2, f"val_batch must be 2D [batch, nnz], got {val_batch.dim()}D"
     assert b_batch.dim() == 2, f"b_batch must be 2D [batch, m], got {b_batch.dim()}D"
@@ -261,14 +271,18 @@ def spsolve_batch_same_layout(
     assert val_batch.size(1) == col.size(0), "val_batch[1] must equal nnz"
     assert b_batch.size(1) == shape[0], "b_batch[1] must equal m"
 
+    config = None
     if method in _CUDSS_MATRIX_TYPES:
-        if not val_batch.is_cuda:
-            raise ValueError("cuDSS backend requires CUDA tensors")
-        if not is_cudss_available():
-            raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
+        # Not applied while the tests' stand-in binding is installed (it reads host memory).
+        if not _nvmath._ALLOW_HOST_TENSORS:
+            if not val_batch.is_cuda:
+                raise ValueError("cuDSS backend requires CUDA tensors")
+            if not is_cudss_available():
+                raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
+        config = cudss_options.to_config() if cudss_options is not None else None
 
     return BatchSparseLinearSolveSameLayout.apply(
-        val_batch, row, col, shape, b_batch, method, atol, maxiter
+        val_batch, row, col, shape, b_batch, method, atol, maxiter, config
     )
 
 
@@ -277,7 +291,8 @@ def spsolve_batch_different_layout(
     b_list: List[torch.Tensor],
     method: MethodType = "bicgstab",
     atol: float = 1e-10,
-    maxiter: int = 10000
+    maxiter: int = 10000,
+    cudss_options=None,
 ) -> List[torch.Tensor]:
     """
     Batch solve sparse linear systems with DIFFERENT sparsity patterns.
@@ -303,12 +318,14 @@ def spsolve_batch_different_layout(
         Absolute tolerance for iterative solvers
     maxiter : int
         Maximum iterations for iterative solvers
-        
+    cudss_options : CudssOptions, optional
+        Named cuDSS settings of the ``cudss_*`` methods; ignored by the others.
+
     Returns
     -------
     List[torch.Tensor]
         List of solution vectors
-        
+
     Example
     -------
     >>> import torch
@@ -328,12 +345,14 @@ def spsolve_batch_different_layout(
     >>> x_list = spsolve_batch_different_layout(matrices, b_list)
     """
     from .linear_solve import spsolve
-    
+
+    check_options(cudss_options)
     assert len(matrices) == len(b_list), "Number of matrices must equal number of RHS vectors"
-    
+
     results = []
     for (val, row, col, shape), b in zip(matrices, b_list):
-        x = spsolve(val, row, col, shape, b, method=method, atol=atol, maxiter=maxiter)
+        x = spsolve(val, row, col, shape, b, method=method, atol=atol, maxiter=maxiter,
+                    cudss_options=cudss_options)
         results.append(x)
     
     return results

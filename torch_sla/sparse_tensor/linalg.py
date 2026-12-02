@@ -23,6 +23,10 @@ def solve(
     maxiter: int = 10000,
     tol: float = 1e-12,
     verbose: bool = False,
+    *,
+    cudss_options=None,
+    check_residual: Optional[float] = None,
+    on_failure: str = "raise",
 ) -> torch.Tensor:
     r"""
     Solve the sparse linear system :math:`Ax = b`.
@@ -95,18 +99,35 @@ def solve(
         If True, print a one-line summary of the auto-selected backend,
         method, and detected matrix properties (symmetric, SPD).
         Default: False.
+    cudss_options : CudssOptions, optional
+        Named cuDSS settings (e.g. ``CudssOptions(ir_n_steps=1)`` for one step
+        of iterative refinement per solve) for the cuDSS backend; applied to the
+        forward and the adjoint solve. Other backends ignore it.
+    check_residual : float, optional
+        Check every solution: ``||b_j - A x_j||_inf / ||b_j||_inf <= check_residual``
+        for every right-hand side (one sparse product after the solve). For a
+        batched matrix each system is checked on its own.
+    on_failure : {"raise", "warn", "fallback"}, optional
+        What a failed check does (see :func:`torch_sla.spsolve`): raise
+        :class:`~torch_sla.SolveAccuracyError` (default), warn, or -- on cuDSS,
+        also after a :class:`~torch_sla.CudssError` -- solve again with SciPy's
+        SuperLU on the CPU. In a batch only the failing systems fall back.
 
     Returns
     -------
     torch.Tensor
         Solution x with same batch shape as b.
-    
+
     Raises
     ------
     ValueError
-        If matrix is not square.
+        If matrix is not square; an invalid ``check_residual`` / ``on_failure``.
     NotImplementedError
         If block sparse tensors are used (not yet supported).
+    TypeError
+        ``cudss_options`` that is not a :class:`~torch_sla.CudssOptions`.
+    SolveAccuracyError
+        A failed residual check with ``on_failure="raise"``.
     
     Examples
     --------
@@ -130,6 +151,13 @@ def solve(
     >>> # Specify backend / method explicitly
     >>> x = A.solve(b, backend='scipy', method='cg')
     """
+    from ..accuracy import check_arguments
+    from ..backends.cudss_options import check_options
+    check_options(cudss_options)
+    check_arguments(check_residual, on_failure)
+    accuracy = dict(cudss_options=cudss_options, check_residual=check_residual,
+                    on_failure=on_failure)
+
     if not self.is_square:
         raise ValueError("Matrix must be square for solve()")
 
@@ -166,6 +194,7 @@ def solve(
                 atol=atol, maxiter=maxiter, tol=tol,
                 is_symmetric=is_sym, is_spd=is_spd,
                 verbose=verbose and i == 0,
+                **accuracy,
             )
             results.append(x)
 
@@ -178,6 +207,7 @@ def solve(
             atol=atol, maxiter=maxiter, tol=tol,
             is_symmetric=is_sym, is_spd=is_spd,
             verbose=verbose,
+            **accuracy,
         )
 
 def solve_batch(
@@ -188,7 +218,11 @@ def solve_batch(
     method: MethodType = "auto",
     atol: float = 1e-10,
     maxiter: int = 10000,
-    tol: float = 1e-12
+    tol: float = 1e-12,
+    *,
+    cudss_options=None,
+    check_residual: Optional[float] = None,
+    on_failure: str = "raise",
 ) -> torch.Tensor:
     r"""
     Solve with different values but same sparsity structure.
@@ -238,12 +272,21 @@ def solve_batch(
         Maximum iterations for iterative solvers. Default: 10000.
     tol : float, optional
         Relative tolerance. Default: 1e-12.
-    
+    cudss_options : CudssOptions, optional
+        Named cuDSS settings for the cuDSS backend (see :meth:`solve`).
+    check_residual : float, optional
+        Check every system's solution (see :meth:`solve`); each system is
+        checked on its own.
+    on_failure : {"raise", "warn", "fallback"}, optional
+        What a failed check does: ``"raise"`` raises at the first failing
+        system, ``"warn"`` warns for each failing system and returns the batch,
+        ``"fallback"`` (cuDSS) solves only the failing systems again with SciPy.
+
     Returns
     -------
     torch.Tensor
         Solution x with shape [...batch, N].
-    
+
     Examples
     --------
     >>> # Template matrix
@@ -257,7 +300,13 @@ def solve_batch(
     >>> x_batch = A.solve_batch(val_batch, b_batch)  # [4, 10]
     """
     from ..linear_solve import spsolve
-    
+    from ..accuracy import check_arguments
+    from ..backends.cudss_options import check_options
+    check_options(cudss_options)
+    check_arguments(check_residual, on_failure)
+    accuracy = dict(cudss_options=cudss_options, check_residual=check_residual,
+                    on_failure=on_failure)
+
     M, N = self.sparse_shape
     
     # Check properties using first batch element
@@ -279,17 +328,19 @@ def solve_batch(
                 vals_flat[i], self.row_indices, self.col_indices, (M, N), b_flat[i],
                 backend=backend, method=method,
                 atol=atol, maxiter=maxiter, tol=tol,
-                is_symmetric=is_sym, is_spd=is_spd
+                is_symmetric=is_sym, is_spd=is_spd,
+                **accuracy,
             )
             results.append(x)
-        
+
         return torch.stack(results).reshape(*batch_shape, N)
     else:
         return spsolve(
             values, self.row_indices, self.col_indices, (M, N), b,
             backend=backend, method=method,
             atol=atol, maxiter=maxiter, tol=tol,
-            is_symmetric=is_sym, is_spd=is_spd
+            is_symmetric=is_sym, is_spd=is_spd,
+            **accuracy,
         )
 
 def nonlinear_solve(
@@ -1123,7 +1174,8 @@ def logdet(self, **kwargs) -> torch.Tensor:
     from ..det import logdet as _logdet
     return _logdet(self, **kwargs)
 
-def factorize(self, matrix_type: str = "auto", backend: str = "auto") -> "SparseFactorization":
+def factorize(self, matrix_type: str = "auto", backend: str = "auto",
+              options=None) -> "SparseFactorization":
     r"""
     Factorise the matrix once for repeated, differentiable solves.
 
@@ -1176,6 +1228,10 @@ def factorize(self, matrix_type: str = "auto", backend: str = "auto") -> "Sparse
     backend : str, optional
         ``"auto"`` (default: ``"cudss"`` on CUDA, ``"scipy"`` on the CPU),
         ``"cudss"`` or ``"scipy"``.
+    options : CudssOptions, optional
+        Named cuDSS settings of the factorization and of all its solves
+        (``CudssOptions(ir_n_steps=1)``: one step of iterative refinement per
+        solve); the SciPy backend ignores them.
 
     Returns
     -------
@@ -1189,7 +1245,8 @@ def factorize(self, matrix_type: str = "auto", backend: str = "auto") -> "Sparse
     NotImplementedError
         Batched or block-sparse tensors.
     TypeError
-        A dtype other than float32, float64, complex64, complex128.
+        A dtype other than float32, float64, complex64, complex128; ``options``
+        that is not a :class:`~torch_sla.CudssOptions`.
     RuntimeError
         cuDSS is not installed (``backend="cudss"``), or the factorization
         failed (:class:`~torch_sla.CudssFactorizationError` for a failure cuDSS
@@ -1206,7 +1263,7 @@ def factorize(self, matrix_type: str = "auto", backend: str = "auto") -> "Sparse
     tensor([1., 1., 1.], dtype=torch.float64)
     """
     from ..factorization import SparseFactorization
-    return SparseFactorization(self, matrix_type=matrix_type, backend=backend)
+    return SparseFactorization(self, matrix_type=matrix_type, backend=backend, options=options)
 
 
 def lu(self) -> "Union[LUFactorization, SparseFactorization]":
