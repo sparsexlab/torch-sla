@@ -110,6 +110,7 @@ class DataParam(enum.IntEnum):
 
 
 class ConfigParam(enum.IntEnum):
+    """The members of nvmath 1.0's ``ConfigParam`` (values as in ``cudss_data_types.h``)."""
     REORDERING_ALG = 0
     FACTORIZATION_ALG = 1
     SOLVE_ALG = 2
@@ -128,19 +129,65 @@ class ConfigParam(enum.IntEnum):
     HYBRID_EXECUTE_MODE = 15
     PIVOT_EPSILON_ALG = 16
     ND_NLEVELS = 17
-    USE_SUPERPANELS = 18
-    DEVICE_COUNT = 19
-    DEVICE_INDICES = 20
-    SCHUR_MODE = 21
-    DETERMINISTIC_MODE = 22
+    UBATCH_SIZE = 18
+    UBATCH_INDEX = 19
+    USE_SUPERPANELS = 20
+    DEVICE_COUNT = 21
+    DEVICE_INDICES = 22
+    SCHUR_MODE = 23
+    DETERMINISTIC_MODE = 24
+    ND_UBFACTOR = 25
 
 
+# Enum-valued configuration: the members of nvmath 1.0 with DISTINCTIVE values (not cuDSS's), so that
+# only a lookup by name in the binding (section 13.1) gives the value the stand-in accepts.
+class PivotType(enum.IntEnum):
+    PIVOT_AUTO = 40
+    PIVOT_NONE = 41
+    PIVOT_GLOBAL_COL = 42
+    PIVOT_GLOBAL_ROW = 43
+    PIVOT_DIAGONAL = 44
+    PIVOT_LOCAL_BLOCK = 45
+    PIVOT_BUNCH_KAUFMAN = 46
+
+
+class PivotEpsilonAlg(enum.IntEnum):
+    DEFAULT = 50
+    SCALED = 51
+    STATIC = 52
+
+
+class MatchingAlg(enum.IntEnum):
+    NONE = 60
+    MAX_DIAG_COUNT = 61
+    MAX_MIN_DIAG = 62
+    MAX_MIN_DIAG_ALT = 63
+    MAX_DIAG_SUM = 64
+    MAX_DIAG_PRODUCT = 65
+    AUTO = 66
+
+
+class ReorderingAlg(enum.IntEnum):
+    DEFAULT = 70
+    BTF_COLAMD = 71
+    COLAMD = 72
+    AMD = 73
+    NESTED_DISSECTION = 74
+    NONE = 75
+
+
+_ENUM_OF_PARAM = {"PIVOT_TYPE": "PivotType", "PIVOT_EPSILON_ALG": "PivotEpsilonAlg",
+                  "MATCHING_ALG": "MatchingAlg", "REORDERING_ALG": "ReorderingAlg"}
+
+# dtypes of ``get_config_param_dtype`` as measured on nvmath 1.0 (verifier's GPU probe, job 4091300);
+# int32 where not listed
 _CONFIG_DTYPES = {
     ConfigParam.IR_TOL: np.float64,
     ConfigParam.PIVOT_THRESHOLD: np.float64,
     ConfigParam.PIVOT_EPSILON: np.float64,
     ConfigParam.MAX_LU_NNZ: np.int64,
     ConfigParam.HYBRID_DEVICE_MEMORY_LIMIT: np.int64,
+    ConfigParam.DEVICE_INDICES: np.int64,
 }
 
 
@@ -204,6 +251,7 @@ class HandleRecord:
         self.mtype: Optional[str] = None
         self.mview: Optional[str] = None
         self.stream_calls = 0
+        self.threading_layer: Optional[str] = None   # path given to set_threading_layer
 
     def count(self, phase: str) -> int:
         return sum(1 for p in self.phases if p == phase)
@@ -224,6 +272,7 @@ class _Data:
         self.analyzed = False
         self.pattern = None
         self.factor = None          # ("lu", SuperLU) or ("nan", None)
+        self.matrix = None          # the matrix of the last FACTORIZATION (scipy CSR)
         self.factorized = False
         self.info = 0
         self.npivots = 0
@@ -277,9 +326,12 @@ class FakeCudss:
     ``lu_nnz``                  ``None`` (SciPy's L + U non-zeros) or an int; ``lu_nnz_missing``
     ``npivots_missing``
     ``info_queue``              INFO values reported by the next FACTORIZATIONs (FIFO)
+    ``npivots_value``           ``None`` (computed) or the NPIVOTS reported by later factorisations
     ``execute_delay``           seconds slept inside every ``execute`` (outside the stand-in's lock)
     ``fail_next(target, exc)``  raise ``exc`` at the next call of ``target`` (a member name, or a
                                 phase name for ``execute``)
+    ``perturb(...)``            add a known error to the solutions of later SOLVEs (PR 2 tests)
+    ``drop_enum_member(e, m)``  make the binding lack ``e.m`` (PR 2 tests)
     """
 
     Phase = Phase
@@ -289,6 +341,10 @@ class FakeCudss:
     MatrixViewType = MatrixViewType
     DataParam = DataParam
     ConfigParam = ConfigParam
+    PivotType = PivotType
+    PivotEpsilonAlg = PivotEpsilonAlg
+    MatchingAlg = MatchingAlg
+    ReorderingAlg = ReorderingAlg
     cuDSSError = cuDSSError
 
     def __init__(self, csr_arity: int = 13):
@@ -311,9 +367,55 @@ class FakeCudss:
         self.lu_nnz_missing = False
         self.npivots_missing = False
         self.info_queue: List[int] = []
+        self.npivots_value: Optional[int] = None
         self.execute_delay = 0.0
         self._fail: Dict[str, List[BaseException]] = {}
         self._pending_csr_handle: Optional[int] = None
+        self._perturb: Optional[Dict[str, Any]] = None
+        # PR 2 bookkeeping, kept apart from the associations of the PR 1 destroy-order checks
+        self.config_log: Dict[int, Dict[str, Any]] = {}  # every config ever created -> {name: value}
+        self.config_created_at: Dict[int, int] = {}      # config -> log index of its config_create
+        self.config_hint: Dict[int, int] = {}            # config -> handle (provisional, at config_create)
+        self.executed_config: Dict[int, int] = {}        # handle -> config of its last execute
+
+    # ------------------------------------------------------------------
+    # PR 2 knobs
+    # ------------------------------------------------------------------
+    def perturb(self, rho: Any = None, absolute: Optional[float] = None, value: Any = None,
+                which: Optional[Sequence[int]] = None, rhs: Optional[Sequence[int]] = None) -> None:
+        """Add an error to entry 0 of the solutions written by later SOLVEs.
+
+        ``rho``: the relative residual ``||b_j - A x_j||_inf / ||b_j||_inf`` of the chosen right-hand
+        sides becomes ``rho`` (up to the tiny residual of the exact solve), using the factorised matrix;
+        a dict ``{SOLVE index: rho}`` gives each chosen SOLVE its own value (and chooses them);
+        ``absolute``: add this number; ``value``: overwrite with it (``nan``, ``inf``).
+        ``which``: indices of the SOLVE calls, counted from the next one (``None``: all later ones);
+        ``rhs``: column indices (``None``: all)."""
+        if isinstance(rho, dict):
+            which = sorted(rho) if which is None else which
+        with self._mutex:
+            self._perturb = dict(rho=rho, absolute=absolute, value=value, count=0,
+                                 which=None if which is None else set(which),
+                                 rhs=None if rhs is None else set(rhs))
+
+    def stop_perturbing(self) -> None:
+        with self._mutex:
+            self._perturb = None
+
+    def drop_enum_member(self, enum_name: str, member: str) -> None:
+        """This binding lacks ``enum_name.member`` (a smaller enum class on this instance)."""
+        old = getattr(type(self), enum_name)
+        members = {k: int(v) for k, v in old.__members__.items() if k != member}
+        setattr(self, enum_name, enum.IntEnum(enum_name, members))
+
+    def config_values(self, handle: int) -> Dict[str, Any]:
+        """``{ConfigParam name: value}`` set on the config that ``handle`` executed with (before any
+        execute: the config created after it)."""
+        with self._mutex:
+            cid = self.executed_config.get(handle)
+            if cid is None:
+                cid = next((c for c, h in self.config_hint.items() if h == handle), None)
+            return dict(self.config_log.get(cid, {}))
 
     # ------------------------------------------------------------------
     # helpers
@@ -451,11 +553,35 @@ class FakeCudss:
             if handle in self.handles:
                 self.handles[handle].stream_calls += 1
 
+    def set_threading_layer(self, handle, path):
+        self._log("set_threading_layer", handle=handle, path=path)
+        self._maybe_fail("set_threading_layer")
+        with self._mutex:
+            if handle not in self.live_handles:
+                self._violation(f"set_threading_layer({handle}): not a live handle")
+                raise cuDSSError("INVALID_VALUE (3)")
+            if not isinstance(path, str) or not path:
+                self._violation(f"set_threading_layer: path {path!r} is not a file name")
+            rec = self.handles[handle]
+            late = [kw["param"] for name, kw in self.log[rec.created:]
+                    if name == "config_set" and self.config_created_at.get(kw["config"], -1) >= rec.created]
+            if late:
+                self._violation(f"set_threading_layer({handle}) after config_set of {late} "
+                                f"(13.5 P6: before any config_set)")
+            rec.threading_layer = path
+
     def config_create(self):
         self._maybe_fail("config_create")
         with self._mutex:
             cid = self._new_id("config")
             self.configs[cid] = {}
+            self.config_log[cid] = {}
+            self.config_created_at[cid] = len(self.log)
+            # provisionally the config of the most recent live handle without one (execute confirms)
+            taken = set(self.config_hint.values())
+            free = [h for h in self.live_handles if h not in taken]
+            if free:
+                self.config_hint[cid] = max(free)
             self._log("config_create", result=cid)
         return cid
 
@@ -516,17 +642,29 @@ class FakeCudss:
         return np.dtype(_CONFIG_DTYPES.get(p, np.int32))
 
     def config_set(self, config, param, value_ptr, nbytes):
-        p = ConfigParam(int(param))
+        try:
+            p = ConfigParam(int(param))
+        except ValueError:
+            self._violation(f"config_set: unknown parameter {param!r}")
+            raise cuDSSError("INVALID_VALUE (3)")
         dtype = np.dtype(_CONFIG_DTYPES.get(p, np.int32))
         if int(nbytes) != dtype.itemsize:
-            self._violation(f"config_set({p.name}): {nbytes} bytes for a {dtype} parameter")
-        value = _read(value_ptr, 1, dtype)[0]
-        self._log("config_set", config=config, param=p.name, value=value.item())
+            self._violation(f"config_set({p.name}): {nbytes} bytes for a {dtype} parameter "
+                            f"(the dtype of get_config_param_dtype)")
+        value = _read(value_ptr, 1, dtype)[0].item()
+        self._log("config_set", config=config, param=p.name, value=value, nbytes=int(nbytes))
+        self._maybe_fail("config_set")
+        enum_name = _ENUM_OF_PARAM.get(p.name)
+        if enum_name is not None:
+            valid = {int(v) for v in getattr(self, enum_name).__members__.values()}
+            if value not in valid:
+                self._violation(f"config_set({p.name}) = {value}: not a member value of the binding's {enum_name}")
         with self._mutex:
             if config not in self.configs:
                 self._violation(f"config_set({config}): not a live config")
                 return
-            self.configs[config][p] = value.item()
+            self.configs[config][p] = value
+            self.config_log.setdefault(config, {})[p.name] = value
 
     # ------------------------------------------------------------------
     # matrices
@@ -667,6 +805,7 @@ class FakeCudss:
                 raise cuDSSError("INVALID_VALUE (3)")
             rec = self.handles[handle]
             rec.phases.append(ph.name)
+            self.executed_config[handle] = config
             # associations for the destroy-order checks
             self.config_handle.setdefault(config, handle)
             if rec.config is None:
@@ -771,12 +910,35 @@ class FakeCudss:
             if self.info_queue:
                 info = int(self.info_queue.pop(0))
             st.info = info
-            st.npivots = npivots
+            st.npivots = npivots if self.npivots_value is None else int(self.npivots_value)
             st.factor = ("nan", None) if info != 0 else ("lu", factor)
+            st.matrix = A
             st.factorized = True
             st.lu_nnz = (int(factor.L.nnz + factor.U.nnz) if factor is not None else 2 * csr.nnz)
             rec.matrices.append(A.copy())
             rec.values.append(vals.copy())
+
+    def _apply_perturbation(self, st: _Data, B: np.ndarray, X: np.ndarray) -> None:
+        with self._mutex:
+            p = self._perturb
+            if p is None:
+                return
+            k = p["count"]
+            p["count"] += 1
+            if p["which"] is not None and k not in p["which"]:
+                return
+        A = st.matrix.tocsc()
+        col_norm = float(abs(A[:, 0]).max())
+        rho = p["rho"].get(k) if isinstance(p["rho"], dict) else p["rho"]
+        for j in range(X.shape[1]):
+            if p["rhs"] is not None and j not in p["rhs"]:
+                continue
+            if p["value"] is not None:
+                X[0, j] = p["value"]
+            elif rho is not None:
+                X[0, j] += rho * float(np.abs(B[:, j]).max()) / col_norm
+            elif p["absolute"] is not None:
+                X[0, j] += p["absolute"]
 
     def _solve(self, rec: HandleRecord, st: _Data, csr: _Csr, xd: _Dense, bd: _Dense) -> None:
         if not st.factorized:
@@ -803,6 +965,7 @@ class FakeCudss:
             X = np.full((n, K), np.nan, dtype=csr.dtype)
         else:
             X = np.asarray(factor.solve(np.asfortranarray(B)), dtype=csr.dtype).reshape(n, K)
+        self._apply_perturbation(st, B, X)
         xld = xd.ld
         for k in range(K):
             _write(xd.ptr + k * xld * np.dtype(csr.dtype).itemsize, X[:, k])
