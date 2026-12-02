@@ -5,6 +5,95 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+cuDSS solves stop redoing work they have already done. The symbolic analysis is
+85 to 95 % of a cuDSS solve of 0.4.1; a repeated solve now costs only the
+triangular solves, and new values of a known pattern only the numeric
+factorization. Measured on a GH200 for a 3-D Laplacian with 1 M unknowns
+(Cholesky, `benchmarks/solvers/benchmark_cudss_factor_reuse.py`):
+`A.solve(b, backend="cudss")` took 7.07 s in 0.4.1 at every call; now the same
+matrix again takes 12 ms, new values of its pattern 0.45 s, and a forward +
+backward pass 21 ms instead of 14.1 s (100 k unknowns: 525 ms against 2.9 ms,
+27 ms and 5.3 ms).
+
+### Added
+
+- **`SparseTensor.factorize()` returns a `SparseFactorization`**: factors kept
+  by the caller, cuDSS's on the GPU for a CUDA matrix and SciPy's SuperLU for a
+  CPU matrix, with the same interface on both. `fac.solve(b)` takes `[N]`,
+  `[N, K]` or (`batched=True`) `[..., N]` right-hand sides, real or complex
+  whatever the matrix; `adjoint=True` solves with `A^H`; `fac.refactor(values)`
+  factorises new values of the same pattern without a new analysis. `solve` is
+  differentiable with respect to `b` and to the matrix values at no extra solve
+  (one solve with `A^{-H}` and the same factors gives both), second derivatives
+  included. Release the factors with `fac.free()` or `with A.factorize() as fac:`.
+  `A.lu()` on CUDA now returns `A.factorize(matrix_type="general")` instead of
+  raising `NotImplementedError`; on the CPU it still returns a `LUFactorization`.
+- **`torch_sla.CUDSS_CACHE`**: the cuDSS plans (analysis + factors) of recently
+  used sparsity patterns, behind every cuDSS solve, with `stats()`, `clear()`,
+  `set_limits(max_plans=..., max_bytes=...)` (`max_bytes="auto"` for 25 % of
+  each GPU, the default) and `enabled`. Patterns are compared exactly (the same
+  index tensors, or equal copies), never by a hash.
+- **`torch_sla.CudssError` and `torch_sla.CudssFactorizationError`** for a
+  cuDSS phase that fails and for a factorization cuDSS reports as failed.
+
+### Changed
+
+- **cuDSS solves reuse the analysis and the factors.** `solve`, `solve_batch`,
+  `spsolve`, `spsolve_batch_same_layout`, the cuDSS backward passes and the CUDA
+  determinant gradient take their cuDSS state from `CUDSS_CACHE`: the same
+  matrix again runs only the solve phase, new values of the pattern the numeric
+  factorization and the solve, and a same-layout batch analyses its pattern once.
+- **The backward pass reuses the factors of the forward pass.** For Cholesky,
+  LDLᴴ and real LDLᵀ the adjoint system is solved with the forward factors, for
+  complex symmetric matrices with the same factors on a conjugated right-hand
+  side. A general (LU) matrix needs factors of `A^H`, which cuDSS cannot derive
+  from those of `A`: they are a second plan in the cache, analysed once per pattern.
+- **Memory.** The cache keeps cuDSS's factors on the GPU between solves: at most
+  8 plans and 25 % of each GPU's memory by default, least recently used plans
+  first out; a plan larger than the budget is used once and freed. A 3-D
+  Laplacian needs 0.03 GiB at 10 k unknowns, 0.36 GiB at 100 k and 7.9 GiB at
+  1 M (Cholesky; 12.3 GiB for LU). A differentiable LU solve keeps two plans
+  (`A` and `A^H`). `torch_sla.CUDSS_CACHE.enabled = False`, or
+  `TORCH_SLA_CUDSS_CACHE=0` in the environment, keeps nothing (the behaviour of
+  0.4.1); `CUDSS_CACHE.clear()` frees the memory at once.
+- **A factorization cuDSS reports as failed now raises**
+  `CudssFactorizationError` instead of returning NaN. A Cholesky factorization
+  (`method="cholesky"`, matrix type `spd` / `hpd`) of a matrix that is not
+  positive definite ends with cuDSS's `INFO = 1`, which nobody read, and the
+  solution was NaN. A cuDSS phase that raises is reported as `CudssError` naming
+  the phase; an out-of-memory error keeps its type (the cache first frees its
+  idle plans and retries once).
+- `spsolve_batch_same_layout(..., method="cudss_*")` checks for CUDA tensors and
+  for cuDSS like `spsolve(..., backend="cudss")` does.
+
+### Fixed
+
+- **Complex values with `method="cholesky"` were solved wrongly without an
+  error.** torch-sla 0.4.1 passed `method="cholesky"`, `cudss_cholesky` and
+  `matrix_type="spd"` on to cuDSS as the type SPD also for complex values, and
+  cuDSS 0.8 then solves another matrix: on a complex Hermitian positive definite
+  matrix the relative error was 0.06 to 0.15, against 1.5e-15 for the same
+  matrix as HPD (measured on a GH200). A complex Cholesky factorization now
+  means the Hermitian one (`hpd`, `A = L L^H`); a complex matrix that is not
+  Hermitian positive definite raises `CudssFactorizationError`.
+  `SparseTensor.factorize(matrix_type="spd")` still refuses complex values (use
+  `"hpd"`).
+- **A right-hand side with the lazy conjugate bit was solved unconjugated by
+  cuDSS.** `contiguous()` keeps the bit, and the data pointer addresses the
+  unconjugated values: `A.solve(b.conj(), backend="cudss", method="lu")` with a
+  complex `[n]` right-hand side returned a solution with relative error 1.15
+  against `A^{-1} conj(b)` (4e-16 with `b.conj_physical()`); matrix right-hand
+  sides and the SciPy backend were right. Values and right-hand sides are now
+  made physical before cuDSS reads them.
+- **Wrong gradients of `spsolve_batch_same_layout(..., method="cudss_ldlt")` for
+  complex symmetric matrices.** The backward pass reused `A` as its adjoint, the
+  defect 0.4.1 fixed for `spsolve`; it now solves with `A^H`.
+- **Indices out of range reached cuDSS unchecked.** `torch.sparse_coo_tensor`
+  does not check them by default, and the CSR arrays built from them were
+  inconsistent (on CUDA a row index `n` put every entry into row 0, a row index
+  `-1` produced the column index `-1`). A COO entry outside `[0, n)` now raises
+  `ValueError` before cuDSS is called.
+
 ## [0.4.1] - 2026-11-30
 
 Patch release. Every entry is a fix, and three of them silently produced wrong

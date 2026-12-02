@@ -42,7 +42,6 @@ from torch.autograd.function import Function
 from typing import Tuple, Optional, Union, Literal
 
 from .backends import (
-    get_cudss_module,
     is_scipy_available,
     is_pytorch_available,
     is_cudss_available,
@@ -58,6 +57,7 @@ from .backends import (
 )
 from .backends.scipy_backend import scipy_solve
 from .backends.pytorch_backend import pytorch_solve
+from .backends import nvmath_backend as _nvmath
 
 
 # ============================================================================
@@ -220,14 +220,38 @@ class SparseLinearSolvePyAMG(Function):
         return gradval, None, None, None, gradb, None, None, None
 
 
+def _cudss_backward(val, row, col, shape, u, gradu, matrix_type):
+    """Gradients of a cuDSS solve ``A u = b`` of the given matrix type.
+
+    The adjoint system ``A^H gradb = gradu`` is solved by ``nvmath_solve`` with
+    the forward values and ``adjoint=True``: Hermitian types and real symmetric
+    matrices reuse the forward factors as they are, complex symmetric ones by
+    conjugating the right-hand side and the result (``A^H = conj(A)``), and a
+    general matrix uses the plan of ``A^H`` (a second cache entry). With
+    ``CUDSS_CACHE`` enabled no analysis runs for a pattern the forward pass has
+    seen.
+    """
+    gradb = _adjoint_solve(
+        lambda rhs: _nvmath.nvmath_solve(val, row, col, shape, rhs, matrix_type, adjoint=True),
+        gradu)
+    gradval = -gradb[row] * u[col].conj()
+    if gradval.dim() == 2:
+        gradval = gradval.sum(-1)
+    return gradval, gradb
+
+
 class SparseLinearSolveCuDSS(Function):
-    """cuDSS general solver with gradient support"""
+    """cuDSS solver of a given matrix type (or ``"auto"``) with gradient support.
+
+    ``matrix_type="auto"`` is resolved once in ``forward``; the backward pass
+    solves the adjoint system with the same type and the same cuDSS plan.
+    """
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b, matrix_type):
-        cudss = get_cudss_module()
-        indices = torch.stack([row, col], 0)
-        u = cudss.solve(indices, val, shape[0], shape[1], b, matrix_type, "default")
+        if isinstance(matrix_type, str) and matrix_type.lower() == "auto":
+            matrix_type = _nvmath.detect_matrix_type(val, row, col, shape)
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, matrix_type)
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
         ctx.matrix_type = matrix_type
@@ -235,35 +259,8 @@ class SparseLinearSolveCuDSS(Function):
 
     @staticmethod
     def backward(ctx, gradu):
-        cudss = get_cudss_module()
         val, row, col, u = ctx.saved_tensors
-        m, n = ctx.A_shape
-        matrix_type = ctx.matrix_type
-
-        # Adjoint of Ax=b solves A^H gradb = gradu (conjugate transpose).
-        # For real dtypes the conjugation is a no-op; for complex it is required
-        # for a correct Wirtinger gradient. For Hermitian types (spd, hpd)
-        # A^H = A, so the untransposed solve with the original values is
-        # already A^H. A symmetric matrix has A^T = A, hence A^H = conj(A):
-        # the same pattern and type with conjugated values. (A complex
-        # symmetric matrix that is not Hermitian, e.g. a time-harmonic wave
-        # operator with absorbing terms, solved here with its own values gave
-        # a wrong gradient.)
-        if matrix_type in ['symmetric', 'spd', 'hpd']:
-            indices = torch.stack([row, col], 0)
-            adj_val = torch.conj_physical(val) if matrix_type == 'symmetric' else val
-            gradb = _adjoint_solve(
-                lambda rhs: cudss.solve(indices, adj_val, m, n, rhs, matrix_type, "default"),
-                gradu)
-        else:
-            indices_T = torch.stack([col, row], 0)
-            gradb = _adjoint_solve(
-                lambda rhs: cudss.solve(indices_T, val.conj(), n, m, rhs, "general", "default"),
-                gradu)
-
-        gradval = -gradb[row] * u[col].conj()
-        if gradval.dim() == 2:
-            gradval = gradval.sum(-1)
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, ctx.matrix_type)
         return gradval, None, None, None, gradb, None
 
 
@@ -272,25 +269,16 @@ class SparseLinearSolveCuDSSLU(Function):
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b):
-        cudss = get_cudss_module()
-        indices = torch.stack([row, col], 0)
-        u = cudss.lu(indices, val, shape[0], shape[1], b)
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, "general")
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
         return u
 
     @staticmethod
     def backward(ctx, gradu):
-        cudss = get_cudss_module()
         val, row, col, u = ctx.saved_tensors
-        m, n = ctx.A_shape
-        # Adjoint solves A^H gradb = gradu; .conj() is a no-op for real dtypes.
-        indices_T = torch.stack([col, row], 0)
-        gradb = _adjoint_solve(
-            lambda rhs: cudss.lu(indices_T, val.conj(), n, m, rhs), gradu)
-        gradval = -gradb[row] * u[col].conj()
-        if gradval.dim() == 2:
-            gradval = gradval.sum(-1)
+        # A^H through the cached plan of A^H (cuDSS cannot transpose its factors).
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "general")
         return gradval, None, None, None, gradb
 
 
@@ -299,26 +287,16 @@ class SparseLinearSolveCuDSSCholesky(Function):
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b):
-        cudss = get_cudss_module()
-        indices = torch.stack([row, col], 0)
-        u = cudss.cholesky(indices, val, shape[0], shape[1], b)
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, "spd")
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
         return u
 
     @staticmethod
     def backward(ctx, gradu):
-        cudss = get_cudss_module()
         val, row, col, u = ctx.saved_tensors
-        m, n = ctx.A_shape
-        # Cholesky is Hermitian PD: A^H = A, so the untransposed solve is the
-        # adjoint. .conj() on u[col] is a no-op for real, needed for complex.
-        indices = torch.stack([row, col], 0)
-        gradb = _adjoint_solve(
-            lambda rhs: cudss.cholesky(indices, val, m, n, rhs), gradu)
-        gradval = -gradb[row] * u[col].conj()
-        if gradval.dim() == 2:
-            gradval = gradval.sum(-1)
+        # Cholesky is Hermitian PD: A^H = A, the forward factors solve the adjoint.
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "spd")
         return gradval, None, None, None, gradb
 
 
@@ -327,28 +305,18 @@ class SparseLinearSolveCuDSSLDLT(Function):
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b):
-        cudss = get_cudss_module()
-        indices = torch.stack([row, col], 0)
-        u = cudss.ldlt(indices, val, shape[0], shape[1], b)
+        u = _nvmath.nvmath_solve(val, row, col, shape, b, "symmetric")
         ctx.save_for_backward(val, row, col, u)
         ctx.A_shape = shape
         return u
 
     @staticmethod
     def backward(ctx, gradu):
-        cudss = get_cudss_module()
         val, row, col, u = ctx.saved_tensors
-        m, n = ctx.A_shape
-        # LDL^T is for symmetric matrices (A^T = A), real or complex. The
-        # adjoint system is A^H = conj(A): the same pattern with conjugated
-        # values, again symmetric. The conjugation is a no-op for real dtypes.
-        indices = torch.stack([row, col], 0)
-        adj_val = torch.conj_physical(val)
-        gradb = _adjoint_solve(
-            lambda rhs: cudss.ldlt(indices, adj_val, m, n, rhs), gradu)
-        gradval = -gradb[row] * u[col].conj()
-        if gradval.dim() == 2:
-            gradval = gradval.sum(-1)
+        # LDL^T is for symmetric matrices (A^T = A), real or complex: A^H =
+        # conj(A), solved with the forward factors on a conjugated right-hand
+        # side (a no-op for real dtypes).
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "symmetric")
         return gradval, None, None, None, gradb
 
 

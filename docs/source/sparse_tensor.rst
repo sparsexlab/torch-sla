@@ -75,6 +75,10 @@ Linear solves
    * - :ref:`lu <op-lu>`
      - :meth:`~torch_sla.SparseTensor.lu`
      - Cache an LU factorization for repeated solves.
+   * - :ref:`factorize <op-factorize>` **(grad)**
+     - :meth:`~torch_sla.SparseTensor.factorize`
+     - Keep the factors (cuDSS on CUDA, SuperLU on the CPU) for repeated,
+       adjoint and differentiable solves; ``refactor`` for new values.
 
 Nonlinear
 ~~~~~~~~~

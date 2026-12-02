@@ -226,15 +226,22 @@ def test_batch_same_layout_cudss(method):
     nnz = A_template._nnz()
     shape = tuple(A_template.shape)
     
-    val_batch = torch.randn(batch_size, nnz, dtype=torch.float64, device=device)
+    # Positive multiples of the SPD template: valid input for every method,
+    # Cholesky included (random values are not positive definite, and a
+    # Cholesky factorization cuDSS reports as failed now raises
+    # CudssFactorizationError instead of returning NaN).
+    val_batch = torch.stack([A_template._values() * (1.0 + 0.5 * i) for i in range(batch_size)])
     b_batch = torch.randn(batch_size, n, dtype=torch.float64, device=device)
-    
+
     x_batch = spsolve_batch_same_layout(
         val_batch, row, col, shape, b_batch,
         method=method
     )
-    
+
     assert x_batch.shape == (batch_size, n)
+    for i in range(batch_size):
+        A_i = torch.sparse_coo_tensor(A_template._indices(), val_batch[i], shape).to_dense()
+        assert torch.allclose(A_i @ x_batch[i], b_batch[i], atol=1e-8)
 
 
 # ============================================================================

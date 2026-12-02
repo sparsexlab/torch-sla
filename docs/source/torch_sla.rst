@@ -39,6 +39,17 @@ LU factorization for efficient repeated solves with the same matrix.
    :undoc-members:
    :show-inheritance:
 
+SparseFactorization
+~~~~~~~~~~~~~~~~~~~
+
+Kept factors -- cuDSS's on a CUDA matrix, SciPy's SuperLU on a CPU matrix -- for
+repeated, adjoint and differentiable solves, created by
+:meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>`.
+
+.. autoclass:: torch_sla.SparseFactorization
+   :members: solve, refactor, free, info, generation, freed
+   :show-inheritance:
+
 ----
 
 Distributed Classes
@@ -273,6 +284,23 @@ Backend Availability Checks
 .. autofunction:: torch_sla.is_amgx_available
 
 .. autofunction:: torch_sla.is_strumpack_available
+
+cuDSS plan cache
+~~~~~~~~~~~~~~~~
+
+Every cuDSS solve takes its analysis and factors from this cache; see
+:ref:`cudss-plan-cache` for what it keeps, its limits, its memory and how to
+turn it off.
+
+.. autodata:: torch_sla.CUDSS_CACHE
+   :no-value:
+
+.. autoclass:: torch_sla.backends.cudss_cache.CudssCache
+   :members: enabled, max_plans, max_bytes, set_limits, clear, stats, reset_stats
+
+.. autoexception:: torch_sla.CudssError
+
+.. autoexception:: torch_sla.CudssFactorizationError
 
 ----
 

@@ -26,8 +26,18 @@ Choosing a backend and method
 Reusing work across solves
 --------------------------
 
-- For **repeated solves with the same matrix**, factor once with ``A.lu()``
-  and reuse the :class:`~torch_sla.LUFactorization` for each right-hand side.
+- For **repeated solves with the same matrix**, factor once with
+  ``A.factorize()`` and reuse the :class:`~torch_sla.SparseFactorization` for
+  each right-hand side: it works the same on CPU (SuperLU) and CUDA (cuDSS),
+  solves with ``A^H`` too, is differentiable, and ``refactor`` takes new values
+  of the same pattern. ``A.lu()`` gives a non-differentiable
+  :class:`~torch_sla.LUFactorization` on the CPU (and a ``SparseFactorization``
+  on CUDA).
+- On CUDA, plain ``A.solve(b, backend="cudss")`` calls already reuse cuDSS's
+  analysis and factors through :data:`~torch_sla.CUDSS_CACHE` (see
+  :ref:`cudss-plan-cache`): keep the ``row`` / ``col`` tensors of a pattern
+  instead of rebuilding them, and give a differentiable LU solve room for two
+  plans (``A`` and ``A^H``).
 - To apply one set of defaults across many solves, wrap them in a
   :class:`~torch_sla.SolverConfig` scope (see the *Configuring solves*
   section of :doc:`introduction`) rather than repeating kwargs.

@@ -191,6 +191,63 @@ MSVC 编译的 PyTorch(纯净环境下求解的相对残差约 1.7e-16);经 CI �
 
 ----
 
+.. _cudss-plan-cache:
+
+cuDSS:复用分析与分解因子
+------------------------
+
+cuDSS 求解分三个阶段:**分析**(降低填充的重排序与符号分解,只取决于稀疏模式,
+占首次求解耗时的 85% 到 95%)、**数值分解**(取决于数值)和**求解**(取决于右端项)。
+所有 cuDSS 求解 —— ``backend="cudss"`` 的 ``solve`` / ``solve_batch`` / ``spsolve``、
+cuDSS 的反向传播、CUDA 上行列式的梯度 —— 都从 :data:`torch_sla.CUDSS_CACHE` 取求解器,
+它按稀疏模式保留最近用过的 cuDSS 状态(分析与因子一起):
+
+* 同一矩阵再次求解:只做求解阶段;
+* 已知模式的新数值:数值分解 + 求解;
+* 新模式:三个阶段全部执行,与以前相同。
+
+模式按精确比较识别:相同的 ``row`` / ``col`` 张量(之后未被修改),或内容相等的张量;
+数值 dtype、索引 dtype、矩阵类型和设备都是键的一部分。
+
+**反向传播复用前向的因子**:Cholesky、LDLᴴ 和实数 LDLᵀ 直接用它们求解伴随系统,
+复对称 LDLᵀ 通过共轭右端项复用。一般矩阵(LU)需要 ``A^H`` 的因子,cuDSS 无法从
+``A`` 的因子得到,因此是第二个计划:**可微的一般矩阵求解保留两个计划**,需要
+``max_plans >= 2`` 以及两倍于单个计划的字节预算,否则 ``A`` 与 ``A^H`` 互相驱逐,
+每次前向和反向都要重做完整分析(``CUDSS_CACHE.stats()["evictions"]`` 可以看到)。
+对称和 Hermite 类型只保留一个。
+
+**内存。** 一个计划在 GPU 上保存 cuDSS 的因子:3-D Laplace 算子在 1 万未知数时约
+0.03 GiB,10 万时 0.36 GiB,100 万时 7.9 GiB(Cholesky;LU 约为其 1.5 倍)。
+默认最多 8 个计划、每块 GPU 显存的 25%,最久未用的先被释放;超出预算的计划只用于本次
+求解随即释放;显存不足时缓存会释放所有空闲计划、清空 PyTorch 的 CUDA 缓存并重试一次。
+
+.. code-block:: python
+
+   from torch_sla import CUDSS_CACHE
+
+   CUDSS_CACHE.stats()          # plans, bytes per device, hits, analyses, evictions, ...
+   CUDSS_CACHE.set_limits(max_plans=8, max_bytes=8 * 2**30)
+   CUDSS_CACHE.set_limits(max_bytes="auto")   # back to 25 % of each GPU
+   CUDSS_CACHE.clear()          # free every plan now
+   CUDSS_CACHE.enabled = False  # keep nothing (also frees every plan)
+
+**关闭。** ``CUDSS_CACHE.enabled = False``,或在导入 ``torch_sla`` 之前设置环境变量
+``TORCH_SLA_CUDSS_CACHE=0``(或 ``false``、``off``),即恢复 0.4.1 的行为:每次求解
+都重新分析、分解、求解,不在 GPU 上保留任何东西。
+
+**失败。** cuDSS 报告失败的分解(``INFO != 0``,例如对非正定矩阵做 Cholesky)抛出
+:class:`~torch_sla.CudssFactorizationError`;某个 cuDSS 阶段抛出异常时给出
+:class:`~torch_sla.CudssError`。两种情况下相关的求解器都会被释放。COO 中有重复项时,
+存储的数值由 ``index_add_`` 求和,其舍入在 CUDA 上可能逐次不同:未改变的矩阵可能被再
+分解一次(结果相同),``torch.use_deterministic_algorithms(True)`` 也可能拒绝该调用。
+
+需要自己持有因子时 —— 多个右端项、伴随求解、同一模式的新数值、梯度 —— 使用
+:meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>`,它返回
+:class:`~torch_sla.SparseFactorization`,其因子是私有的(不计入缓存预算),由
+``free()`` 或 ``with`` 块释放。
+
+----
+
 .. _direct-vs-iterative:
 
 直接法 vs 迭代法:精度与复杂度

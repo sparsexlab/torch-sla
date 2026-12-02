@@ -39,6 +39,16 @@ LU 分解，用于相同矩阵的高效重复求解。
    :undoc-members:
    :show-inheritance:
 
+SparseFactorization
+~~~~~~~~~~~~~~~~~~~
+
+保留的分解因子（CUDA 矩阵为 cuDSS 因子，CPU 矩阵为 SciPy SuperLU），用于重复求解、伴随求解和
+可微求解，由 :meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>` 创建。
+
+.. autoclass:: torch_sla.SparseFactorization
+   :members: solve, refactor, free, info, generation, freed
+   :show-inheritance:
+
 ----
 
 分布式类
@@ -273,6 +283,22 @@ select_method
 .. autofunction:: torch_sla.is_amgx_available
 
 .. autofunction:: torch_sla.is_strumpack_available
+
+cuDSS 计划缓存
+~~~~~~~~~~~~~~
+
+所有 cuDSS 求解都从这个缓存取分析与分解因子；它保留什么、上限、内存以及如何关闭，见
+:ref:`cudss-plan-cache`。
+
+.. autodata:: torch_sla.CUDSS_CACHE
+   :no-value:
+
+.. autoclass:: torch_sla.backends.cudss_cache.CudssCache
+   :members: enabled, max_plans, max_bytes, set_limits, clear, stats, reset_stats
+
+.. autoexception:: torch_sla.CudssError
+
+.. autoexception:: torch_sla.CudssFactorizationError
 
 ----
 

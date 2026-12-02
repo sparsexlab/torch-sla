@@ -1123,7 +1123,93 @@ def logdet(self, **kwargs) -> torch.Tensor:
     from ..det import logdet as _logdet
     return _logdet(self, **kwargs)
 
-def lu(self) -> "LUFactorization":
+def factorize(self, matrix_type: str = "auto", backend: str = "auto") -> "SparseFactorization":
+    r"""
+    Factorise the matrix once for repeated, differentiable solves.
+
+    .. math::
+
+        A = L U \;(\text{general}),\quad A = L D L^{\top} \;(\text{symmetric}),\quad
+        A = L L^{H} \;(\text{spd / hpd}),\quad A = L D L^{H} \;(\text{hermitian})
+
+    Returns a :class:`~torch_sla.SparseFactorization` that keeps the factors:
+    cuDSS's on a CUDA matrix (on the GPU), SciPy's SuperLU on a CPU matrix. Its
+    :meth:`~torch_sla.SparseFactorization.solve` takes ``[N]``, ``[N, K]`` or
+    a batch ``[..., N]`` of right-hand sides, solves with ``A^H`` on request and
+    is differentiable with respect to ``b`` and to ``self.values``;
+    :meth:`~torch_sla.SparseFactorization.refactor` takes new values of the same
+    pattern and runs the numeric factorization only. This is the
+    device-agnostic and differentiable counterpart of :meth:`lu`.
+
+    Algorithm
+    ---------
+    Fill-reducing reordering + symbolic analysis of the pattern, then the
+    numeric factorization; each later solve is a forward and a backward
+    triangular sweep:
+
+    .. code-block:: text
+
+        P = reorder(pattern(A))            # once per pattern
+        F = factorize(P A P^T)              # once per values (refactor)
+        solve(b): x = P^T (F \ (P b))      # per right-hand side
+
+    Complexity
+    ----------
+    Factorization: time :math:`O(n^{1.5})` (2-D) to :math:`O(n^{2})` (3-D),
+    memory of the factors :math:`O(n\log n)` to :math:`O(n^{4/3})`. Each solve:
+    :math:`O(\mathrm{nnz}(F))` per right-hand side.
+
+    Backward
+    --------
+    One solve with the same factors gives both gradients:
+    :math:`\bar b = A^{-H}\bar x` and :math:`\bar A_{rc} = -\bar b_r\,\overline{x_c}`
+    on the stored entries. For the symmetric and Hermitian types the gradient
+    acts on the symmetric / Hermitian part (see
+    :class:`~torch_sla.SparseFactorization`).
+
+    Parameters
+    ----------
+    matrix_type : str, optional
+        ``"auto"`` (default: :meth:`detect_matrix_type`), ``"general"``,
+        ``"symmetric"``, ``"spd"``, ``"hermitian"`` or ``"hpd"``. Trusted as
+        given; ``"spd"`` is rejected for complex values (use ``"hpd"``).
+    backend : str, optional
+        ``"auto"`` (default: ``"cudss"`` on CUDA, ``"scipy"`` on the CPU),
+        ``"cudss"`` or ``"scipy"``.
+
+    Returns
+    -------
+    SparseFactorization
+        The kept factors; release them with ``free()`` or a ``with`` block.
+
+    Raises
+    ------
+    ValueError
+        Not square; an unknown or mismatched backend or matrix type.
+    NotImplementedError
+        Batched or block-sparse tensors.
+    TypeError
+        A dtype other than float32, float64, complex64, complex128.
+    RuntimeError
+        cuDSS is not installed (``backend="cudss"``), or the factorization
+        failed (:class:`~torch_sla.CudssFactorizationError` for a failure cuDSS
+        reports).
+
+    Examples
+    --------
+    >>> import torch
+    >>> from torch_sla import SparseTensor
+    >>> A = SparseTensor.tridiagonal(3, diag=4.0, off_diag=-1.0)
+    >>> with A.factorize() as fac:            # SuperLU on the CPU, cuDSS on CUDA
+    ...     x = fac.solve(torch.tensor([3.0, 2.0, 3.0], dtype=torch.float64))
+    >>> x
+    tensor([1., 1., 1.], dtype=torch.float64)
+    """
+    from ..factorization import SparseFactorization
+    return SparseFactorization(self, matrix_type=matrix_type, backend=backend)
+
+
+def lu(self) -> "Union[LUFactorization, SparseFactorization]":
     r"""
     Compute the LU decomposition for repeated solves.
 
@@ -1133,6 +1219,14 @@ def lu(self) -> "LUFactorization":
 
     with ``L`` unit-lower-triangular, ``U`` upper-triangular, and ``P``/``Q``
     row/column permutations chosen to limit fill-in.
+
+    On the CPU this returns an :class:`~torch_sla.LUFactorization` (SciPy
+    SuperLU; its ``solve`` is not differentiable). On CUDA it returns
+    ``self.factorize(matrix_type="general")``, a
+    :class:`~torch_sla.SparseFactorization` with cuDSS LU factors on the GPU
+    (differentiable, with ``adjoint`` / ``batched`` solves and ``refactor``).
+    Code that must behave the same on both devices should call
+    :meth:`factorize` directly.
 
     Algorithm
     ---------
@@ -1156,8 +1250,9 @@ def lu(self) -> "LUFactorization":
 
     Returns
     -------
-    LUFactorization
-        Factorization object with a ``solve()`` method.
+    LUFactorization or SparseFactorization
+        CPU: an :class:`~torch_sla.LUFactorization` with a ``solve()`` method.
+        CUDA: a :class:`~torch_sla.SparseFactorization` (cuDSS LU).
 
     Examples
     --------
@@ -1174,10 +1269,10 @@ def lu(self) -> "LUFactorization":
     """
     if self.is_batched:
         raise NotImplementedError("lu() not supported for batched tensors")
-    
+
     if self.is_cuda:
-        raise NotImplementedError("LU decomposition on CUDA not yet supported")
-    
+        return self.factorize(matrix_type="general")
+
     if not is_scipy_available():
         raise RuntimeError("SciPy is required for LU decomposition")
     

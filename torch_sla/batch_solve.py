@@ -24,14 +24,23 @@ import warnings
 
 from .linear_solve import _adjoint_solve
 from .backends import (
-    get_cudss_module,
     is_cudss_available,
     BACKEND_METHODS,
 )
+from .backends import nvmath_backend as _nvmath
 
 # PyTorch-native methods are device-agnostic (CPU / CUDA / ROCm).
 _PYTORCH_METHODS = set(BACKEND_METHODS.get(
     'pytorch', ['cg', 'bicgstab', 'gmres', 'minres', 'lsqr', 'lsmr']))
+
+# cuDSS methods and the matrix type each factorises with. All systems of a
+# same-layout batch share one cuDSS plan (CUDSS_CACHE): the analysis runs once,
+# each system pays its numeric factorization.
+_CUDSS_MATRIX_TYPES = {
+    'cudss_lu': 'general',
+    'cudss_cholesky': 'spd',
+    'cudss_ldlt': 'symmetric',
+}
 
 
 MethodType = Literal[
@@ -95,15 +104,8 @@ class BatchSparseLinearSolveSameLayout(Function):
                 from .backends import strumpack_backend as _sp
                 crow, ccol, cval = _sp._coo_to_csr(val, row, col, (m, n))
                 x = _sp.solve(_sp.factor(crow, ccol, cval, n), b)
-            elif method == 'cudss_lu':
-                _cudss = get_cudss_module()
-                x = _cudss.lu(torch.stack([row, col], 0), val, m, n, b)
-            elif method == 'cudss_cholesky':
-                _cudss = get_cudss_module()
-                x = _cudss.cholesky(torch.stack([row, col], 0), val, m, n, b)
-            elif method == 'cudss_ldlt':
-                _cudss = get_cudss_module()
-                x = _cudss.ldlt(torch.stack([row, col], 0), val, m, n, b)
+            elif method in _CUDSS_MATRIX_TYPES:
+                x = _nvmath.nvmath_solve(val, row, col, (m, n), b, _CUDSS_MATRIX_TYPES[method])
             else:
                 raise ValueError(f"Unknown method: {method}")
             
@@ -151,8 +153,9 @@ class BatchSparseLinearSolveSameLayout(Function):
             
             # Adjoint solves A^H * gradb = gradu (conjugate transpose). For real
             # dtypes .conj() is a no-op; for complex it is required for a correct
-            # gradient. Hermitian (cholesky/ldlt) has A^H = A, so those use the
-            # untransposed values.
+            # gradient. The cuDSS methods solve it with the forward values and
+            # adjoint=True: Cholesky reuses its factors (A^H = A), LDL^T solves
+            # conj(A) through the same factors, LU uses the plan of A^H.
             if method in _PYTORCH_METHODS:
                 # transpose = swap (row, col); device-agnostic (CPU / CUDA / ROCm)
                 from .backends.pytorch_backend import pytorch_solve
@@ -165,20 +168,11 @@ class BatchSparseLinearSolveSameLayout(Function):
                 crow, ccol, cval = _sp._coo_to_csr(val.conj(), row, col, (m, n))
                 fac_h = _sp.factor(crow, ccol, cval, n)
                 gradb = _adjoint_solve(lambda rhs: _sp.solve_transpose(fac_h, rhs), gradu)
-            elif method in ['cudss_lu']:
-                _cudss = get_cudss_module()
+            elif method in _CUDSS_MATRIX_TYPES:
+                mtype = _CUDSS_MATRIX_TYPES[method]
                 gradb = _adjoint_solve(
-                    lambda rhs: _cudss.lu(torch.stack([col, row], 0), val.conj(), n, m, rhs),
-                    gradu)
-            elif method == 'cudss_cholesky':
-                _cudss = get_cudss_module()
-                gradb = _adjoint_solve(
-                    lambda rhs: _cudss.cholesky(torch.stack([row, col], 0), val, m, n, rhs),
-                    gradu)
-            elif method == 'cudss_ldlt':
-                _cudss = get_cudss_module()
-                gradb = _adjoint_solve(
-                    lambda rhs: _cudss.ldlt(torch.stack([row, col], 0), val, m, n, rhs),
+                    lambda rhs: _nvmath.nvmath_solve(val, row, col, (m, n), rhs, mtype,
+                                                     adjoint=True),
                     gradu)
             else:
                 raise ValueError(f"Unknown method: {method}")
@@ -266,7 +260,13 @@ def spsolve_batch_same_layout(
     assert val_batch.size(1) == row.size(0), "val_batch[1] must equal nnz"
     assert val_batch.size(1) == col.size(0), "val_batch[1] must equal nnz"
     assert b_batch.size(1) == shape[0], "b_batch[1] must equal m"
-    
+
+    if method in _CUDSS_MATRIX_TYPES:
+        if not val_batch.is_cuda:
+            raise ValueError("cuDSS backend requires CUDA tensors")
+        if not is_cudss_available():
+            raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
+
     return BatchSparseLinearSolveSameLayout.apply(
         val_batch, row, col, shape, b_batch, method, atol, maxiter
     )

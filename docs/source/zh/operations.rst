@@ -170,6 +170,11 @@ lu
 计算并缓存一个 LU 分解,使得对同一矩阵的重复求解可以跳过重新分解 ——
 只做前代/回代。
 
+在 CPU 上它是 SciPy 的 SuperLU,包装为 :class:`~torch_sla.LUFactorization`,
+其 ``solve`` 不可微。在 CUDA 上 ``A.lu()`` 返回 ``A.factorize(matrix_type="general")``,
+即持有 cuDSS 因子的 :class:`~torch_sla.SparseFactorization`。需要在两种设备上行为一致、
+或需要梯度的代码,请直接调用 :ref:`factorize <op-factorize>`。
+
 **示例**
 
 .. code-block:: python
@@ -195,6 +200,46 @@ lu
    :alt: LU solve scaling
    :width: 80%
    :align: center
+
+----
+
+.. _op-factorize:
+
+factorize
+~~~~~~~~~
+
+``A.factorize(matrix_type="auto", backend="auto") -> SparseFactorization``
+
+分解一次并保留因子:CUDA 矩阵用 cuDSS(因子留在 GPU 上),CPU 矩阵用 SciPy 的
+SuperLU,接口相同。``solve`` 接受 ``[N]``、``[N, K]`` 或(``batched=True``)
+``[..., N]`` 的右端项,实数或复数均可;``adjoint=True`` 求解 ``A^H``;对 ``b`` 和矩阵
+数值**可微**(用同一组因子做一次求解即得到两个梯度)。``refactor`` 接受同一稀疏模式的
+新数值,只做数值分解。
+
+**示例**
+
+.. code-block:: python
+
+   from torch_sla import SparseTensor
+
+   A = SparseTensor(val, row, col, shape)        # CPU or CUDA
+   with A.factorize() as fac:                    # analysis + factorization, once
+       x = fac.solve(b)                          # [N] or [N, K]
+       X = fac.solve(B, batched=True)            # [..., N]
+       y = fac.solve(g, adjoint=True)            # A^H y = g
+       fac.refactor(new_val)                     # same pattern, new values
+       x2 = fac.solve(b)
+       loss(x2).backward()                       # before the block is left
+
+因子是一份快照:若某次求解之后分解被 ``refactor`` 或释放,对该求解做反向传播会抛出
+``RuntimeError``。``matrix_type`` 在 cuDSS 上选择 LU、LDLᵀ、Cholesky 或 LDLᴴ
+(``"auto"`` 自动检测);SciPy 总是用 LU。
+
+**可用于** :class:`~torch_sla.SparseTensor`(方阵、非批量、非块;float32 / float64 /
+complex64 / complex128)。
+
+**API** :meth:`~torch_sla.SparseTensor.factorize`、:class:`~torch_sla.SparseFactorization`;
+``solve`` 背后的隐式复用见 :ref:`cudss-plan-cache`。
 
 ----
 

@@ -428,7 +428,21 @@ y = A @ x
 # LU factorization for repeated solves
 lu = A.lu()
 x = lu.solve(b)
+
+# Kept factors on CPU (SuperLU) or GPU (cuDSS), the same code on both:
+# many right-hand sides, adjoint solves, new values of the pattern, gradients
+with A.factorize() as fac:              # analysis + factorization, once
+    x = fac.solve(b)                    # [N] or [N, K]; batched=True for [..., N]
+    y = fac.solve(g, adjoint=True)      # A^H y = g
+    fac.refactor(new_values)            # same pattern: numeric factorization only
+    loss(fac.solve(b)).backward()       # gradients w.r.t. b and the values
 ```
+
+On CUDA, plain `A.solve(b, backend="cudss")` calls also keep cuDSS's analysis
+and factors per sparsity pattern (`torch_sla.CUDSS_CACHE`): solving the same
+matrix again runs only the triangular solves, new values of the pattern only
+the numeric factorization. `CUDSS_CACHE.enabled = False` (or
+`TORCH_SLA_CUDSS_CACHE=0`) turns this off.
 
 ## Benchmark Results
 
@@ -514,7 +528,10 @@ torchrun --standalone --nproc_per_node=4 examples/distributed/distributed_solve.
 - `SparseTensorList` - List of SparseTensors with batched operations and isolated graph priors
 - `DSparseTensor` - Distributed sparse tensor with halo exchange
 - `DSparseTensorList` - Distributed list for batched graph operations across GPUs
-- `LUFactorization` - LU factorization for repeated solves
+- `LUFactorization` - LU factorization for repeated solves (SciPy, CPU; returned by `A.lu()` on the CPU)
+- `SparseFactorization` - Kept factors from `A.factorize()` (cuDSS on CUDA, SuperLU on the CPU): repeated, adjoint and differentiable solves, `refactor()` for new values
+- `CUDSS_CACHE` - cuDSS analyses and factors kept per sparsity pattern behind every cuDSS solve (`stats()`, `clear()`, `set_limits()`, `enabled`)
+- `CudssError` / `CudssFactorizationError` - A failed cuDSS phase / a factorization cuDSS reports as failed
 
 #### Class Hierarchy
 
