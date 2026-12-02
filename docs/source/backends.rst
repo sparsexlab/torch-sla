@@ -201,6 +201,82 @@ unavailable).
 
 ----
 
+.. _cudss-plan-cache:
+
+cuDSS: reusing analyses and factors
+-----------------------------------
+
+A cuDSS solve has three phases: the **analysis** (fill-reducing reordering and
+symbolic factorization), which depends on the sparsity pattern only and is 85
+to 95 % of the cost of a first solve; the **numeric factorization**, which
+depends on the values; and the **solve**, which depends on the right-hand side.
+Every cuDSS solve -- ``solve`` / ``solve_batch`` / ``spsolve`` with
+``backend="cudss"``, the cuDSS backward passes, the determinant gradient on
+CUDA -- takes its solver from :data:`torch_sla.CUDSS_CACHE`, which keeps the
+live cuDSS state (analysis and factors together) of recently used patterns:
+
+* the same matrix again runs the solve phase only;
+* new values of a known pattern run the numeric factorization and the solve;
+* a new pattern runs all three, as before.
+
+A pattern is recognised exactly: the same ``row`` / ``col`` tensors (not
+modified since), or tensors with equal contents; the value dtype, the index
+dtypes, the matrix type and the device belong to the key. Tensors changed
+through ``.data`` or raw pointers are not seen to change.
+
+**Backward passes reuse the forward factors**: Cholesky, LDLᴴ and real LDLᵀ
+solve the adjoint system with them, complex symmetric LDLᵀ through a conjugated
+right-hand side. A general matrix (LU) needs factors of ``A^H``, which cuDSS
+cannot derive from those of ``A``: they are a second plan. **A differentiable
+solve of a general matrix therefore keeps two plans**, and needs
+``max_plans >= 2`` and a byte budget of twice one plan; otherwise ``A`` and
+``A^H`` evict each other and every forward and backward pass pays a full
+analysis (``CUDSS_CACHE.stats()["evictions"]`` shows it). Symmetric and
+Hermitian types keep one.
+
+**Memory.** A plan holds cuDSS's factors on the GPU: about 0.03 GiB for a 3-D
+Laplacian at 10 k unknowns, 0.36 GiB at 100 k and 7.9 GiB at 1 M (Cholesky;
+LU needs about 1.5 times as much). The limits are global and per device:
+
+.. code-block:: python
+
+   from torch_sla import CUDSS_CACHE
+
+   CUDSS_CACHE.stats()          # plans, bytes per device, hits, analyses, evictions, ...
+   CUDSS_CACHE.set_limits(max_plans=8, max_bytes=8 * 2**30)   # default: 8 plans, 25 % of each GPU
+   CUDSS_CACHE.set_limits(max_bytes="auto")                    # back to 25 % of each GPU
+   CUDSS_CACHE.clear()          # free every plan now
+   CUDSS_CACHE.enabled = False  # keep nothing (also frees every plan)
+
+Least recently used plans are freed first; a plan larger than its device's
+budget is used for its solve and freed. If cuDSS or PyTorch runs out of memory
+while a plan is built, the cache frees every plan not in use, empties
+PyTorch's CUDA cache and tries once more.
+
+**Turning it off.** ``CUDSS_CACHE.enabled = False``, or
+``TORCH_SLA_CUDSS_CACHE=0`` (``false``, ``off``) in the environment before
+``torch_sla`` is imported, restores the behaviour of 0.4.1: every solve
+analyses, factorises and solves, and nothing stays on the GPU.
+
+**Failures.** A factorization cuDSS reports as failed (``INFO != 0``, e.g. a
+Cholesky factorization of a matrix that is not positive definite) raises
+:class:`~torch_sla.CudssFactorizationError`; a cuDSS phase that raises gives
+:class:`~torch_sla.CudssError`. The solver involved is released in both cases.
+
+With duplicate COO entries the stored values are sums formed by
+``index_add_``, whose rounding may differ between calls on CUDA: an unchanged
+matrix may then be factorised once more (same result). Under
+``torch.use_deterministic_algorithms(True)`` PyTorch sums deterministically
+(measured with PyTorch 2.12).
+
+To hold factors yourself -- for many right-hand sides, adjoint solves, new
+values of one pattern, gradients -- use :meth:`SparseTensor.factorize
+<torch_sla.SparseTensor.factorize>`, which returns a
+:class:`~torch_sla.SparseFactorization` whose factors are private (not counted
+against the cache) and released by ``free()`` or a ``with`` block.
+
+----
+
 .. _direct-vs-iterative:
 
 Direct vs iterative: accuracy and complexity

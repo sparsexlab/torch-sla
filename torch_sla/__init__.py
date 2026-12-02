@@ -72,6 +72,11 @@ from . import presets as _presets  # noqa: F401
 
 from .solver_cache import SOLVER_CACHE  # singleton; the class itself is internal
 
+# cuDSS plans kept per sparsity pattern (singleton) and the errors a cuDSS
+# solve raises; the engine and cache classes are internal.
+from .backends.cudss_cache import CUDSS_CACHE
+from .backends.nvmath_backend import CudssError, CudssFactorizationError
+
 from .batch_solve import (
     spsolve_batch_same_layout,
     spsolve_batch_different_layout,
@@ -88,6 +93,8 @@ from .sparse_tensor import (
     estimate_direct_solver_memory,
     get_available_gpu_memory,
 )
+
+from .factorization import SparseFactorization
 
 from .backends import (
     # Backend utilities
@@ -171,6 +178,11 @@ __all__ = [
     "SparseTensor",
     "SparseTensorList",
     "LUFactorization",
+    "SparseFactorization",
+    # cuDSS plan cache and errors
+    "CUDSS_CACHE",
+    "CudssError",
+    "CudssFactorizationError",
     "auto_select_method",
     "estimate_direct_solver_memory",
     "get_available_gpu_memory",

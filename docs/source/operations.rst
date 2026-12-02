@@ -183,6 +183,13 @@ lu
 Compute and cache an LU factorization so repeated solves with the same matrix
 skip refactorization -- forward/back substitution only.
 
+On the CPU this is SciPy's SuperLU wrapped in a
+:class:`~torch_sla.LUFactorization`, whose ``solve`` is not differentiable. On
+CUDA ``A.lu()`` returns ``A.factorize(matrix_type="general")``, a
+:class:`~torch_sla.SparseFactorization` with cuDSS factors. Code that must
+behave the same on both devices, or needs gradients, calls :ref:`factorize
+<op-factorize>` directly.
+
 **Example**
 
 .. code-block:: python
@@ -208,6 +215,48 @@ skip refactorization -- forward/back substitution only.
    :alt: LU solve scaling
    :width: 80%
    :align: center
+
+----
+
+.. _op-factorize:
+
+factorize
+~~~~~~~~~
+
+``A.factorize(matrix_type="auto", backend="auto") -> SparseFactorization``
+
+Factorise once and keep the factors: cuDSS's on the GPU for a CUDA matrix,
+SciPy's SuperLU for a CPU matrix, behind one interface. ``solve`` takes ``[N]``,
+``[N, K]`` or (``batched=True``) ``[..., N]`` right-hand sides, real or complex
+whatever the matrix, solves with ``A^H`` on ``adjoint=True`` and is
+**differentiable** with respect to ``b`` and the matrix values (one solve with
+the same factors gives both gradients). ``refactor`` takes new values of the
+same pattern and runs the numeric factorization only.
+
+**Example**
+
+.. code-block:: python
+
+   from torch_sla import SparseTensor
+
+   A = SparseTensor(val, row, col, shape)        # CPU or CUDA
+   with A.factorize() as fac:                    # analysis + factorization, once
+       x = fac.solve(b)                          # [N] or [N, K]
+       X = fac.solve(B, batched=True)            # [..., N]
+       y = fac.solve(g, adjoint=True)            # A^H y = g
+       fac.refactor(new_val)                     # same pattern, new values
+       x2 = fac.solve(b)
+       loss(x2).backward()                       # before the block is left
+
+The factors are a snapshot: a backward pass through a solve whose factorization
+was refactored or freed since raises ``RuntimeError``. ``matrix_type`` selects
+LU, LDLᵀ, Cholesky or LDLᴴ on cuDSS (``"auto"`` detects it); SciPy always uses LU.
+
+**Available on** :class:`~torch_sla.SparseTensor` (square, non-batched,
+non-block; float32 / float64 / complex64 / complex128).
+
+**API** :meth:`~torch_sla.SparseTensor.factorize`, :class:`~torch_sla.SparseFactorization`;
+the implicit reuse behind ``solve`` is described in :ref:`cudss-plan-cache`.
 
 ----
 

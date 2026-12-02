@@ -936,6 +936,10 @@ class SparseTensor:
         from .linalg import lu as _impl
         return _impl(self, *args, **kwargs)
 
+    def factorize(self, *args, **kwargs):
+        from .linalg import factorize as _impl
+        return _impl(self, *args, **kwargs)
+
     # =========================================================================
     # String Representation
     # =========================================================================
@@ -1266,6 +1270,7 @@ def _propagate_op_docstrings() -> None:
         "det": _linalg.det,
         "logdet": _linalg.logdet,
         "lu": _linalg.lu,
+        "factorize": _linalg.factorize,
         "connected_components": _graph.connected_components,
     }
     for name, impl in _doc_sources.items():

@@ -24,8 +24,15 @@
 跨求解复用计算
 --------------
 
-- 对**用同一矩阵的重复求解**,用 ``A.lu()`` 分解一次,并对每个右端项复用
-  那个 :class:`~torch_sla.LUFactorization`。
+- 对\ **用同一矩阵的重复求解**,用 ``A.factorize()`` 分解一次,并对每个右端项复用
+  那个 :class:`~torch_sla.SparseFactorization`:它在 CPU(SuperLU)和 CUDA(cuDSS)
+  上行为相同,也能求解 ``A^H``,可微, ``refactor`` 接受同一模式的新数值。``A.lu()``
+  在 CPU 上给出不可微的 :class:`~torch_sla.LUFactorization`\ (在 CUDA 上给出
+  ``SparseFactorization``)。
+- 在 CUDA 上,普通的 ``A.solve(b, backend="cudss")`` 已经通过
+  :data:`~torch_sla.CUDSS_CACHE` 复用 cuDSS 的分析与因子(见 :ref:`cudss-plan-cache`):
+  同一模式请保留同一对 ``row`` / ``col`` 张量而不要每次重建;可微的 LU 求解需要容纳
+  两个计划(``A`` 和 ``A^H``)。
 - 要在许多次求解上套用同一组默认设置,把它们包进一个
   :class:`~torch_sla.SolverConfig` 作用域(见 :doc:`introduction` 的
   *Configuring solves* 一节),而不是反复传同样的 kwargs。
