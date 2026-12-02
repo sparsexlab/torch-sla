@@ -94,6 +94,13 @@ iterative (CG/BiCGStab/GMRES) backend from the device and matrix type.
 
    x = A.solve(b)                      # auto: scipy+lu on CPU, cudss on GPU
    x = A.solve(b, backend='pytorch', method='cg', preconditioner='jacobi')
+   x = A.solve(b, matrix_type='spd')   # A is known to be SPD: nothing is inspected
+
+``method='auto'`` inspects the matrix (:ref:`symmetry and positive definiteness
+<op-predicates>`) to choose the method. Where you know what the matrix is, say so
+with ``matrix_type`` (``'general'``, ``'symmetric'``, ``'spd'``, ``'hermitian'`` or
+``'hpd'``): nothing is inspected then, and a named method skips the inspection as
+well. On a GPU the inspection costs up to a few milliseconds per call.
 
 Gradients flow through the solve via the adjoint method (O(1) graph nodes),
 either by setting ``requires_grad`` on the values or via the functional

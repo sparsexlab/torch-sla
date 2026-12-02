@@ -10,6 +10,12 @@
 * **On CUDA with cuDSS** the measured behaviour of the real library: refinement
   repairs a saddle-point system whose default residual is poor, the fallback,
   the threading layer, AMD reordering, the pivotings cuDSS refuses.
+* **The matrix-type hint** (``matrix_type="hermitian"`` / ``"hpd"`` of complex
+  values, solved by the generic cuDSS solve with that type) with the controls
+  above, on the stand-in and on CUDA: options, plan sharing, the check, the
+  fallback and its gradients, ``info`` / ``SolveInfo`` (the factorisation's
+  name), the adjoint on the forward factors, ``solve_batch``; ``matrix_type``
+  with a check on the SciPy backend.
 """
 from __future__ import annotations
 
@@ -1391,6 +1397,252 @@ def test_solves_from_several_threads(afake):
 
 
 # =====================================================================
+# The matrix-type hint: complex "hermitian" / "hpd" on the generic cuDSS solve
+# =====================================================================
+
+#: What ``info["method"]`` and the verbose line call the generic cuDSS solve of a
+#: complex matrix typed "hermitian" / "hpd" (the method chosen automatically).
+_HERMITIAN_NAMES = {"hermitian": "ldlh", "hpd": "cholesky"}
+
+
+def _hermitian_system(matrix_type, n=10, P=None, K=None, device="cpu", kind=None):
+    """A complex matrix of the class ``kind`` (default: the one ``matrix_type`` names;
+    ``_matrix``: Hermitian, positive definite for "hpd") and a right-hand side."""
+    val, row, col, n = _matrix(kind or matrix_type, n=n, dtype=c128, device=device, P=P)
+    return val, row, col, n, _rhs(n, c128, K=K, device=device)
+
+
+def _csr_types(fake):
+    """The matrix types, by name, of the CSR matrices the stand-in was given."""
+    return {fake.MatrixType(fake.objects[e[1]]["mtype"]).name
+            for e in fake.log if e[0] == "matrix_create_csr"}
+
+
+def _dense_gradients(P, b, w, kind, row, col, n):
+    """The gradients of ``Re sum(w * A(P)^{-1} b)`` with respect to ``P`` and ``b`` by a
+    dense solve, ``A(P)`` the matrix ``_matrix(kind, P=P)`` builds."""
+    P2 = P.detach().clone().requires_grad_(True)
+    b2 = b.detach().clone().requires_grad_(True)
+    v2 = _matrix(kind, n=n, dtype=P.dtype, device=P.device, P=P2)[0]
+    (torch.linalg.solve(_dense(v2, row, col, n), b2) * w).real.sum().backward()
+    return P2.grad, b2.grad
+
+
+def test_the_generic_cudss_solve_is_named_by_its_factorisation():
+    """``info["method"]`` and the verbose line of the generic cuDSS solve (method still
+    "auto") name the factorisation of the normalised matrix type, not "auto"."""
+    from torch_sla.linear_solve import _cudss_factorisation
+    cases = [(None, f64, "lu"), ("general", c128, "lu"), ("symmetric", f64, "ldlt"),
+             ("symmetric", c128, "ldlt"), ("spd", f64, "cholesky"), ("spd", c128, "cholesky"),
+             ("hermitian", f64, "ldlt"), ("hpd", f64, "cholesky"), ("hermitian", c128, "ldlh"),
+             ("hpd", c128, "cholesky"), ("HPD", c128, "cholesky"), ("auto", c128, "auto")]
+    for matrix_type, dtype, expected in cases:
+        assert _cudss_factorisation(matrix_type, dtype) == expected, (matrix_type, dtype)
+
+
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_hermitian_hint_takes_options_and_equal_options_share_the_plan(afake, matrix_type):
+    """``SparseTensor.solve(matrix_type="hermitian" / "hpd")`` of complex values reaches
+    cuDSS with that type; its ``cudss_options`` reach ``config_set``, equal options
+    share the plan and the factors (also from ``torch_sla.solve``), other options get
+    a plan of their own."""
+    val, row, col, n, b = _hermitian_system(matrix_type)
+    A = SparseTensor(val, row, col, (n, n))
+    ref = torch.linalg.solve(_dense(val, row, col, n), b)
+    kw = dict(backend="cudss", matrix_type=matrix_type)
+    analyses = lambda: afake.count("execute", "ANALYSIS")  # noqa: E731
+    _close(A.solve(b, cudss_options=CudssOptions(ir_n_steps=1, reordering="amd"), **kw), ref)
+    assert _csr_types(afake) == {matrix_type.upper()}
+    assert _config_sets(afake) == {"IR_N_STEPS": 1, "REORDERING_ALG": int(afake.ReorderingAlg.AMD)}
+    _close(A.solve(b, cudss_options=CudssOptions(reordering="amd", ir_n_steps=1), **kw), ref)
+    _close(torch_sla.solve(A, b, cudss_options=CudssOptions(ir_n_steps=1, reordering="amd"), **kw), ref)
+    assert analyses() == 1 and afake.count("execute", "FACTORIZATION") == 1
+    assert afake.count("config_set") == 2                       # nothing set again
+    A.solve(b, cudss_options=CudssOptions(ir_n_steps=2), **kw)
+    assert analyses() == 2
+    A.solve(b, **kw)                                            # no options: a plan of its own ...
+    A.solve(b, cudss_options=CudssOptions(), **kw)              # ... which CudssOptions() shares
+    assert analyses() == 3 and CUDSS_CACHE.stats()["plans"] == 3
+    assert _csr_types(afake) == {matrix_type.upper()}
+
+
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_hermitian_hint_check_raise_warn_and_fallback(afake, matrix_type):
+    """The residual check of the hinted solve: a pass, each ``on_failure``, the fallback
+    after a failed check and after a CudssError (with or without a check), and one
+    refinement step that makes the check pass on cuDSS."""
+    val, row, col, n, b = _hermitian_system(matrix_type)
+    A = SparseTensor(val, row, col, (n, n))
+    ref = torch.linalg.solve(_dense(val, row, col, n), b)
+    kw = dict(backend="cudss", matrix_type=matrix_type)
+    _close(A.solve(b, check_residual=1e-12, **kw), ref)
+    afake.solve_error = 1e-6
+    with pytest.raises(SolveAccuracyError) as err:
+        A.solve(b, check_residual=1e-8, **kw)
+    assert err.value.backend == "cudss" and 0.9e-6 < err.value.relative_residual < 1.1e-6
+    with pytest.warns(SolveAccuracyWarning) as rec:
+        x = A.solve(b, check_residual=1e-8, on_failure="warn", **kw)
+    assert rec[0].message.backend == "cudss"
+    _close(x, ref * (1 + 1e-6))                                  # cuDSS's result, returned
+    with _record() as rec:
+        x = A.solve(b, check_residual=1e-8, on_failure="fallback", **kw)
+    assert _count(rec, SolverFallbackWarning) == 1 and CUDSS_CACHE.stats()["fallbacks"] == 1
+    _close(x, ref)
+    afake.solve_error = None
+    afake.forced_info = 3                                        # CudssFactorizationError
+    CUDSS_CACHE.clear()
+    for check in (None, 1e-8):
+        with pytest.warns(SolverFallbackWarning, match="INFO = 3"):
+            x = A.solve(b, check_residual=check, on_failure="fallback", **kw)
+        _close(x, ref)
+    assert CUDSS_CACHE.stats()["fallbacks"] == 3
+    afake.forced_info = None
+    afake.solve_error = 1e-6
+    x = A.solve(b, check_residual=1e-8, on_failure="fallback", cudss_options=CudssOptions(ir_n_steps=1),
+                **kw)
+    _close(x, ref)
+    assert afake.refined == 1 and CUDSS_CACHE.stats()["fallbacks"] == 3
+
+
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_hermitian_hint_gradients_after_a_fallback(afake, matrix_type):
+    n = 9
+    P = _params(n, c128).requires_grad_(True)
+    val, row, col, _, b = _hermitian_system(matrix_type, n=n, P=P, K=2)
+    b = b.requires_grad_(True)
+    w = _rhs(n, c128, K=2, seed=5)
+    afake.solve_error = 1e-6
+    with pytest.warns(SolverFallbackWarning):
+        x = SparseTensor(val, row, col, (n, n)).solve(b, backend="cudss", matrix_type=matrix_type,
+                                                      check_residual=1e-10, on_failure="fallback")
+    solves = afake.count("execute", "SOLVE")
+    (x * w).real.sum().backward()
+    assert afake.count("execute", "SOLVE") == solves              # the backward pass ran on SciPy
+    gP, gb = _dense_gradients(P, b, w, matrix_type, row, col, n)
+    _close(P.grad, gP)
+    _close(b.grad, gb)
+
+
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_hermitian_hint_backward_uses_the_forward_factors(afake, matrix_type):
+    """``A^H = A``: the adjoint solve runs on the forward plan and factors, with its
+    options (one handle, one analysis, one factorization, two SOLVEs on them)."""
+    n = 9
+    P = _params(n, c128).requires_grad_(True)
+    val, row, col, _, b = _hermitian_system(matrix_type, n=n, P=P, K=2)
+    b = b.requires_grad_(True)
+    w = _rhs(n, c128, K=2, seed=5)
+    x = SparseTensor(val, row, col, (n, n)).solve(b, backend="cudss", matrix_type=matrix_type,
+                                                  cudss_options=CudssOptions(ir_n_steps=1))
+    (x * w).real.sum().backward()
+    solves = [e[2:] for e in afake.log if e[:2] == ("execute", "SOLVE")]
+    assert afake.count("create") == 1 and len(solves) == 2 and solves[0] == solves[1]
+    assert afake.count("execute", "ANALYSIS") == 1 and afake.count("execute", "FACTORIZATION") == 1
+    assert _config_sets(afake) == {"IR_N_STEPS": 1} and afake.count("config_set") == 1
+    gP, gb = _dense_gradients(P, b, w, matrix_type, row, col, n)
+    _close(P.grad, gP)
+    _close(b.grad, gb)
+
+
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_hermitian_hint_info_and_verbose_name_the_factorisation(afake, capsys, matrix_type):
+    """``info=``, ``SolveInfo`` and the verbose line name the factorisation that ran
+    ("ldlh" / "cholesky"); a named method is named as given; after a fallback,
+    SciPy's "lu"."""
+    name = _HERMITIAN_NAMES[matrix_type]
+    val, row, col, n, b = _hermitian_system(matrix_type)
+    A = SparseTensor(val, row, col, (n, n))
+    afake.npivots_value = 2
+    info = {}
+    spsolve(val, row, col, (n, n), b, backend="cudss", matrix_type=matrix_type, check_residual=1e-12,
+            info=info)
+    assert (info["backend"], info["method"], info["fallback"], info["npivots"]) == ("cudss", name, False, 2)
+    assert info["relative_residual"] < 1e-13
+    _, si = torch_sla.solve(A, b, backend="cudss", matrix_type=matrix_type, return_info=True)
+    assert (si.backend, si.method, si.fallback, si.npivots) == ("cudss", name, False, 2)
+    assert math.isnan(si.relative_residual)
+    A.solve(b, backend="cudss", matrix_type=matrix_type, verbose=True)
+    torch_sla.solve(A, b, backend="cudss", matrix_type=matrix_type, verbose=True)
+    out = capsys.readouterr().out
+    assert out.count(f"matrix_type={matrix_type}, backend=cudss, method={name}") == 2, out
+    assert "method=auto" not in out
+    info = {}
+    spsolve(val, row, col, (n, n), b, backend="cudss", method="lu", matrix_type=matrix_type, info=info)
+    assert info["method"] == "lu"
+    afake.solve_error = 1e-6
+    with pytest.warns(SolverFallbackWarning):
+        _, si = torch_sla.solve(A, b, backend="cudss", matrix_type=matrix_type, check_residual=1e-8,
+                                on_failure="fallback", return_info=True)
+    assert (si.backend, si.method, si.fallback, si.npivots) == ("scipy", "lu", True, None)
+    assert si.relative_residual < 1e-13
+
+
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_hermitian_hint_solve_batch(afake, matrix_type):
+    """``solve_batch(matrix_type=...)``: one plan of that type with the options for the
+    batch, each system checked on its own and only the failing one falling back; a
+    batched ``SparseTensor`` the same."""
+    val, row, col, n, _ = _hermitian_system(matrix_type)
+    vals = torch.stack([val * (1 + 0.1 * i) for i in range(3)])
+    B = torch.stack([_rhs(n, c128, seed=i) for i in range(3)])
+    refs = [torch.linalg.solve(_dense(vals[i], row, col, n), B[i]) for i in range(3)]
+    A = SparseTensor(val, row, col, (n, n))
+    kw = dict(backend="cudss", matrix_type=matrix_type)
+    X = A.solve_batch(vals, B, cudss_options=CudssOptions(ir_n_steps=1), check_residual=1e-12, **kw)
+    for i in range(3):
+        _close(X[i], refs[i])
+    assert _csr_types(afake) == {matrix_type.upper()} and _config_sets(afake) == {"IR_N_STEPS": 1}
+    assert afake.count("execute", "ANALYSIS") == 1 and afake.count("execute", "FACTORIZATION") == 3
+    afake.solve_errors = [None, 1e-6, None]
+    with _record() as rec:
+        X = A.solve_batch(vals, B, check_residual=1e-8, on_failure="fallback", **kw)
+    assert _count(rec, SolverFallbackWarning) == 1 and CUDSS_CACHE.stats()["fallbacks"] == 1
+    for i in range(3):
+        _close(X[i], refs[i])
+    afake.solve_errors = [None, None, 1e-6]
+    with pytest.raises(SolveAccuracyError):
+        SparseTensor(vals, row, col, (3, n, n)).solve(B, check_residual=1e-8, **kw)
+    assert _csr_types(afake) == {matrix_type.upper()}
+
+
+@pytest.mark.parametrize("dtype,matrix_type", [(f64, "general"), (f64, "symmetric"), (f64, "spd"),
+                                               (f64, "hpd"), (c128, "hermitian"), (c128, "hpd")])
+def test_scipy_backend_takes_a_matrix_type_with_a_check(dtype, matrix_type):
+    """``matrix_type`` with ``check_residual`` on the SciPy backend (CPU, no stand-in):
+    SuperLU whatever the type; the check reported, raised, warned, per system in a
+    batch; "fallback" is cuDSS's and raises here."""
+    kind = matrix_type if dtype.is_complex else {"hpd": "spd"}.get(matrix_type, matrix_type)
+    val, row, col, n = _matrix(kind, dtype=dtype)
+    b = _rhs(n, dtype)
+    A = SparseTensor(val, row, col, (n, n))
+    ref = torch.linalg.solve(_dense(val, row, col, n), b)
+    kw = dict(backend="scipy", matrix_type=matrix_type, check_residual=1e-10)
+    _close(A.solve(b, **kw), ref)
+    info = {}
+    _close(spsolve(val, row, col, (n, n), b, info=info, **kw), ref)
+    assert (info["backend"], info["method"], info["fallback"], info["npivots"]) == ("scipy", "lu", False, None)
+    assert info["relative_residual"] < 1e-10
+    _, si = torch_sla.solve(A, b, return_info=True, **kw)
+    assert (si.backend, si.method, si.fallback) == ("scipy", "lu", False) and si.relative_residual < 1e-10
+    vals = torch.stack([val, 2.0 * val])
+    X = A.solve_batch(vals, torch.stack([b, b]), **kw)
+    _close(X[0], ref)
+    _close(X[1], ref / 2)
+    bn = b.clone()
+    bn[2] = float("nan")
+    with pytest.raises(SolveAccuracyError) as err:
+        A.solve(bn, **kw)
+    assert err.value.backend == "scipy" and math.isnan(err.value.relative_residual)
+    with _record() as rec:
+        X = A.solve_batch(vals, torch.stack([b, bn]), on_failure="warn", **kw)
+    assert _count(rec, SolveAccuracyWarning) == 1
+    _close(X[0], ref)
+    with _record() as rec, pytest.raises(SolveAccuracyError):
+        A.solve(bn, on_failure="fallback", **kw)
+    assert _count(rec, SolverFallbackWarning) == 0
+
+
+# =====================================================================
 # CUDA with cuDSS
 # =====================================================================
 
@@ -1700,3 +1952,141 @@ def test_cuda_residual_product_under_deterministic_algorithms(real_cache):
     finally:
         torch.use_deterministic_algorithms(previous)
     print(f"[fact] index_add_ on CUDA under use_deterministic_algorithms(True): {outcome}")
+
+
+# ---------------------------------------------------------------------
+# The matrix-type hint on CUDA: complex "hermitian" / "hpd" (an HPD matrix for
+# both types, so that every residual is at rounding level)
+# ---------------------------------------------------------------------
+
+class _ConfigSpy(_HandleSpy):
+    """The real binding, with the matrix type of every CSR matrix it created and every
+    configuration value it was given recorded."""
+
+    def __init__(self, real):
+        super().__init__(real)
+        self.mtypes, self.settings = [], []
+
+    def matrix_create_csr(self, *args):
+        desc = self._real.matrix_create_csr(*args)
+        self.mtypes.append(int(args[-3]))                  # (..., value_type, mtype, mview, base)
+        return desc
+
+    def config_set(self, config, param, ptr, nbytes):
+        member = self._real.ConfigParam(int(param))
+        dtype = np.dtype(self._real.get_config_param_dtype(member))
+        self.settings.append((member.name, base._read(ptr, 1, dtype)[0].item()))
+        return self._real.config_set(config, param, ptr, nbytes)
+
+
+@needs_cudss
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_cuda_hermitian_hint_takes_options_and_equal_options_share_the_plan(real_cache, monkeypatch,
+                                                                            matrix_type):
+    real, mtypes = nvmath_backend._load_cudss()
+    assert hasattr(real.MatrixType, matrix_type.upper())     # the binding has the type itself
+    spy = _ConfigSpy(real)
+    monkeypatch.setattr(nvmath_backend, "_cudss", (spy, mtypes))
+    val, row, col, n, b = _hermitian_system(matrix_type, n=30, device="cuda", kind="hpd")
+    A = SparseTensor(val, row, col, (n, n))
+    ref = torch.linalg.solve(_dense(val, row, col, n), b)
+    kw = dict(backend="cudss", matrix_type=matrix_type)
+    _close(A.solve(b, cudss_options=CudssOptions(ir_n_steps=1, reordering="amd"), **kw), ref, 1e-9)
+    assert spy.mtypes == [int(getattr(real.MatrixType, matrix_type.upper()))]
+    assert sorted(spy.settings) == [("IR_N_STEPS", 1), ("REORDERING_ALG", int(real.ReorderingAlg.AMD))]
+    _close(A.solve(b, cudss_options=CudssOptions(reordering="amd", ir_n_steps=1), **kw), ref, 1e-9)
+    s = real_cache.stats()
+    assert (s["analyses"], s["factorizations"], s["value_hits"], s["plans"]) == (1, 1, 1, 1)
+    assert len(spy.settings) == 2 and len(spy.mtypes) == 1
+    A.solve(b, cudss_options=CudssOptions(ir_n_steps=2), **kw)
+    assert real_cache.stats()["analyses"] == 2 and spy.settings[-1] == ("IR_N_STEPS", 2)
+    real_cache.clear()
+
+
+@needs_cudss
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_cuda_hermitian_hint_check_and_a_differentiable_fallback(real_cache, matrix_type):
+    n = 30
+    P = _params(n, c128, device="cuda").requires_grad_(True)
+    val, row, col, _, b = _hermitian_system(matrix_type, n=n, P=P, K=2, device="cuda", kind="hpd")
+    b = b.requires_grad_(True)
+    w = _rhs(n, c128, K=2, seed=5, device="cuda")
+    A = SparseTensor(val, row, col, (n, n))
+    kw = dict(backend="cudss", matrix_type=matrix_type)
+    with _record() as rec:
+        A.solve(b, check_residual=1e-10, **kw)
+    assert _count(rec, SolveAccuracyWarning) == 0 and _count(rec, SolverFallbackWarning) == 0
+    with pytest.raises(SolveAccuracyError) as err:
+        A.solve(b, check_residual=0.0, **kw)                      # rounding: rho > 0
+    assert err.value.backend == "cudss" and 0.0 < err.value.relative_residual < 1e-10
+    with pytest.warns(SolveAccuracyWarning):
+        A.solve(b, check_residual=0.0, on_failure="warn", **kw)
+    # cuDSS refuses bunch_kaufman at config_set (job 4091300): a CudssError, SciPy's answer
+    with pytest.warns(SolverFallbackWarning, match="NOT_SUPPORTED"):
+        x = A.solve(b, check_residual=1e-10, on_failure="fallback",
+                    cudss_options=CudssOptions(pivot_type="bunch_kaufman"), **kw)
+    assert x.device == b.device and real_cache.stats()["fallbacks"] == 1
+    (x * w).real.sum().backward()
+    gP, gb = _dense_gradients(P, b, w, "hpd", row, col, n)
+    _close(P.grad, gP, 1e-9)
+    _close(b.grad, gb, 1e-9)
+
+
+@needs_cudss
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_cuda_hermitian_hint_backward_uses_the_forward_factors(real_cache, monkeypatch, matrix_type):
+    real, mtypes = nvmath_backend._load_cudss()
+    spy = _HandleSpy(real)
+    monkeypatch.setattr(nvmath_backend, "_cudss", (spy, mtypes))
+    n = 30
+    P = _params(n, c128, device="cuda").requires_grad_(True)
+    val, row, col, _, b = _hermitian_system(matrix_type, n=n, P=P, K=2, device="cuda", kind="hpd")
+    b = b.requires_grad_(True)
+    w = _rhs(n, c128, K=2, seed=5, device="cuda")
+    x = SparseTensor(val, row, col, (n, n)).solve(b, backend="cudss", matrix_type=matrix_type,
+                                                  cudss_options=CudssOptions(ir_n_steps=1))
+    (x * w).real.sum().backward()
+    s = real_cache.stats()
+    assert (s["analyses"], s["factorizations"], s["solves"], s["plans"]) == (1, 1, 2, 1)
+    assert len(spy.created) == 1                               # no plan of A^H
+    gP, gb = _dense_gradients(P, b, w, "hpd", row, col, n)
+    _close(P.grad, gP, 1e-9)
+    _close(b.grad, gb, 1e-9)
+    real_cache.clear()
+
+
+@needs_cudss
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_cuda_hermitian_hint_info_and_verbose_name_the_factorisation(real_cache, capsys, matrix_type):
+    name = _HERMITIAN_NAMES[matrix_type]
+    val, row, col, n, b = _hermitian_system(matrix_type, n=30, device="cuda", kind="hpd")
+    A = SparseTensor(val, row, col, (n, n))
+    info = {}
+    spsolve(val, row, col, (n, n), b, backend="cudss", matrix_type=matrix_type, check_residual=1e-10,
+            info=info)
+    assert (info["backend"], info["method"], info["fallback"]) == ("cudss", name, False)
+    assert info["relative_residual"] < 1e-10 and info["npivots"] is not None and info["npivots"] >= 0
+    _, si = torch_sla.solve(A, b, backend="cudss", matrix_type=matrix_type, return_info=True)
+    assert (si.backend, si.method, si.fallback, si.npivots) == ("cudss", name, False, info["npivots"])
+    A.solve(b, backend="cudss", matrix_type=matrix_type, verbose=True)
+    out = capsys.readouterr().out
+    assert f"matrix_type={matrix_type}, backend=cudss, method={name}" in out, out
+
+
+@needs_cudss
+@pytest.mark.parametrize("matrix_type", ["hermitian", "hpd"])
+def test_cuda_hermitian_hint_solve_batch(real_cache, matrix_type):
+    val, row, col, n, _ = _hermitian_system(matrix_type, n=30, device="cuda", kind="hpd")
+    vals = torch.stack([val * (1 + 0.1 * i) for i in range(3)])
+    B = torch.stack([_rhs(n, c128, seed=i, device="cuda") for i in range(3)])
+    A = SparseTensor(val, row, col, (n, n))
+    kw = dict(backend="cudss", matrix_type=matrix_type, check_residual=1e-10,
+              cudss_options=CudssOptions(ir_n_steps=1))
+    X = A.solve_batch(vals, B, **kw)
+    for i in range(3):
+        _close(X[i], torch.linalg.solve(_dense(vals[i], row, col, n), B[i]), 1e-9)
+    s = real_cache.stats()
+    assert (s["analyses"], s["factorizations"], s["plans"]) == (1, 3, 1)
+    X2 = SparseTensor(vals, row, col, (3, n, n)).solve(B, **kw)
+    _close(X2, X, 1e-12)
+    assert real_cache.stats()["analyses"] == 1                 # the same plan again

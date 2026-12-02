@@ -14,6 +14,51 @@ from ..backends.scipy_backend import scipy_svds, scipy_lu
 from .utils import _power_iteration_svd
 
 
+# Matrix types a caller can give to ``solve`` / ``solve_batch`` instead of
+# having the matrix inspected (``matrix_type=``).
+_MATRIX_TYPES = ("general", "symmetric", "spd", "hermitian", "hpd")
+
+
+def _resolved_dispatch(backend, method):
+    """``(backend, method)`` as :func:`~torch_sla.linear_solve.spsolve` reads
+    them before it selects anything; mirrors the parse at the top of
+    ``spsolve``. With ``backend="auto"``, a combined name such as
+    ``"cudss_lu"`` names both, and a bare backend name such as ``"cudss"``
+    names the backend and leaves the method to the automatic choice. The
+    backend returned can still be ``"auto"``.
+    """
+    if backend == "auto" and isinstance(method, str) and method != "auto":
+        from ..backends import BACKEND_METHODS
+        for name in BACKEND_METHODS:
+            if method.startswith(name + "_"):
+                return name, method[len(name) + 1:]
+            if method == name:
+                return name, "auto"
+    return backend, method
+
+
+def _hint_properties(matrix_type, values):
+    """``(is_symmetric, is_spd)`` that ``spsolve`` is given for a matrix whose
+    type the caller named (``matrix_type`` itself is passed on as well)."""
+    if not isinstance(matrix_type, str) or matrix_type not in _MATRIX_TYPES:
+        raise ValueError(
+            f"matrix_type must be one of {', '.join(repr(t) for t in _MATRIX_TYPES)}, "
+            f"or None / 'auto' to detect it; got {matrix_type!r}")
+    if values.is_complex():
+        if matrix_type == "spd":
+            raise ValueError(
+                "matrix_type='spd' needs real values; a complex Hermitian positive "
+                "definite matrix is 'hpd' (a complex symmetric one 'symmetric')")
+        if matrix_type in ("hermitian", "hpd"):
+            # spsolve factorises with this type on cuDSS when the method is
+            # chosen automatically; any other backend or method treats the
+            # matrix as general.
+            return False, False
+    elif matrix_type in ("hermitian", "hpd"):
+        matrix_type = "symmetric" if matrix_type == "hermitian" else "spd"
+    return matrix_type != "general", matrix_type == "spd"
+
+
 def solve(
     self,
     b: torch.Tensor,
@@ -27,6 +72,7 @@ def solve(
     cudss_options=None,
     check_residual: Optional[float] = None,
     on_failure: str = "raise",
+    matrix_type: Optional[str] = None,
 ) -> torch.Tensor:
     r"""
     Solve the sparse linear system :math:`Ax = b`.
@@ -44,7 +90,8 @@ def solve(
     **direct** factorization (sparse LU / Cholesky / LDLᵀ) or a **Krylov**
     iterative method (CG for SPD, MINRES for symmetric-indefinite,
     BiCGStab / GMRES for general). ``method="auto"`` inspects symmetry and
-    positive-definiteness to pick one. Krylov CG sketch:
+    positive-definiteness to pick one, unless ``matrix_type`` says what the
+    matrix is. Krylov CG sketch:
 
     .. code-block:: text
 
@@ -97,8 +144,9 @@ def solve(
         Relative tolerance for direct solvers. Default: 1e-12.
     verbose : bool, optional
         If True, print a one-line summary of the auto-selected backend,
-        method, and detected matrix properties (symmetric, SPD).
-        Default: False.
+        method, and detected matrix properties (symmetric, SPD); with
+        ``matrix_type`` given, the properties it implies and the type itself
+        (nothing is detected). Default: False.
     cudss_options : CudssOptions, optional
         Named cuDSS settings (e.g. ``CudssOptions(ir_n_steps=1)`` for one step
         of iterative refinement per solve) for the cuDSS backend; applied to the
@@ -112,6 +160,25 @@ def solve(
         :class:`~torch_sla.SolveAccuracyError` (default), warn, or -- on cuDSS,
         also after a :class:`~torch_sla.CudssError` -- solve again with SciPy's
         SuperLU on the CPU. In a batch only the failing systems fall back.
+    matrix_type : {"general", "symmetric", "spd", "hermitian", "hpd"}, optional
+        What the matrix is, when the caller knows it. Default ``None`` (the
+        same as ``"auto"``): inspect the matrix when the result is used (see
+        Notes). A type given replaces the inspection and is trusted, as a
+        named method is. It matters only where the method is chosen
+        automatically:
+
+        - ``"general"``: LU on cuDSS, BiCGStab on the PyTorch backend.
+        - ``"symmetric"`` (real or complex): LDLᵀ on cuDSS.
+        - ``"spd"``: Cholesky on cuDSS, CG on the PyTorch backend. Real
+          values only; a complex Hermitian positive definite matrix is
+          ``"hpd"``.
+        - ``"hermitian"``, ``"hpd"``: with real values the same as
+          ``"symmetric"`` / ``"spd"``. With complex values, cuDSS factorises
+          with its Hermitian types (LDLᴴ / Cholesky) when the method is chosen
+          automatically; any other backend, or a named method, treats the
+          matrix as ``"general"``.
+
+        SciPy uses LU whatever the type.
 
     Returns
     -------
@@ -121,7 +188,9 @@ def solve(
     Raises
     ------
     ValueError
-        If matrix is not square; an invalid ``check_residual`` / ``on_failure``.
+        If matrix is not square, if ``matrix_type`` is not one of the types
+        above (or ``None`` / ``"auto"``), or if it is ``"spd"`` for complex
+        values; an invalid ``check_residual`` / ``on_failure``.
     NotImplementedError
         If block sparse tensors are used (not yet supported).
     TypeError
@@ -129,6 +198,22 @@ def solve(
     SolveAccuracyError
         A failed residual check with ``on_failure="raise"``.
     
+    Notes
+    -----
+    Symmetry and positive definiteness (:meth:`is_symmetric` and the
+    Gershgorin test of :meth:`is_positive_definite`) are read only by the
+    automatic choice of the method and by the ``verbose`` line. They are
+    computed only when the method is chosen automatically (``method="auto"``,
+    or a bare backend name such as ``method="cudss"`` with
+    ``backend="auto"``) or ``verbose=True``, and never when ``matrix_type`` is
+    given. A named method (``"lu"``, ``"cg"``, ``"cudss_lu"``, ...) skips
+    them. On a GPU they cost about as much as a sparse factorise + solve of
+    a small system, so a loop of solves of one kind of matrix gains from
+    naming the type or the method. The pairing of the entries with their
+    transposes that the symmetry test needs depends on the pattern only and
+    is kept for the index tensors of recent patterns (see
+    :meth:`is_symmetric`).
+
     Examples
     --------
     >>> import torch
@@ -150,6 +235,9 @@ def solve(
 
     >>> # Specify backend / method explicitly
     >>> x = A.solve(b, backend='scipy', method='cg')
+
+    >>> # Say what the matrix is: nothing is inspected
+    >>> x = A.solve(b, matrix_type='spd')
     """
     from ..accuracy import check_arguments
     from ..backends.cudss_options import check_options
@@ -164,20 +252,36 @@ def solve(
     if self.is_block:
         raise NotImplementedError("solve() not yet supported for block sparse tensors")
 
-    # Get matrix properties
-    is_sym = self.is_symmetric().all().item() if self.is_batched else self.is_symmetric().item()
-    is_pd = self.is_positive_definite().all().item() if self.is_batched else self.is_positive_definite().item()
-    # Positive definiteness is a property of Hermitian matrices, and the
-    # Gershgorin test reads only the real part of the diagonal. A complex
-    # matrix with A == A^T is Hermitian only if its entries are real, so it
-    # must not be sent down a Cholesky / CG path as "SPD": a complex symmetric,
-    # diagonally dominant matrix was solved with Cholesky as if Hermitian and
-    # gave a wrong solution. LDL^T (symmetric) and LU stay correct for it.
-    is_spd = is_sym and is_pd and not self.values.is_complex()
-
     from ..linear_solve import spsolve
 
     M, N = self.sparse_shape
+
+    if isinstance(matrix_type, str) and matrix_type == "auto":
+        matrix_type = None
+    hint = {}
+    if matrix_type is not None:
+        # The caller says what the matrix is: nothing is inspected, and the
+        # verbose line of spsolve prints the type.
+        is_sym, is_spd = _hint_properties(matrix_type, self.values)
+        hint["matrix_type"] = matrix_type
+    elif verbose or _resolved_dispatch(backend, method)[1] == "auto":
+        # Get matrix properties. Only the automatic choice of the method and
+        # the verbose line read them.
+        is_sym = (self.is_symmetric().all().item() if self.is_batched
+                  else self.is_symmetric().item())
+        # Positive definiteness is a property of Hermitian matrices, and the
+        # Gershgorin test reads only the real part of the diagonal. A complex
+        # matrix with A == A^T is Hermitian only if its entries are real, so it
+        # must not be sent down a Cholesky / CG path as "SPD": a complex symmetric,
+        # diagonally dominant matrix was solved with Cholesky as if Hermitian and
+        # gave a wrong solution. LDL^T (symmetric) and LU stay correct for it.
+        # The test runs only where its answer can matter.
+        is_spd = is_sym and not self.values.is_complex() and (
+            self.is_positive_definite().all().item() if self.is_batched
+            else self.is_positive_definite().item())
+    else:
+        # A named method: spsolve reads neither property.
+        is_sym = is_spd = False
 
     if self.is_batched:
         batch_shape = self.batch_shape
@@ -195,6 +299,7 @@ def solve(
                 is_symmetric=is_sym, is_spd=is_spd,
                 verbose=verbose and i == 0,
                 **accuracy,
+                **hint,
             )
             results.append(x)
 
@@ -208,6 +313,7 @@ def solve(
             is_symmetric=is_sym, is_spd=is_spd,
             verbose=verbose,
             **accuracy,
+            **hint,
         )
 
 def solve_batch(
@@ -223,6 +329,7 @@ def solve_batch(
     cudss_options=None,
     check_residual: Optional[float] = None,
     on_failure: str = "raise",
+    matrix_type: Optional[str] = None,
 ) -> torch.Tensor:
     r"""
     Solve with different values but same sparsity structure.
@@ -238,9 +345,10 @@ def solve_batch(
 
     Algorithm
     ---------
-    Detect symmetry/SPD once from the first batch element, then loop over
-    the ``B`` value-vectors, calling :func:`spsolve` per system (each reuses
-    the same ``row``/``col`` indices):
+    When the method is chosen automatically, detect symmetry/SPD once from
+    the first batch element (or take them from ``matrix_type``), then loop
+    over the ``B`` value-vectors, calling :func:`spsolve` per system (each
+    reuses the same ``row``/``col`` indices):
 
     .. code-block:: text
 
@@ -281,11 +389,28 @@ def solve_batch(
         What a failed check does: ``"raise"`` raises at the first failing
         system, ``"warn"`` warns for each failing system and returns the batch,
         ``"fallback"`` (cuDSS) solves only the failing systems again with SciPy.
+    matrix_type : {"general", "symmetric", "spd", "hermitian", "hpd"}, optional
+        What every matrix of the batch is, as for :meth:`solve`, decided with
+        the dtype of ``values``. Default ``None`` (the same as ``"auto"``):
+        inspect the first batch element when the method is chosen
+        automatically (``method="auto"``, or a bare backend name with
+        ``backend="auto"``); a named method skips the inspection.
 
     Returns
     -------
     torch.Tensor
         Solution x with shape [...batch, N].
+
+    Raises
+    ------
+    ValueError
+        If ``matrix_type`` is not one of the types above (or ``None`` /
+        ``"auto"``), or if it is ``"spd"`` for complex values; an invalid
+        ``check_residual`` / ``on_failure``.
+    TypeError
+        ``cudss_options`` that is not a :class:`~torch_sla.CudssOptions`.
+    SolveAccuracyError
+        A failed residual check with ``on_failure="raise"``.
 
     Examples
     --------
@@ -298,6 +423,9 @@ def solve_batch(
     
     >>> # Solve all at once
     >>> x_batch = A.solve_batch(val_batch, b_batch)  # [4, 10]
+
+    >>> # Every matrix of the batch is SPD: nothing is inspected
+    >>> x_batch = A.solve_batch(val_batch, b_batch, matrix_type="spd")
     """
     from ..linear_solve import spsolve
     from ..accuracy import check_arguments
@@ -309,13 +437,26 @@ def solve_batch(
 
     M, N = self.sparse_shape
     
-    # Check properties using first batch element
-    temp = SparseTensor(values[0] if values.dim() > 1 else values, 
-                       self.row_indices, self.col_indices, (M, N))
-    is_sym = temp.is_symmetric().item()
-    is_pd = temp.is_positive_definite().item()
-    # see solve(): no Cholesky / CG path for complex symmetric matrices
-    is_spd = is_sym and is_pd and not temp.values.is_complex()
+    if isinstance(matrix_type, str) and matrix_type == "auto":
+        matrix_type = None
+    hint = {}
+    if matrix_type is not None:
+        # The caller says what the matrices are (decided from ``values``, the
+        # argument): nothing is inspected.
+        is_sym, is_spd = _hint_properties(matrix_type, values)
+        hint["matrix_type"] = matrix_type
+    elif _resolved_dispatch(backend, method)[1] == "auto":
+        # Check properties using first batch element (read only by the
+        # automatic choice of the method), whatever the batch shape
+        temp = SparseTensor(values.reshape(-1, self.nnz)[0] if values.dim() > 1 else values,
+                           self.row_indices, self.col_indices, (M, N))
+        is_sym = temp.is_symmetric().item()
+        # see solve(): no Cholesky / CG path for complex symmetric matrices,
+        # and the definiteness test only where its answer can matter
+        is_spd = is_sym and not temp.values.is_complex() and temp.is_positive_definite().item()
+    else:
+        # A named method: spsolve reads neither property.
+        is_sym = is_spd = False
     
     if values.dim() > 1:
         batch_shape = values.shape[:-1]
@@ -330,6 +471,7 @@ def solve_batch(
                 atol=atol, maxiter=maxiter, tol=tol,
                 is_symmetric=is_sym, is_spd=is_spd,
                 **accuracy,
+                **hint,
             )
             results.append(x)
 
@@ -341,6 +483,7 @@ def solve_batch(
             atol=atol, maxiter=maxiter, tol=tol,
             is_symmetric=is_sym, is_spd=is_spd,
             **accuracy,
+            **hint,
         )
 
 def nonlinear_solve(
