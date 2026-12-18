@@ -5,6 +5,31 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Bisection line search for the Newton solvers**, the method of PETSc's
+  `SNESLINESEARCHBISECTION`: `line_search="bisection"` in `vi_solve`,
+  `nonlinear_solve`, `SparseTensor.nonlinear_solve` and the distributed
+  `DSparseTensor.nonlinear_solve`. For a residual that is the gradient of an
+  energy it bisects on the directional derivative `F(u + lambda d) . d` for
+  `lambda` in `[0, 1]` and takes the full step if the derivative does not change
+  sign, so it does not need the residual norm to decrease (non-convex energies
+  such as phase-field fracture). In `vi_solve` the derivative is taken over the
+  inactive set of the projected trial point, as PETSc's
+  `SNESVIComputeInactiveSetFtY`. `line_search_kwargs` sets `rtol` (default
+  `1e-8`), `atol` (`1e-6`) and `max_iter` (`20`). `line_search=True` and
+  `"backtracking"` are the existing Armijo backtracking; the defaults are
+  unchanged. A non-finite directional derivative stops the iteration (a
+  `RuntimeError` in `vi_solve`, a warning and the last iterate elsewhere).
+- `vi_solve`'s info dict has `line_search_max_iter_hits`, the number of Newton
+  iterations whose bisection ran out of `max_iter`.
+
+### Changed
+
+- `line_search` of the Newton solvers is validated: anything but a `bool`,
+  `"backtracking"` or `"bisection"` raises `ValueError` (integers such as `1`
+  used to be taken as truthy).
+
 ## [0.4.2] - 2026-12-02
 
 cuDSS solves stop redoing work they have already done. The symbolic analysis is

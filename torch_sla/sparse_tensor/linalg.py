@@ -4,7 +4,7 @@ Solve / Krylov dispatchers + eigenvalues / SVD / det / LU.
 """
 from __future__ import annotations
 import warnings
-from typing import Optional, Tuple, Union, Literal
+from typing import Any, Dict, Optional, Tuple, Union, Literal
 import torch
 
 from .core import SparseTensor, LUFactorization  # noqa: E402
@@ -496,10 +496,11 @@ def nonlinear_solve(
     tol: float = 1e-8,
     atol: float = 1e-12,
     max_iter: int = 50,
-    line_search: bool = True,
+    line_search: Union[bool, str] = True,
     verbose: bool = False,
     linear_solver: BackendType = 'auto',
     linear_method: MethodType = 'auto',
+    line_search_kwargs: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     r"""
     Solve nonlinear equation :math:`F(u, A, \theta) = 0` with adjoint gradients.
@@ -518,7 +519,8 @@ def nonlinear_solve(
     **Newton-Raphson**: at each step assemble the sparse Jacobian
     :math:`J = \partial F/\partial u` (explicit ``jac_fn`` or
     ``torch.autograd.functional.jacobian``) and solve the linear update via
-    :func:`spsolve`; an optional Armijo line search damps the step.
+    :func:`spsolve`; an optional line search (Armijo backtracking or
+    bisection) damps the step.
 
     .. code-block:: text
 
@@ -528,7 +530,7 @@ def nonlinear_solve(
             if ||F|| <= atol or ||F|| <= tol*||F0||: break
             J  = jacobian(F, u)            # sparse dF/du
             du = spsolve(J, -F)            # Newton direction
-            a  = armijo_line_search(u, du) # if line_search
+            a  = line_search(u, du)        # if line_search
             u  = u + a * du
 
     Complexity
@@ -572,8 +574,24 @@ def nonlinear_solve(
         Absolute convergence tolerance on ``||F||``. Default: 1e-12.
     max_iter : int, optional
         Maximum nonlinear iterations. Default: 50.
-    line_search : bool, optional
-        Use Armijo line search for Newton. Default: True.
+    line_search : bool or str, optional
+        Line search for Newton. ``True`` (default) or ``"backtracking"``:
+        Armijo backtracking on ``||F||``. ``"bisection"``: bisection on the
+        directional derivative :math:`F(u + \lambda\,du)\cdot du` for
+        :math:`\lambda \in [0, 1]`, the method of PETSc's
+        ``SNESLINESEARCHBISECTION``. It assumes :math:`F` is the gradient of
+        an energy, looks for a stationary point of that energy along the
+        Newton direction and takes the full step if the derivative does not
+        change sign; it does not need ``||F||`` to decrease. If the derivative
+        is NaN or infinite at a trial step, the iteration stops with a
+        ``RuntimeWarning`` and the iterate before that step is returned.
+        ``False``: full steps.
+    line_search_kwargs : dict, optional
+        Options of the bisection: ``rtol`` (default ``1e-8``, stop at
+        :math:`|F\cdot du| \le \text{rtol}\,|F_0\cdot du|`), ``atol``
+        (default ``1e-6``, stop at :math:`|F\cdot du| \le
+        \text{atol}\,\|du\|`) and ``max_iter`` (default ``20``, the limit on the bisections;
+        when reached, the last midpoint is taken and Newton goes on).
     verbose : bool, optional
         Print convergence information. Default: False.
     linear_solver : str, optional
@@ -621,6 +639,9 @@ def nonlinear_solve(
             "nonlinear_solve not supported for batched SparseTensors")
 
     from .autograd import NonlinearSolveFunction
+    from .._line_search import resolve_line_search
+
+    line_search = resolve_line_search(line_search, line_search_kwargs, "nonlinear_solve")
 
     M, N = self.sparse_shape
     row, col = self.row_indices, self.col_indices

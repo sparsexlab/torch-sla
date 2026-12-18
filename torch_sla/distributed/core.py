@@ -1743,10 +1743,11 @@ class DSparseTensor:
         tol: Any = 1e-10,
         atol: Any = 1e-12,
         max_iter: Any = 50,
-        line_search: bool = True,
+        line_search: Any = True,
         lin_maxiter: int = 1000,
         verbose: bool = False,
         adjoint_dLdu: Any = None,
+        line_search_kwargs: Any = None,
     ) -> Any:
         """Distributed Newton solve for ``F(u) = 0`` in Shard(0) space.
 
@@ -1765,6 +1766,14 @@ class DSparseTensor:
             Initial guess (owned slice or wrapped).
         jac_diag_fn : Callable
             ``jac_diag_fn(u_owned, D) -> d_owned``; Jacobian diagonal shift.
+        line_search : bool or str
+            ``True`` / ``"backtracking"`` (Armijo on the global residual
+            norm), ``"bisection"`` (bisection on the global directional
+            derivative, PETSc's ``SNESLINESEARCHBISECTION``; assumes ``F`` is
+            a gradient) or ``False``.
+        line_search_kwargs : dict, optional
+            Options of the bisection: ``rtol``, ``atol``, ``max_iter``
+            (defaults ``1e-8``, ``1e-6``, ``20``).
         adjoint_dLdu : DTensor | torch.Tensor, optional
             If given, also solve the IFT adjoint ``Jᵀ λ = dL/du`` at the
             converged ``u`` and return ``(u, λ)`` instead of just ``u``.
@@ -1790,6 +1799,7 @@ class DSparseTensor:
             self, residual_fn, u0_owned,
             jac_diag_fn=jac_diag_fn, tol=tol, atol=atol,
             max_iter=max_iter, line_search=line_search,
+            line_search_kwargs=line_search_kwargs,
             lin_maxiter=lin_maxiter, verbose=verbose)
 
         def _wrap(v):

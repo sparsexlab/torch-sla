@@ -742,12 +742,13 @@ def newton_shard(
     tol: float = 1e-10,
     atol: float = 1e-12,
     max_iter: int = 50,
-    line_search: bool = True,
+    line_search=True,
     lin_atol: float = 1e-12,
     lin_rtol: float = 1e-10,
     lin_maxiter: int = 1000,
     restart: int = None,
     verbose: bool = False,
+    line_search_kwargs: dict = None,
 ) -> torch.Tensor:
     """Distributed Newton-Raphson in Shard(0) space.
 
@@ -771,6 +772,21 @@ def newton_shard(
         ``J v = A v + d * v`` (i.e. ``d = -∂(nonlinear part)/∂u``). For
         Bratu ``F = A u - lam exp(u)`` this is ``d = -lam exp(u)``.
         The Newton step solves ``J du = -F`` via distributed GMRES.
+    line_search : bool or str
+        ``True`` (default) or ``"backtracking"``: Armijo backtracking on the
+        global residual norm. ``"bisection"``: bisection on the global
+        directional derivative ``F(u + lam * du) . du`` for ``lam`` in
+        ``[0, 1]``, the method of PETSc's ``SNESLINESEARCHBISECTION``; it
+        assumes ``F`` is the gradient of an energy and takes the full step
+        if the derivative does not change sign. If the derivative is NaN or
+        infinite at a trial step, the iteration stops with a
+        ``RuntimeWarning`` and the iterate before that step is returned.
+        ``False``: full steps.
+    line_search_kwargs : dict, optional
+        Options of the bisection: ``rtol`` (default ``1e-8``, relative to
+        the derivative at ``lam = 0``), ``atol`` (default ``1e-6``, relative
+        to ``||du||``) and ``max_iter`` (default ``20``, the limit on the bisections; when
+        reached, the last midpoint is taken and Newton goes on).
 
     The Newton scalars (residual norm, line-search alpha) are global and
     consistent across ranks because they come from ``D._shard_norm`` /
@@ -778,6 +794,8 @@ def newton_shard(
     """
     if jac_diag_fn is None:
         raise ValueError("newton_shard requires jac_diag_fn (diagonal Jacobian shift)")
+    from .._line_search import bisection_line_search, resolve_line_search
+    ls_kind, ls_opts = resolve_line_search(line_search, line_search_kwargs, "newton_shard")
 
     # Restarted GMRES(m) can stagnate well above the requested tolerance
     # on a benign RHS (observed: GMRES(50) stalling at ~1e-4 on a
@@ -808,9 +826,36 @@ def newton_shard(
                             maxiter=lin_maxiter, restart=restart,
                             verbose=False)
 
+        if ls_kind == "bisection":
+            # Bisection on the global directional derivative F(u + lam * du) . du
+            # (PETSc's SNESLINESEARCHBISECTION). The scalars come from
+            # ``_shard_dot`` (all-reduced), so every rank takes the same branches
+            # and the same number of residual evaluations.
+            def trial(lam, u=u, du=du):
+                u_t = u + lam * du
+                F_t = residual_fn(u_t, D)
+                return float(D._shard_dot(F_t, du).item()), (u_t, F_t)
+
+            alpha, state, reason, bisections = bisection_line_search(
+                trial, float(D._shard_dot(F, du).item()),
+                float(D._shard_norm(du).item()), **ls_opts)
+            if verbose:
+                print(f"[shard-Newton] line search: lambda={alpha:.6g} "
+                      f"({reason}, {bisections} bisections)")
+            if reason == "nan":
+                import warnings
+                warnings.warn(
+                    f"newton_shard stopped at iteration {it}: the directional "
+                    "derivative is not finite in the bisection line search "
+                    f"(lambda = {alpha:g}), ||F|| = {F_norm:.3e}", RuntimeWarning)
+                break
+            u, F = state  # the residual at the accepted step is already known
+            F_norm = float(D._shard_norm(F).item())
+            continue
+
         # Armijo backtracking line search on the global residual norm.
         alpha = 1.0
-        if line_search:
+        if ls_kind == "backtracking":
             for _ls in range(20):
                 u_trial = u + alpha * du
                 F_trial = residual_fn(u_trial, D)

@@ -261,7 +261,8 @@ def test_info_and_unbounded_newton():
                        return_info=True)
     assert torch.allclose(A @ u, f, atol=1e-10)
     assert info["converged"] and info["iterations"] == 1 and info["active"] == 0
-    assert set(info) == {"converged", "iterations", "residual", "function_evaluations", "active", "history"}
+    assert set(info) == {"converged", "iterations", "residual", "function_evaluations", "active", "history",
+                         "line_search_max_iter_hits"}
 
 
 def test_input_checks():
