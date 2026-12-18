@@ -458,6 +458,15 @@ class NonlinearSolveFunction(Function):
                 newton_tol, newton_atol, max_iter, line_search, verbose,
                 linear_solver, linear_method, val, *params):
         from ..linear_solve import spsolve
+        from .._line_search import (bisection_line_search, directional_derivative,
+                                    resolve_line_search)
+
+        # ``line_search`` is the (kind, options) pair of ``resolve_line_search``
+        # or, from a direct ``apply``, the public bool / string.
+        if not isinstance(line_search, tuple):
+            line_search = resolve_line_search(line_search, None, "nonlinear_solve")
+        ls_kind, ls_opts = line_search
+        ls_failed = False
 
         n = u0.numel()
         val_d = val.detach()
@@ -499,8 +508,34 @@ class NonlinearSolveFunction(Function):
             jval, jrow, jcol, jshape = jacobian(u)
             du = spsolve(jval, jrow, jcol, jshape, -F,
                          backend=linear_solver, method=linear_method)
+            if ls_kind == "bisection":
+                # Bisection on the directional derivative F(u + alpha * du) . du
+                # (PETSc's SNESLINESEARCHBISECTION); assumes F is a gradient.
+                def trial(lam, u=u, du=du):
+                    u_t = u + lam * du
+                    F_t = F_eval(u_t)
+                    return directional_derivative(F_t, du), (u_t, F_t)
+
+                alpha, state, reason, bisections = bisection_line_search(
+                    trial, directional_derivative(F, du),
+                    float(torch.linalg.vector_norm(du)), **ls_opts)
+                if verbose:
+                    print(f"    line search: lambda = {alpha:.6g} ({reason}, "
+                          f"{bisections} bisections)")
+                if reason == "nan":
+                    import warnings
+                    warnings.warn(
+                        f"NonlinearSolve (Newton) stopped at iteration {it}: the "
+                        "directional derivative is not finite in the bisection line "
+                        f"search (lambda = {alpha:g}), ||F|| = {fnorm:.3e}",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                    ls_failed = True
+                    break
+                u, F = state  # the residual at the accepted step is already known
+                continue
             # Armijo backtracking on ||F||.
-            if line_search:
+            if ls_kind == "backtracking":
                 alpha = 1.0
                 for _ in range(30):
                     Fn = F_eval(u + alpha * du)
@@ -514,7 +549,7 @@ class NonlinearSolveFunction(Function):
         else:
             fnorm = float(torch.linalg.vector_norm(F))
 
-        if not converged and float(torch.linalg.vector_norm(F)) >= max(
+        if not converged and not ls_failed and float(torch.linalg.vector_norm(F)) >= max(
                 newton_atol, newton_tol * f0):
             import warnings
             warnings.warn(

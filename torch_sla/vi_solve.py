@@ -33,6 +33,7 @@ import torch
 from torch import Tensor
 from torch.autograd import Function
 
+from ._line_search import bisection_line_search, resolve_line_search
 from .linear_solve import spsolve
 
 __all__ = ["vi_solve", "VISolveAdjoint"]
@@ -216,6 +217,8 @@ def _active_set_newton(u: Tensor, lower: Tensor, upper: Tensor, params: Tuple,
     zero_tol, n = cfg["zero_tol"], u.numel()
     fixed = lower == upper
     nfev = 0
+    ls_kind, ls_opts = cfg["line_search"]
+    ls_max_iter_hits = 0
 
     def evaluate(x):
         nonlocal nfev
@@ -247,7 +250,29 @@ def _active_set_newton(u: Tensor, lower: Tensor, upper: Tensor, params: Tuple,
                 return torch.where(keep, Jv, v)
             d = _krylov_solve(cfg, matvec, n, rhs)
         d = torch.where(keep, d, torch.zeros_like(d))
-        if cfg["line_search"]:
+        if ls_kind == "bisection":
+            # Bisection on the directional derivative F . d (PETSc's SNESLINESEARCHBISECTION).
+            # For the bounds it is taken over the inactive set of the *trial* point
+            # (SNESVIComputeInactiveSetFtY): a component the projection has put on a bound
+            # with F pushing outwards is at rest and does not contribute, one that has left
+            # its bound does. At lam = 0 the mask is the one d was computed with, where d = 0.
+            def trial(lam, u=u, d=d):
+                u_t = _project(u + lam * d, lower, upper)
+                F_t, keep_t, fnorm_t = evaluate(u_t)
+                fty = float(torch.where(keep_t, F_t * d, torch.zeros_like(d)).sum())
+                return fty, (u_t, F_t, keep_t, fnorm_t)
+
+            fty0 = float(torch.where(keep, F * d, torch.zeros_like(d)).sum())
+            lam, state, reason, bisections = bisection_line_search(
+                trial, fty0, float(torch.linalg.vector_norm(d)), **ls_opts)
+            if cfg["verbose"]:
+                print(f"    line search: lambda = {lam:.6g} ({reason}, {bisections} bisections)")
+            if reason == "nan":
+                raise RuntimeError("vi_solve: the directional derivative is not finite in the "
+                                   f"bisection line search at iteration {it} (lambda = {lam:g})")
+            ls_max_iter_hits += reason == "max_iter"
+            u, F, keep, fnorm = state
+        elif ls_kind == "backtracking":
             # projected backtracking on the inactive-set residual norm
             lam = 1.0
             for _ in range(cfg["line_search_max_iter"]):
@@ -269,7 +294,8 @@ def _active_set_newton(u: Tensor, lower: Tensor, upper: Tensor, params: Tuple,
         warnings.warn(f"vi_solve did not converge in {cfg['max_iter']} iterations, "
                       f"||F_inactive|| = {fnorm:.2e}")
     info = {"converged": converged, "iterations": it, "residual": fnorm,
-            "function_evaluations": nfev, "active": int((~keep).sum()), "history": history}
+            "function_evaluations": nfev, "active": int((~keep).sum()), "history": history,
+            "line_search_max_iter_hits": ls_max_iter_hits}
     return u, F, keep, info
 
 
@@ -377,8 +403,9 @@ def vi_solve(
     tol: float = 1e-10,
     atol: float = 1e-10,
     max_iter: int = 50,
-    line_search: bool = False,
+    line_search: Union[bool, str] = False,
     line_search_max_iter: int = 20,
+    line_search_kwargs: Optional[Dict[str, Any]] = None,
     zero_tol: float = 1e-8,
     linear_solver: Union[str, Callable] = "auto",
     linear_method: str = "auto",
@@ -418,7 +445,7 @@ def vi_solve(
         repeat until ||F_I(u)|| <= atol or <= tol * ||F_I(u0)||:
             I  = inactive set of (u, F(u))
             d  = -[J_II 0; 0 I]^{-1} [F_I; 0]    # active components do not move
-            u  = clip(u + lambda * d, l, r)       # lambda = 1, or backtracking
+            u  = clip(u + lambda * d, l, r)       # lambda = 1, or a line search
 
     The active rows and columns of :math:`J` are replaced by the identity
     rather than removed, so the matrix keeps one sparsity pattern for the
@@ -432,7 +459,7 @@ def vi_solve(
     Complexity
     ----------
     One sparse linear solve of size :math:`n` and one residual evaluation per
-    iteration (plus the backtracking evaluations with ``line_search``); the
+    iteration (plus the trial evaluations of a ``line_search``); the
     iteration count is usually small and largely independent of :math:`n`.
 
     Backward
@@ -470,12 +497,30 @@ def vi_solve(
         inactive set.
     max_iter : int
         Maximum Newton iterations (a warning is issued if reached).
-    line_search : bool
-        Projected backtracking on the inactive residual norm. Default
-        ``False``: full projected Newton steps, which suit (piecewise)
-        quadratic energies.
+    line_search : bool or str
+        ``False`` (default): full projected Newton steps, which suit
+        (piecewise) quadratic energies. ``True`` or ``"backtracking"``:
+        projected backtracking on the inactive residual norm.
+        ``"bisection"``: bisection on the directional derivative
+        :math:`F(u_\lambda)\cdot d` with :math:`u_\lambda =
+        \mathrm{clip}(u + \lambda d)`, the method of PETSc's
+        ``SNESLINESEARCHBISECTION``. It assumes :math:`F = \nabla E` and
+        looks for a stationary point of :math:`E` along :math:`d` in
+        :math:`\lambda \in [0, 1]`; the full step is taken if the derivative
+        does not change sign there. The derivative is summed over the
+        inactive set of the trial point :math:`u_\lambda`, so components
+        resting on a bound do not contribute. It does not need the residual
+        norm to decrease, which makes Newton's method robust for non-convex
+        energies (damage, phase-field fracture). A ``RuntimeError`` is raised
+        if the derivative is NaN or infinite at a trial step.
     line_search_max_iter : int
-        Maximum step halvings per iteration.
+        Maximum step halvings per iteration of the backtracking.
+    line_search_kwargs : dict, optional
+        Options of the bisection: ``rtol`` (default ``1e-8``, stop at
+        :math:`|F\cdot d| \le \text{rtol}\,|F_0\cdot d|`), ``atol`` (default
+        ``1e-6``, stop at :math:`|F\cdot d| \le \text{atol}\,\|d\|`) and
+        ``max_iter`` (default ``20``, the limit on the bisections; when reached, the last
+        midpoint is taken and the Newton iteration goes on).
     zero_tol : float
         Distance to a bound below which a component counts as on the bound.
     linear_solver : str or Callable
@@ -495,8 +540,9 @@ def vi_solve(
         Print the residual norm and the size of the active set per iteration.
     return_info : bool
         Also return a dict with ``converged``, ``iterations``, ``residual``,
-        ``function_evaluations``, ``active`` (size of the final active set)
-        and ``history`` (residual norms).
+        ``function_evaluations``, ``active`` (size of the final active set),
+        ``history`` (residual norms) and ``line_search_max_iter_hits`` (Newton
+        iterations whose bisection ran out of ``max_iter``).
 
     Returns
     -------
@@ -531,7 +577,7 @@ def vi_solve(
         "tol": tol,
         "atol": atol,
         "max_iter": max_iter,
-        "line_search": line_search,
+        "line_search": resolve_line_search(line_search, line_search_kwargs, "vi_solve"),
         "line_search_max_iter": line_search_max_iter,
         "zero_tol": zero_tol,
         "linear_solver": linear_solver,

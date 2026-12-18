@@ -46,6 +46,7 @@ from torch.autograd import Function
 from typing import Callable, Optional, Tuple, Union, Dict, Any
 import warnings
 
+from ._line_search import bisection_line_search, directional_derivative, resolve_line_search
 from .linear_solve import spsolve
 
 
@@ -87,6 +88,9 @@ class NonlinearSolveAdjoint(Function):
         atol = config.get('atol', 1e-10)
         max_iter = config.get('max_iter', 50)
         line_search = config.get('line_search', True)
+        if not isinstance(line_search, tuple):  # config built by hand, not by nonlinear_solve()
+            line_search = resolve_line_search(line_search, config.get('line_search_kwargs'),
+                                              "nonlinear_solve")
         verbose = config.get('verbose', False)
         linear_solver = config.get('linear_solver', 'pytorch')
         linear_method = config.get('linear_method', 'cg')
@@ -232,7 +236,7 @@ def _newton_solve(
     tol: float,
     atol: float,
     max_iter: int,
-    line_search: bool,
+    line_search: Union[bool, str, Tuple[Optional[str], Dict[str, Any]]],
     verbose: bool,
     linear_solver: str,
     linear_method: str,
@@ -242,10 +246,15 @@ def _newton_solve(
     device = u.device
     dtype = u.dtype
     n = u.numel()
+    if not isinstance(line_search, tuple):
+        line_search = resolve_line_search(line_search, None, "nonlinear_solve")
+    ls_kind, ls_opts = line_search
+    F_next = None  # residual at the next iterate, when the line search has evaluated it
     
     for iteration in range(max_iter):
         # Compute residual
-        F = residual_fn(u, *params)
+        F = residual_fn(u, *params) if F_next is None else F_next
+        F_next = None
         F_norm = torch.norm(F).item()
         
         if verbose:
@@ -281,7 +290,24 @@ def _newton_solve(
             )
         
         # Line search
-        if line_search:
+        if ls_kind == "bisection":
+            # Bisection on the directional derivative F(u + alpha * du) . du
+            # (PETSc's SNESLINESEARCHBISECTION); assumes F is a gradient.
+            def trial(lam, u=u, du=du):
+                F_t = residual_fn(u + lam * du, *params)
+                return directional_derivative(F_t, du), F_t
+
+            alpha, F_trial, reason, bisections = bisection_line_search(
+                trial, directional_derivative(F, du), torch.norm(du).item(), **ls_opts)
+            if verbose:
+                print(f"    line search: lambda = {alpha:.6g} ({reason}, {bisections} bisections)")
+            if reason == "nan":
+                warnings.warn("Newton stopped at iteration "
+                              f"{iteration}: the directional derivative is not finite in the "
+                              f"bisection line search (lambda = {alpha:g}), ||F|| = {F_norm:.2e}")
+                return u, {'converged': False, 'iterations': iteration, 'residual': F_norm}
+            F_next = F_trial  # the residual at u + alpha * du is already known
+        elif ls_kind == "backtracking":
             alpha = _armijo_line_search(u, du, params, residual_fn, F_norm)
         else:
             alpha = 1.0
@@ -594,10 +620,11 @@ def nonlinear_solve(
     tol: float = 1e-6,
     atol: float = 1e-10,
     max_iter: int = 50,
-    line_search: bool = True,
+    line_search: Union[bool, str] = True,
     verbose: bool = False,
     linear_solver: str = 'pytorch',
     linear_method: str = 'cg',
+    line_search_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tensor:
     """
     Solve nonlinear equation F(u, θ) = 0 with adjoint-based gradients.
@@ -615,10 +642,20 @@ def nonlinear_solve(
         tol: Relative convergence tolerance
         atol: Absolute convergence tolerance
         max_iter: Maximum number of nonlinear iterations
-        line_search: Use Armijo line search for Newton (default: True)
+        line_search: Line search for Newton. True or 'backtracking' (default): Armijo
+            backtracking on ||F||. 'bisection': bisection on the directional derivative
+            F(u + lambda * du) . du for lambda in [0, 1], the method of PETSc's
+            SNESLINESEARCHBISECTION; it assumes F is the gradient of an energy and takes
+            the full step if the derivative does not change sign. If the derivative is
+            NaN or infinite at a trial step, the iteration stops with a warning and the
+            iterate before that step is returned. False: full steps.
         verbose: Print convergence information
         linear_solver: Backend for linear solves ('pytorch', 'scipy', 'cudss')
         linear_method: Method for linear solves ('cg', 'bicgstab', 'lu')
+        line_search_kwargs: Options of the bisection line search: 'rtol' (default 1e-8,
+            relative to the derivative at lambda = 0), 'atol' (default 1e-6, relative to
+            ||du||) and 'max_iter' (default 20, the limit on the bisections; when reached, the last
+            midpoint is taken and Newton goes on).
         
     Returns:
         u: Solution tensor satisfying F(u, θ) ≈ 0
@@ -643,7 +680,7 @@ def nonlinear_solve(
         'tol': tol,
         'atol': atol,
         'max_iter': max_iter,
-        'line_search': line_search,
+        'line_search': resolve_line_search(line_search, line_search_kwargs, "nonlinear_solve"),
         'verbose': verbose,
         'linear_solver': linear_solver,
         'linear_method': linear_method,

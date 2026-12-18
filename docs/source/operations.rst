@@ -299,6 +299,22 @@ iteration count).
    u = A.nonlinear_solve(residual, u0, f, method='newton')
    u.sum().backward()                   # f.grad via the adjoint method
 
+**Line search** ``line_search=True`` (the default, also ``"backtracking"``)
+halves the Newton step until :math:`\|F\|` decreases. ``line_search="bisection"``
+is the method of PETSc's ``SNESLINESEARCHBISECTION``: for a residual that is a
+gradient, :math:`F = \nabla E`, it bisects on the directional derivative
+:math:`F(u + \lambda\,du)\cdot du` for :math:`\lambda \in [0, 1]`, a
+stationary point of :math:`E` along the Newton direction, and takes the full
+step if the derivative does not change sign. It does not need :math:`\|F\|`
+to decrease, which keeps Newton's method going on non-convex energies.
+``line_search_kwargs={"rtol": 1e-8, "atol": 1e-6, "max_iter": 20}`` sets its
+tolerances (relative to the derivative at :math:`\lambda = 0`, and to
+:math:`\|du\|`) and the limit on the bisections; when the limit is reached
+the last midpoint is taken and Newton goes on. If the derivative is NaN or
+infinite at a trial step the iteration stops: with a warning, returning the
+iterate before that step, or with a ``RuntimeError`` in
+:func:`~torch_sla.vi_solve`.
+
 **Input / output visualization** ``A.spy()`` shows the Jacobian's sparsity
 pattern, which Newton reuses each iteration.
 
@@ -361,6 +377,20 @@ the same sparsity pattern. Each iteration moves the active set by about one
 layer where it is wrong, so start incremental problems from the previous
 solution. Without ``jacobian_fn``, Jacobian-vector products from autograd
 drive GMRES or CG.
+
+**Line search** Full projected steps by default. ``line_search=True`` is a
+projected backtracking on the residual norm over the inactive set;
+``line_search="bisection"`` is the bisection of PETSc's
+``SNESLINESEARCHBISECTION`` on the directional derivative
+:math:`F(u_\lambda)\cdot d` along the projected path :math:`u_\lambda =
+\mathrm{clip}(u + \lambda d)`, for :math:`F = \nabla E` (see
+:ref:`nonlinear_solve <op-nonlinear-solve>`; options in
+``line_search_kwargs``). The derivative is summed over the inactive set of
+the trial point :math:`u_\lambda`, as in ``SNESVIComputeInactiveSetFtY``: a
+component that the step has put on a bound, with :math:`F` pushing outwards,
+is at rest and does not count. This is the line search to use for damage and
+phase-field fracture, where the energy is not convex and the residual norm
+need not decrease along a Newton step.
 
 **Available on** functional :func:`~torch_sla.vi_solve`, with the Jacobian
 given as a :class:`~torch_sla.SparseTensor`, a ``(val, row, col, shape)``

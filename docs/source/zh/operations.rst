@@ -280,6 +280,18 @@ nonlinear_solve
    u = A.nonlinear_solve(residual, u0, f, method='newton')
    u.sum().backward()                   # f.grad via the adjoint method
 
+**线搜索** ``line_search=True``(默认,也可写作 ``"backtracking"``)把 Newton 步
+减半直到 :math:`\|F\|` 下降。``line_search="bisection"`` 是 PETSc
+``SNESLINESEARCHBISECTION`` 的方法:当残差是梯度 :math:`F = \nabla E` 时,在
+:math:`\lambda \in [0, 1]` 上对方向导数 :math:`F(u + \lambda\,du)\cdot du`
+做二分,即寻找 :math:`E` 沿 Newton 方向的驻点;若导数不变号则取整步。它不要求
+:math:`\|F\|` 下降,因此在非凸能量上 Newton 法仍能推进。
+``line_search_kwargs={"rtol": 1e-8, "atol": 1e-6, "max_iter": 20}`` 设置容差
+(分别相对于 :math:`\lambda = 0` 处的导数和 :math:`\|du\|`)和二分次数的上限;达到
+上限时取最后一个中点,Newton 迭代继续。若方向导数在某个试探步处为 NaN 或无穷,
+迭代停止:给出警告并返回这一步之前的迭代点,在 :func:`~torch_sla.vi_solve` 中则
+抛出 ``RuntimeError``。
+
 **输入 / 输出可视化** ``A.spy()`` 展示了 Jacobian 的稀疏模式,Newton 每次
 迭代都会复用它。
 
@@ -333,6 +345,16 @@ vi_solve
 每次线性求解看到的稀疏模式都相同。每次迭代只把 active 集在错误的地方推进大约
 一层,所以增量问题应该从上一步的解出发。不给 ``jacobian_fn`` 时,用 autograd
 的 Jacobian-向量积驱动 GMRES 或 CG。
+
+**线搜索** 默认走完整的投影 Newton 步。``line_search=True`` 是在 inactive 集残差
+范数上的投影回溯;``line_search="bisection"`` 是 PETSc ``SNESLINESEARCHBISECTION``
+的二分法:对 :math:`F = \nabla E`,沿投影路径 :math:`u_\lambda =
+\mathrm{clip}(u + \lambda d)` 在 :math:`\lambda \in [0, 1]` 上对方向导数
+:math:`F(u_\lambda)\cdot d` 做二分,若导数不变号则取整步(选项见
+``line_search_kwargs``:``rtol``、``atol``、``max_iter``)。方向导数只在试探点
+:math:`u_\lambda` 的 inactive 集上求和,与 ``SNESVIComputeInactiveSetFtY`` 一致:
+被这一步推到界上、且 :math:`F` 指向界外的分量处于静止,不计入。损伤和相场断裂
+的能量非凸,残差范数沿 Newton 步不一定下降,应使用这种线搜索。
 
 **可用于** 函数式 :func:`~torch_sla.vi_solve`;Jacobian 可以是
 :class:`~torch_sla.SparseTensor`、``(val, row, col, shape)`` 元组、torch 稀疏
