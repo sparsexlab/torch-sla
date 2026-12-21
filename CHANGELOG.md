@@ -95,7 +95,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   method and preconditioner. The PyTorch backend's were taken through the
   iterations: right for BiCGStab and MINRES, an internal `RuntimeError` for CG
   (and for GMRES with respect to the matrix values); PyAMG's left out the terms
-  through the matrix values (30-60 % off). The SciPy backend, whose adjoint
+  through the matrix values (30-60 % off). At a stationary point of the loss
+  (`dL/dx = 0`, as at the minimum of a least-squares loss) they were zero and
+  the third derivatives NaN, and so were those through a zero column of an
+  `[n, K]` right-hand side: the unit-norm scaling of the adjoint's right-hand
+  side (0.3.3) was differentiated with it. The scale is now a constant; first
+  derivatives are unchanged. The SciPy backend, whose adjoint
   solve runs outside the graph, raises `RuntimeError` instead of second
   derivatives without the terms through that solve (50-100 % off).
 - `spsolve(..., backend="pyamg")` with a `[n, K]` right-hand side (it raised).

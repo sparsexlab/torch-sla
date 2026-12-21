@@ -97,15 +97,25 @@ def _adjoint_solve(solve_fn, gradu, dim=0):
     no-op in exact arithmetic for the direct backends that share this path.
 
     A 2-D gradient is normalised per solution vector, so one large vector cannot
-    mask a small one; an all-zero vector stays zero. ``dim`` is the axis the
-    solution vector runs along -- 0 for the ``[n, nrhs]`` multi-RHS layout used
-    here, 1 for the ``[batch, n]`` layout in :mod:`torch_sla.batch_solve`.
+    mask a small one. ``dim`` is the axis the solution vector runs along -- 0
+    for the ``[n, nrhs]`` multi-RHS layout used here, 1 for the ``[batch, n]``
+    layout in :mod:`torch_sla.batch_solve`.
+
+    The scale is a constant (detached), so the result is linear in ``dL/dx``,
+    as the adjoint is. When the backward pass is itself differentiated
+    (``create_graph=True``, with a differentiable ``solve_fn``), the derivative
+    with respect to ``dL/dx`` is therefore the adjoint solve, also where
+    ``dL/dx = 0``: at a stationary point of the loss, or in a zero column of a
+    multi-RHS gradient. Were the scale differentiated, the result would be a
+    product with ``||dL/dx||``, whose derivative is zero there: the second
+    derivatives would silently vanish at the minimum of a least-squares loss.
     """
-    scale = gradu.norm() if gradu.dim() == 1 else gradu.norm(dim=dim, keepdim=True)
-    # Guard the divide. A zero right-hand side must give a zero adjoint, which
-    # the ``* scale`` below restores without branching on a device scalar.
+    g = gradu.detach()
+    scale = g.norm() if g.dim() == 1 else g.norm(dim=dim, keepdim=True)
+    # Guard the divide without branching on a device scalar. A zero vector is
+    # solved as it is: the solvers return zero for a zero right-hand side.
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-    return solve_fn(gradu / safe) * scale
+    return solve_fn(gradu / safe) * safe
 
 
 class _FirstDerivativeOnly(Function):

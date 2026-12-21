@@ -6,10 +6,14 @@ with the same autograd Function, so the gradients are differentiable again by
 the adjoint method: ``torch.autograd.gradgradcheck`` compares the second
 derivatives with finite differences of the gradients, for every method of the
 PyTorch backend with no, a named and a callable preconditioner, and a
-Hessian-vector product is compared with central differences. The SciPy
-backend solves outside the graph: differentiating its gradients raises, through
-``torch.autograd.grad`` (also with ``allow_unused=True``, and when the loss
-reaches the values by another path too) as well as ``.backward()``.
+Hessian-vector product is compared with central differences. At a stationary
+point of the loss (``dL/dx = 0``, or a zero column of an ``[n, K]`` right-hand
+side) the Hessian-vector products and third derivatives are compared with a
+dense solve, and ``gradgradcheck`` checks the derivatives with respect to a
+zero cotangent. The SciPy backend solves outside the graph: differentiating its
+gradients raises, through ``torch.autograd.grad`` (also with
+``allow_unused=True``, and when the loss reaches the values by another path
+too) as well as ``.backward()``.
 """
 
 import warnings
@@ -34,10 +38,11 @@ def _pattern(n=N):
     return torch.cat([i, i[:-1], i[1:]]), torch.cat([i, i[1:], i[:-1]])
 
 
-def _inputs(symmetric, dtype=torch.float64, n=N, seed=0):
-    """Diagonally dominant tridiagonal values and a right-hand side. Symmetric
-    (Hermitian) matrices are given by their diagonal and upper band, so that a
-    perturbation of the inputs keeps them so."""
+def _inputs(symmetric, dtype=torch.float64, n=N, seed=0, columns=1):
+    """Diagonally dominant tridiagonal values and a right-hand side (``[n]``,
+    or ``[n, columns]``). Symmetric (Hermitian) matrices are given by their
+    diagonal and upper band, so that a perturbation of the inputs keeps them
+    so."""
     g = torch.Generator().manual_seed(seed)
     real = torch.empty(0, dtype=dtype).real.dtype
 
@@ -49,7 +54,9 @@ def _inputs(symmetric, dtype=torch.float64, n=N, seed=0):
 
     d = (4.0 + torch.rand(n, generator=g, dtype=real)).to(dtype if not symmetric else real)
     upper = rnd(n - 1, 0.5) - 1.0
-    b = rnd(n) + 0.5
+    b = rnd(n * columns) + 0.5
+    if columns > 1:
+        b = b.reshape(n, columns)
     if symmetric:
         return (d, upper, b)
     return (d.to(dtype), upper, rnd(n - 1, 0.5) - 1.0, b)
@@ -191,6 +198,134 @@ def test_first_derivatives_unchanged_by_create_graph():
         out.append(torch.autograd.grad((x ** 3).sum(), args, create_graph=create_graph))
     for a, b in zip(*out):
         torch.testing.assert_close(a, b.detach(), rtol=1e-12, atol=1e-14)
+
+
+# The solvers with second derivatives: every method of the PyTorch backend, and
+# PyAMG with a symmetric and a general matrix (its cycle warns: torch.sparse
+# beta warnings, and NumPy's for the complex matrices, whose diagonal is real).
+SECOND_ORDER = [pytest.param(dict(backend="pytorch", method=m, **TIGHT), s, id=m)
+                for m, s in METHODS] + [
+    pytest.param(dict(backend="pyamg", atol=1e-13, maxiter=500), s,
+                 marks=[needs_pyamg, pytest.mark.filterwarnings("ignore")],
+                 id="pyamg-" + ("symmetric" if s else "general")) for s in (True, False)]
+
+
+def _solver(kwargs, symmetric, inputs, dtype):
+    """``solve`` with ``kwargs``. Complex systems of the PyTorch backend take a
+    callable map, as in ``test_second_derivatives_complex``; PyAMG builds a
+    fresh hierarchy for every solve, as in ``test_second_derivatives_pyamg``."""
+    if kwargs["backend"] == "pytorch" and dtype.is_complex:
+        kwargs = dict(kwargs, preconditioner=_jacobi_like(symmetric, inputs))
+
+    def run(A, b):
+        if kwargs["backend"] == "pyamg":
+            from torch_sla.solver_cache import SOLVER_CACHE
+            SOLVER_CACHE.clear()
+        return solve(A, b, **kwargs)
+    return run
+
+
+def _dot(a, b):
+    """``Re(a^H b)``."""
+    return (a.conj() * b).real.sum()
+
+
+def _derivatives_at_a_stationary_point(kwargs, symmetric, dtype, columns, n=12):
+    """``L = |x - x*|^2 / 2`` at ``x = x*`` (``x*`` held constant), so
+    ``dL/dx = 0``: the first derivatives, the Hessian-vector product along
+    random directions ``u`` of all inputs and the third derivative
+    ``T(u, u, .)``, by autograd through ``solve`` and through
+    ``torch.linalg.solve`` on the dense matrix. With two columns the first is
+    stationary and the second enters linearly, ``L = |x_0 - x_0*|^2 / 2 +
+    Re(w^H x_1)``."""
+    inputs = _inputs(symmetric, dtype, n=n, columns=columns)
+    row, col = _pattern(n)
+    g = torch.Generator().manual_seed(2)
+    real = torch.empty(0, dtype=dtype).real.dtype
+
+    def randn_like(t):
+        r = torch.randn(t.shape, generator=g, dtype=real)
+        if t.is_complex():
+            r = (r + 1j * torch.randn(t.shape, generator=g, dtype=real)).to(t.dtype)
+        return r
+
+    u = [randn_like(t) for t in inputs]
+    w = randn_like(inputs[-1])
+    sparse_solve = _solver(kwargs, symmetric, inputs, dtype)
+    out = []
+    for dense in (False, True):
+        args = [t.clone().requires_grad_(True) for t in inputs]
+        v = _values(symmetric, *args[:-1])
+        if dense:
+            A = torch.zeros(n, n, dtype=v.dtype).index_put((row, col), v, accumulate=True)
+            x = torch.linalg.solve(A, args[-1])
+        else:
+            x = sparse_solve(SparseTensor(v, row, col, (n, n)), args[-1])
+        x0 = x if columns == 1 else x[:, 0]
+        loss = 0.5 * _dot(x0 - x0.detach(), x0 - x0.detach())
+        if columns > 1:
+            loss = loss + _dot(w[:, 1], x[:, 1])
+        first = torch.autograd.grad(loss, args, create_graph=True)
+        hvp = torch.autograd.grad(sum(_dot(a, b) for a, b in zip(first, u)), args,
+                                  create_graph=True)
+        third = torch.autograd.grad(sum(_dot(a, b) for a, b in zip(hvp, u)), args)
+        out.append(([t.detach() for t in first], [t.detach() for t in hvp], third))
+    return out
+
+
+def _relative_errors(got, expected):
+    """Norm-wise relative errors per input, and per column for ``[n, K]``."""
+    errors = []
+    for a, b in zip(got, expected):
+        pairs = [(a, b)] if a.dim() == 1 else [(a[:, k], b[:, k]) for k in range(a.shape[1])]
+        errors += [((p - q).norm() / q.norm()).item() for p, q in pairs]
+    return errors
+
+
+@pytest.mark.parametrize("columns", [1, 2], ids=["n", "n-by-2"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128], ids=["real", "complex"])
+@pytest.mark.parametrize("kwargs,symmetric", SECOND_ORDER)
+def test_derivatives_at_a_stationary_point(kwargs, symmetric, dtype, columns):
+    """``dL/dx = 0``, where a second-order optimiser converges: the Hessian of
+    a least-squares loss at its minimum is the Gauss-Newton term ``J^H J``. The
+    adjoint is exactly zero there, and the Hessian-vector product and the third
+    derivative match a dense solve. They were zero and NaN (the adjoint's
+    right-hand side was scaled by its norm inside the graph), and with two
+    columns those through the zero column were."""
+    (first, hvp, third), (_, hvp_dense, third_dense) = _derivatives_at_a_stationary_point(
+        kwargs, symmetric, dtype, columns)
+    adjoint = first[-1] if columns == 1 else first[-1][:, 0]
+    assert torch.equal(adjoint, torch.zeros_like(adjoint))
+    if columns == 1:
+        assert all(torch.equal(t, torch.zeros_like(t)) for t in first)
+    errors = _relative_errors(hvp, hvp_dense) + _relative_errors(third, third_dense)
+    assert all(e < 1e-8 for e in errors), errors        # not max(): NaN compares False
+
+
+@pytest.mark.parametrize("columns", [1, 2], ids=["n", "n-by-2"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128], ids=["real", "complex"])
+@pytest.mark.parametrize("kwargs,symmetric", SECOND_ORDER)
+def test_gradgradcheck_at_a_stationary_point(kwargs, symmetric, dtype, columns):
+    """``gradgradcheck`` with a zero cotangent of ``x`` (its first column, for
+    two columns): the derivatives with respect to the cotangent, those of the
+    adjoint solve, are checked at zero, where they were zero."""
+    n = 12 if kwargs["backend"] == "pyamg" else N
+    inputs = _inputs(symmetric, dtype, n=n, columns=columns)
+    row, col = _pattern(n)
+    sparse_solve = _solver(kwargs, symmetric, inputs, dtype)
+
+    def f(*args):
+        *parts, b = args
+        return sparse_solve(SparseTensor(_values(symmetric, *parts), row, col, (n, n)), b)
+
+    cotangent = torch.zeros_like(inputs[-1])
+    if columns > 1:
+        cotangent[:, 1] = torch.linspace(-1.0, 1.0, n, dtype=torch.float64)
+    args = tuple(t.clone().requires_grad_(True) for t in inputs)
+    # nondet_tol: PyAMG, see test_second_derivatives_pyamg
+    assert gradgradcheck(f, args, grad_outputs=(cotangent.requires_grad_(True),),
+                         atol=1e-6, rtol=1e-4,
+                         nondet_tol=1e-12 if kwargs["backend"] == "pyamg" else 0.0)
 
 
 SCIPY_METHODS = ["lu", "umfpack", "cg", "bicgstab", "gmres", "lgmres", "minres", "qmr"]
