@@ -801,6 +801,49 @@ process: AmgX 2.5 fails to set up a solver on a second GPU of the same
 process, with an illegal memory access from which the process does not
 recover. Run one process per GPU.
 
+Systems of PDEs
+~~~~~~~~~~~~~~~
+
+For a system with several unknowns per node (linear elasticity, a vector
+Laplacian), numbered node by node, ``block_size`` makes smoothed
+aggregation aggregate whole nodes, and ``near_null_space`` gives the
+vectors that the coarse levels must represent (Vaněk, Mandel and Brezina,
+Computing 56, 1996). For elasticity these are the six rigid-body modes,
+which scalar AMG does not capture::
+
+    # rigid-body modes of the nodes at coords [N, 3], unknowns u_x, u_y, u_z per node
+    x, y, z = (coords - coords.mean(0)).T
+    B = torch.zeros(3 * len(coords), 6, dtype=torch.float64)
+    B[0::3, 0] = B[1::3, 1] = B[2::3, 2] = 1      # translations
+    B[0::3, 3], B[1::3, 3] = -y, x                 # rotations
+    B[1::3, 4], B[2::3, 4] = -z, y
+    B[0::3, 5], B[2::3, 5] = z, -x
+    M = torch_sla.amg(K, block_size=3, near_null_space=B)
+
+Without ``near_null_space`` it is the constant vector of each component.
+These options select smoothed aggregation and the PyAMG backend, also for a
+CUDA matrix with ``backend="auto"``, and the cycle keeps the properties
+above. The ``amgx`` backend raises :class:`NotImplementedError` for them:
+torch-amgx uploads every matrix and vector with AmgX block size 1, and
+AmgX takes no near-null space. ``benchmarks/solvers/benchmark_systems_amg.py``
+compares systems AMG with scalar and component-wise AMG on 3-D elasticity
+and on vector Laplacians with coefficient jumps.
+
+.. warning::
+
+   ``block_size`` takes the unknowns numbered node by node (``u_x, u_y,
+   u_z`` of node 0, then of node 1, ...). A matrix numbered component by
+   component (all ``u_x``, then all ``u_y``, ...) is accepted, but its
+   blocks then hold one component of neighbouring nodes and the hierarchy
+   is poor (3-D elasticity, ``n = 8`` and 16: 32 and 50 CG iterations,
+   against 24 and 26 numbered node by node): permute such a matrix to the
+   node-by-node numbering first. On a vector Laplacian in the coupled form
+   ``(alpha curl u, curl v) + (alpha div u, div v)`` with a large jump in
+   ``alpha`` the iterations still grow with refinement (21 to 126 from
+   ``n = 8`` to 48, component-wise AMG 32 to 212): in the high-``alpha``
+   cells every harmonic gradient field has small energy, more fields than a
+   near-null space of a few vectors represents.
+
 ----
 
 Future backends (roadmap)

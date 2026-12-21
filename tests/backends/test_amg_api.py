@@ -247,7 +247,8 @@ def test_options_reach_pyamg_and_are_reported():
     info = M.info()
     assert info["options"] == {"method": "smoothed_aggregation", "strength": 0.0,
                                "max_levels": 10, "max_coarse": 10, "smoother": "jacobi",
-                               "omega": 2.0 / 3.0, "sweeps": 2, "seed": 0}
+                               "omega": 2.0 / 3.0, "sweeps": 2, "seed": 0, "block_size": 1,
+                               "near_null_space": None}
     assert info["levels"][0] == 256 and info["levels"][-1] <= 10 and len(info["levels"]) >= 3
     assert info["levels"] == [int(L.A.shape[0]) for L in M._impl.levels]
     assert info["operator_complexity"] == sum(info["nnz"]) / info["nnz"][0] > 1

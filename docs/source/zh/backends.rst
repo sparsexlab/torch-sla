@@ -672,6 +672,42 @@ PyAMG 的 setup 以 ``seed=0`` 设定 NumPy 的全局随机状态,结束后恢�
 在同一进程的第二块 GPU 上建立求解器时会因非法内存访问而失败,进程无法从中恢复。
 每块 GPU 请用一个进程。
 
+偏微分方程组
+~~~~~~~~~~~~
+
+对于每个节点有多个未知量、按节点编号的方程组(线弹性、向量 Laplace 方程),
+``block_size`` 让光滑聚集以整个节点为单位聚集,``near_null_space`` 给出粗层
+必须表示的向量(Vaněk、Mandel 和 Brezina,Computing 56, 1996)。对线弹性,
+这是六个刚体模态,标量 AMG 捕捉不到它们::
+
+    # rigid-body modes of the nodes at coords [N, 3], unknowns u_x, u_y, u_z per node
+    x, y, z = (coords - coords.mean(0)).T
+    B = torch.zeros(3 * len(coords), 6, dtype=torch.float64)
+    B[0::3, 0] = B[1::3, 1] = B[2::3, 2] = 1      # translations
+    B[0::3, 3], B[1::3, 3] = -y, x                 # rotations
+    B[1::3, 4], B[2::3, 4] = -z, y
+    B[0::3, 5], B[2::3, 5] = z, -x
+    M = torch_sla.amg(K, block_size=3, near_null_space=B)
+
+不给 ``near_null_space`` 时,近零空间是每个分量的常向量。这两个选项选择光滑
+聚集和 PyAMG 后端,对 CUDA 矩阵在 ``backend="auto"`` 下也是如此,cycle 保持
+上述性质。``amgx`` 后端对它们抛出 :class:`NotImplementedError`:torch-amgx
+以 AmgX 块大小 1 上传所有矩阵和向量,且 AmgX 不接受近零空间。
+``benchmarks/solvers/benchmark_systems_amg.py`` 在三维线弹性和系数间断的向量
+Laplace 方程上比较方程组 AMG 与标量 AMG、逐分量 AMG。
+
+.. warning::
+
+   ``block_size`` 要求未知量按节点编号(先是节点 0 的 ``u_x, u_y, u_z``,再是
+   节点 1 的,……)。按分量编号的矩阵(先是所有 ``u_x``,再是所有 ``u_y``,……)
+   也会被接受,但这时每个块装的是相邻节点的同一分量,层次很差(三维线弹性,
+   ``n = 8`` 和 16:CG 迭代 32 和 50 次,按节点编号为 24 和 26 次):请先把这样
+   的矩阵置换为按节点编号。在耦合形式 ``(alpha curl u, curl v) + (alpha div u,
+   div v)`` 且 ``alpha`` 有大间断的向量 Laplace 方程上,迭代次数仍随网格加密而
+   增长(``n`` 从 8 到 48:21 到 126 次,逐分量 AMG 为 32 到 212 次):在高
+   ``alpha`` 单元中,每个调和梯度场的能量都很小,这样的场多于几个向量构成的近零
+   空间所能表示的。
+
 ----
 
 未来后端(路线图)

@@ -153,6 +153,11 @@ def _scipy_csr_to_torch_sparse(A_csr, *, dtype: torch.dtype,
                                device: torch.device) -> Tensor:
     """Convert a scipy CSR matrix to a :class:`torch.sparse_csr_tensor` on
     the requested device. Used per hierarchy level."""
+    if A_csr.format == "bsr":
+        # The levels of a system (smoothed aggregation of blocks): BSR stores
+        # every entry of a dense block, the zeros too, which need no products.
+        A_csr = A_csr.tocsr()
+        A_csr.eliminate_zeros()
     A_coo = A_csr.tocoo()
     indices = torch.from_numpy(np.stack([A_coo.row, A_coo.col]).astype(np.int64))
     values = torch.from_numpy(np.ascontiguousarray(A_coo.data)).to(dtype)

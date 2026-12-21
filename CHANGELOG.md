@@ -85,6 +85,29 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   object. Motivated by the
   auxiliary-space preconditioners (AMS, ADS) of TensorMesh, which apply such
   cycles to their auxiliary matrices.
+- **Systems AMG: `torch_sla.amg(A, block_size=b, near_null_space=B)`** for a
+  system of PDEs with `b` unknowns per node, numbered node by node (linear
+  elasticity, vector Laplacians): smoothed aggregation of whole nodes (PyAMG,
+  with the matrix in block sparse row form) whose interpolation reproduces the
+  `[n, m]` near-null space `B` exactly (Vaněk, Mandel and Brezina, Computing
+  56, 1996), by default the constant vector of each component; `B=`, PyAMG's
+  name, is an alias. The options select smoothed aggregation and the PyAMG
+  backend, with `backend="auto"` also for a CUDA matrix, and the cycle stays
+  symmetric positive definite. On 3-D linear elasticity (trilinear hexahedra,
+  1944 to 345 744 unknowns) CG with it takes 24 to 29 iterations with the
+  rigid-body modes, against 72 to 424 with classical AMG of each component and
+  81 to 447 with scalar smoothed aggregation
+  (`benchmarks/solvers/benchmark_systems_amg.py`, which also has vector
+  Laplacians with coefficient jumps). `backend="amgx"` raises
+  `NotImplementedError` for these options: torch-amgx uploads every matrix and
+  vector with AmgX block size 1 (`block_dimx = block_dimy = 1` in
+  `AMGX_matrix_upload_all`, `block_dim = 1` in `AMGX_vector_upload`), and
+  AmgX takes no near-null space; it takes their defaults (`block_size=1`,
+  `near_null_space=None`, `B=None`). A complex near-null space for a real
+  matrix raises `TypeError` (its imaginary part would be dropped). A matrix
+  numbered component by component is accepted but gives a poor hierarchy
+  (3-D elasticity: 32 and 50 iterations against 24 and 26 at 1944 and
+  13 872 unknowns); the documentation says to permute it first.
 
 ### Changed
 
