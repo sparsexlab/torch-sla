@@ -38,3 +38,12 @@ jobs:
       run: |
         python -m pytest tests/ -v --tb=short -x
 
+    # The suite above runs without Intel oneMKL (the PARDISO tests use a SciPy
+    # stand-in or skip); this step runs them against the real library. The
+    # bound keeps a new major MKL release from changing this job unannounced.
+    - name: Run the PARDISO backend tests with Intel oneMKL
+      if: matrix.python-version == '3.12'
+      run: |
+        pip install "mkl>=2024,<2027"
+        python -m pytest tests/backends/test_pardiso_backend.py -v --tb=short -rs
+

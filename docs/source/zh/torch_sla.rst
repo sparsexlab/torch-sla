@@ -49,6 +49,16 @@ SparseFactorization
    :members: solve, refactor, free, info, generation, freed
    :show-inheritance:
 
+AMGPreconditioner
+~~~~~~~~~~~~~~~~~
+
+由 :func:`torch_sla.amg` 一次建立的代数多重网格；每次调用在矩阵所在的设备上、以矩阵的
+dtype 施加同一个固定的 V-cycle。
+
+.. autoclass:: torch_sla.AMGPreconditioner
+   :members: free, info, freed
+   :show-inheritance:
+
 ----
 
 分布式类
@@ -76,6 +86,16 @@ Partition
 
 ----
 
+稀疏乘积
+--------
+
+galerkin_product
+~~~~~~~~~~~~~~~~
+
+.. autofunction:: torch_sla.galerkin_product
+
+----
+
 线性求解函数
 ------------
 
@@ -93,6 +113,14 @@ spsolve_csr
 ~~~~~~~~~~~
 
 .. autofunction:: torch_sla.spsolve_csr
+
+amg
+~~~
+
+.. autofunction:: torch_sla.amg
+
+.. autodata:: torch_sla.multigrid.AMGX_CONFIG
+   :annotation:
 
 ----
 
@@ -283,6 +311,10 @@ select_method
 .. autofunction:: torch_sla.is_amgx_available
 
 .. autofunction:: torch_sla.is_strumpack_available
+
+.. autofunction:: torch_sla.is_pardiso_available
+
+.. autoexception:: torch_sla.PardisoError
 
 cuDSS 计划缓存
 ~~~~~~~~~~~~~~

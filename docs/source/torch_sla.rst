@@ -50,6 +50,16 @@ repeated, adjoint and differentiable solves, created by
    :members: solve, refactor, free, info, generation, freed
    :show-inheritance:
 
+AMGPreconditioner
+~~~~~~~~~~~~~~~~~
+
+Algebraic multigrid set up once by :func:`torch_sla.amg`; every call applies
+one fixed V-cycle on the device and in the dtype of the matrix.
+
+.. autoclass:: torch_sla.AMGPreconditioner
+   :members: free, info, freed
+   :show-inheritance:
+
 ----
 
 Distributed Classes
@@ -77,6 +87,16 @@ Dataclass representing a single partition/subdomain for distributed computing.
 
 ----
 
+Sparse Products
+---------------
+
+galerkin_product
+~~~~~~~~~~~~~~~~
+
+.. autofunction:: torch_sla.galerkin_product
+
+----
+
 Linear Solve Functions
 ----------------------
 
@@ -94,6 +114,14 @@ spsolve_csr
 ~~~~~~~~~~~
 
 .. autofunction:: torch_sla.spsolve_csr
+
+amg
+~~~
+
+.. autofunction:: torch_sla.amg
+
+.. autodata:: torch_sla.multigrid.AMGX_CONFIG
+   :annotation:
 
 ----
 
@@ -284,6 +312,10 @@ Backend Availability Checks
 .. autofunction:: torch_sla.is_amgx_available
 
 .. autofunction:: torch_sla.is_strumpack_available
+
+.. autofunction:: torch_sla.is_pardiso_available
+
+.. autoexception:: torch_sla.PardisoError
 
 cuDSS plan cache
 ~~~~~~~~~~~~~~~~

@@ -553,6 +553,59 @@ non-zeros in that row.
 
 ----
 
+.. _op-galerkin-product:
+
+galerkin_product (``P^T A P``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``torch_sla.galerkin_product(A, P, R=None, *, max_products=None) -> SparseTensor``
+
+The Galerkin product :math:`P^H A P` (:math:`P^T A P` for a real ``P``), or
+:math:`R A P` for a given ``R``: the coarse matrix of a multigrid method, or
+the matrix of an auxiliary-space preconditioner. It has the entries of
+``P.H() @ (A @ P)`` up to round-off, sorted by row and column, with bounded
+memory.
+
+**Example**
+
+.. code-block:: python
+
+   import torch
+   import torch_sla
+
+   A = torch_sla.SparseTensor.tridiagonal(6, 2.0, -1.0)
+   # piecewise-constant aggregation of pairs of unknowns
+   P = torch_sla.SparseTensor(torch.ones(6, dtype=torch.float64),
+                              torch.arange(6), torch.arange(6) // 2, (6, 3))
+   Ac = torch_sla.galerkin_product(A, P)   # [[2, -1, 0], [-1, 2, -1], [0, -1, 2]]
+
+**Memory.** On a GPU, the product of two sparse matrices (cuSPARSE's SpGEMM,
+which ``torch.sparse.mm`` and ``@`` call) holds all the intermediate products
+``X[i, k] Y[k, j]`` at once, about 32 bytes each in double precision. With the
+long rows of high-degree finite elements they outnumber the entries of the
+result many times. ``galerkin_product`` takes the rows of ``P^H`` in blocks
+of at most ``2**26`` intermediate products (about 2 GiB in double precision),
+fewer if half the free memory holds fewer, counted from the row lengths. A
+block that runs out of memory all the same
+(``torch.cuda.OutOfMemoryError``, or cuSPARSE's ``INSUFFICIENT_RESOURCES``)
+is split in two and taken again. ``max_products`` sets the number of
+intermediate products per block instead. On the CPU, whose product does not
+hold them, the product is taken at once. The operands are sorted once, and
+every block is a slice of them.
+
+**Symmetry.** For a symmetric (Hermitian) ``A`` and ``R = P^H`` the result is
+symmetric up to round-off; it is not symmetrised.
+
+**Gradients** with respect to the values of ``A``, ``P`` and ``R`` (first
+derivatives), in blocks of rows in the same way.
+
+**Available on** :class:`~torch_sla.SparseTensor` (not batched or block).
+
+**API** :func:`torch_sla.galerkin_product`; benchmark
+``benchmarks/ops/benchmark_galerkin_product.py``.
+
+----
+
 Scalar / structural
 -------------------
 

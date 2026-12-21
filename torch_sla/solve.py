@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
+import numbers
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional, Tuple, Union
@@ -81,24 +83,75 @@ class PreconditionerConfig:
         SOR / SSOR relaxation factor, in ``(0, 2)``. Default ``1.0``.
     block_size : int
         Block size for ``block_jacobi``. Default ``32``.
-    amg_strength : float
-        AMG strength-of-connection threshold (classical Ruge-Stuben).
-    amg_smoother : str
-        Smoother used inside the AMG V-cycle.
+    amg_strength : float, optional
+        AMG strength-of-connection threshold, a non-negative number (the
+        ``strength`` of :func:`torch_sla.amg`). Default ``None``: the default of
+        the coarsening, 0.25 for ``"classical"`` and 0 for
+        ``"smoothed_aggregation"``, as in :func:`torch_sla.amg`.
+    amg_smoother : str, optional
+        Smoother of the AMG V-cycle: ``"l1_jacobi"`` (what ``None``, the
+        default, stands for) or ``"jacobi"`` (the ``smoother`` of
+        :func:`torch_sla.amg`). ``"gauss_seidel"`` is deprecated: it was
+        never implemented (the cycle runs with ``torch.sparse`` products), is
+        ignored with a ``FutureWarning`` and will be rejected in a future
+        release.
     amg_coarsening : str
-        Coarsening algorithm; only ``"classical"`` is supported today.
+        ``"classical"`` (Ruge-Stuben, default) or ``"smoothed_aggregation"``
+        (the ``method`` of :func:`torch_sla.amg`).
+
+    With ``kind="amg"`` the AMG fields set the hierarchy that
+    :func:`solve` (PyTorch backend) builds, :meth:`amg_options`; the other
+    kinds use their defaults.
     """
     kind: PrecondKind = "jacobi"
     omega: float = 1.0
     block_size: int = 32
-    amg_strength: float = 0.25
-    amg_smoother: Literal["jacobi", "gauss_seidel"] = "gauss_seidel"
+    amg_strength: Optional[float] = None
+    amg_smoother: Optional[Literal["l1_jacobi", "jacobi", "gauss_seidel"]] = None
     amg_coarsening: Literal["classical", "smoothed_aggregation"] = "classical"
 
     @classmethod
     def from_string(cls, kind: str) -> "PreconditionerConfig":
         """Build a default-only config from the ``kind`` string shortcut."""
         return cls(kind=kind)  # type: ignore[arg-type]
+
+    def amg_options(self) -> dict:
+        """The options of :func:`torch_sla.amg` (PyAMG backend) that the AMG
+        fields stand for: ``method`` and, when given, ``strength`` and
+        ``smoother``.
+
+        Raises
+        ------
+        ValueError
+            An unknown ``amg_coarsening`` or ``amg_smoother``; an
+            ``amg_strength`` that is not a non-negative number. Raised here, so
+            also when PyAMG is not installed and :func:`solve` falls back to
+            its two-level AMG.
+        """
+        methods = {"classical": "ruge_stuben", "smoothed_aggregation": "smoothed_aggregation"}
+        if self.amg_coarsening not in methods:
+            raise ValueError(f"amg_coarsening must be one of {tuple(methods)}, "
+                             f"got {self.amg_coarsening!r}")
+        options = {"method": methods[self.amg_coarsening]}
+        strength = self.amg_strength
+        if strength is not None:
+            if isinstance(strength, bool) or not isinstance(strength, numbers.Real) \
+                    or not 0 <= strength < math.inf:
+                raise ValueError(f"amg_strength must be None or a non-negative number, "
+                                 f"got {strength!r}")
+            options["strength"] = strength
+        if self.amg_smoother == "gauss_seidel":
+            import warnings
+            warnings.warn("PreconditionerConfig(amg_smoother='gauss_seidel') was never "
+                          "implemented and is ignored: the AMG V-cycle smooths with l1-Jacobi. "
+                          "Pass amg_smoother='l1_jacobi' or 'jacobi'; 'gauss_seidel' will be "
+                          "rejected in a future release.", FutureWarning, stacklevel=2)
+        elif self.amg_smoother is not None:
+            if self.amg_smoother not in ("l1_jacobi", "jacobi"):
+                raise ValueError(f"amg_smoother must be 'l1_jacobi' or 'jacobi', "
+                                 f"got {self.amg_smoother!r}")
+            options["smoother"] = self.amg_smoother
+        return options
 
 
 @dataclass
@@ -673,10 +726,10 @@ def solve(
     elif isinstance(pc, str):
         pc_arg = pc
     elif isinstance(pc, PreconditionerConfig):
-        pc_arg = pc.kind
-        # Non-default fields are silently ignored by today's backends;
-        # they're already declared so the AMG / SSOR / block-Jacobi
-        # follow-up PRs can wire them up without changing this signature.
+        # The AMG fields reach the AMG preconditioner of the PyTorch backend
+        # (PreconditionerConfig.amg_options); the other fields are not used
+        # yet, the other kinds run with their defaults.
+        pc_arg = pc if pc.kind == "amg" else pc.kind
     elif callable(pc):
         pc_arg = pc                     # a map r -> z (PyTorch backend, see spsolve)
     else:

@@ -76,6 +76,8 @@ from .solver_cache import SOLVER_CACHE  # singleton; the class itself is interna
 # solve raises; the engine and cache classes are internal.
 from .backends.cudss_cache import CUDSS_CACHE
 from .backends.nvmath_backend import CudssError, CudssFactorizationError
+# The error of the optional PARDISO (Intel oneMKL) Cholesky backend.
+from .backends.pardiso_backend import PardisoError
 # Named cuDSS options, and the residual check / fallback of the solves.
 from .backends.cudss_options import CudssOptions
 from .accuracy import SolveAccuracyError, SolveAccuracyWarning, SolverFallbackWarning
@@ -92,12 +94,16 @@ from .sparse_tensor import (
     SparseTensor,
     SparseTensorList,
     LUFactorization,
+    galerkin_product,
     auto_select_method,
     estimate_direct_solver_memory,
     get_available_gpu_memory,
 )
 
 from .factorization import SparseFactorization
+
+# Algebraic multigrid set up once, applied as a preconditioner object
+from .multigrid import amg, AMGPreconditioner
 
 from .backends import (
     # Backend utilities
@@ -114,6 +120,7 @@ from .backends import (
     is_pyamg_available,
     is_amgx_available,
     is_strumpack_available,
+    is_pardiso_available,
     # Backend-method mappings
     BACKEND_METHODS,
     DEFAULT_METHODS,
@@ -182,10 +189,15 @@ __all__ = [
     "SparseTensorList",
     "LUFactorization",
     "SparseFactorization",
+    "galerkin_product",
+    # Algebraic multigrid preconditioner
+    "amg",
+    "AMGPreconditioner",
     # cuDSS plan cache and errors
     "CUDSS_CACHE",
     "CudssError",
     "CudssFactorizationError",
+    "PardisoError",
     # cuDSS options, residual checks and fallbacks
     "CudssOptions",
     "SolveAccuracyError",
@@ -207,6 +219,7 @@ __all__ = [
     "is_pyamg_available",
     "is_amgx_available",
     "is_strumpack_available",
+    "is_pardiso_available",
     "BACKEND_METHODS",
     "DEFAULT_METHODS",
     "BackendType",

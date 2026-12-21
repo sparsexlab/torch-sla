@@ -37,6 +37,13 @@ def _resolved_dispatch(backend, method):
     return backend, method
 
 
+def _inspects(backend, method):
+    """Whether ``spsolve`` chooses a method from the matrix's properties. The
+    PARDISO backend has one method (Cholesky) and checks the matrix itself."""
+    bk, m = _resolved_dispatch(backend, method)
+    return m == "auto" and bk != "pardiso"
+
+
 def _hint_properties(matrix_type, values):
     """``(is_symmetric, is_spd)`` that ``spsolve`` is given for a matrix whose
     type the caller named (``matrix_type`` itself is passed on as well)."""
@@ -127,11 +134,15 @@ def solve(
         Right-hand side vector(s). Shape:
         - Non-batched: [M] or [M, K] for multiple RHS
         - Batched: [...batch, M] or [...batch, M, K]
-    backend : {"auto", "scipy", "pytorch", "cudss"}, optional
+    backend : {"auto", "scipy", "pytorch", "cudss", "pardiso"}, optional
         Solver backend. Default: "auto" (selects based on device).
         - "scipy": Uses SciPy's sparse solvers (CPU only)
         - "pytorch": PyTorch-native iterative solvers (CPU & CUDA)
         - "cudss": Uses NVIDIA cuDSS (CUDA only)
+        - "pardiso": Cholesky with Intel oneMKL PARDISO (CPU only; optional, never automatic)
+        PARDISO takes symmetric / Hermitian positive definite matrices: it checks the
+        symmetry to round-off (``ValueError``), and a matrix that is not positive definite
+        raises :class:`~torch_sla.PardisoError`.
     method : str, optional
         Solver method. Default: "auto" (selects based on matrix properties).
         - Direct methods: "lu", "umfpack", "cholesky", "ldlt"
@@ -264,7 +275,7 @@ def solve(
         # verbose line of spsolve prints the type.
         is_sym, is_spd = _hint_properties(matrix_type, self.values)
         hint["matrix_type"] = matrix_type
-    elif verbose or _resolved_dispatch(backend, method)[1] == "auto":
+    elif verbose or _inspects(backend, method):
         # Get matrix properties. Only the automatic choice of the method and
         # the verbose line read them.
         is_sym = (self.is_symmetric().all().item() if self.is_batched
@@ -445,7 +456,7 @@ def solve_batch(
         # argument): nothing is inspected.
         is_sym, is_spd = _hint_properties(matrix_type, values)
         hint["matrix_type"] = matrix_type
-    elif _resolved_dispatch(backend, method)[1] == "auto":
+    elif _inspects(backend, method):
         # Check properties using first batch element (read only by the
         # automatic choice of the method), whatever the batch shape
         temp = SparseTensor(values.reshape(-1, self.nnz)[0] if values.dim() > 1 else values,
@@ -1349,7 +1360,9 @@ def factorize(self, matrix_type: str = "auto", backend: str = "auto",
         A = L L^{H} \;(\text{spd / hpd}),\quad A = L D L^{H} \;(\text{hermitian})
 
     Returns a :class:`~torch_sla.SparseFactorization` that keeps the factors:
-    cuDSS's on a CUDA matrix (on the GPU), SciPy's SuperLU on a CPU matrix. Its
+    cuDSS's on a CUDA matrix (on the GPU), SciPy's SuperLU on a CPU matrix, or
+    Intel oneMKL PARDISO's Cholesky factors of a symmetric / Hermitian
+    positive definite CPU matrix with ``backend="pardiso"``. Its
     :meth:`~torch_sla.SparseFactorization.solve` takes ``[N]``, ``[N, K]`` or
     a batch ``[..., N]`` of right-hand sides, solves with ``A^H`` on request and
     is differentiable with respect to ``b`` and to ``self.values``;
@@ -1389,9 +1402,12 @@ def factorize(self, matrix_type: str = "auto", backend: str = "auto",
         ``"auto"`` (default: :meth:`detect_matrix_type`), ``"general"``,
         ``"symmetric"``, ``"spd"``, ``"hermitian"`` or ``"hpd"``. Trusted as
         given; ``"spd"`` is rejected for complex values (use ``"hpd"``).
+        ``backend="pardiso"`` takes ``"auto"`` (``"spd"`` / ``"hpd"``),
+        ``"spd"`` or ``"hpd"`` and checks the symmetry.
     backend : str, optional
         ``"auto"`` (default: ``"cudss"`` on CUDA, ``"scipy"`` on the CPU),
-        ``"cudss"`` or ``"scipy"``.
+        ``"cudss"``, ``"scipy"`` or ``"pardiso"`` (CPU, optional; see
+        :class:`~torch_sla.SparseFactorization`).
     options : CudssOptions, optional
         Named cuDSS settings of the factorization and of all its solves
         (``CudssOptions(ir_n_steps=1)``: one step of iterative refinement per
@@ -1412,9 +1428,10 @@ def factorize(self, matrix_type: str = "auto", backend: str = "auto",
         A dtype other than float32, float64, complex64, complex128; ``options``
         that is not a :class:`~torch_sla.CudssOptions`.
     RuntimeError
-        cuDSS is not installed (``backend="cudss"``), or the factorization
-        failed (:class:`~torch_sla.CudssFactorizationError` for a failure cuDSS
-        reports).
+        cuDSS is not installed (``backend="cudss"``) or MKL is not
+        (``backend="pardiso"``), or the factorization failed
+        (:class:`~torch_sla.CudssFactorizationError` for a failure cuDSS
+        reports, :class:`~torch_sla.PardisoError` for one PARDISO reports).
 
     Examples
     --------
