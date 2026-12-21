@@ -511,6 +511,30 @@ V-cycle::
 已销毁求解器的大部分显存留在自己的内存池中,供本进程中之后的 AmgX setup
 复用,直到进程退出。
 
+偏微分方程组
+~~~~~~~~~~~~
+
+对于每个节点有多个未知量、按节点编号的方程组(线弹性、向量 Laplace 方程),
+``block_size`` 让光滑聚集以整个节点为单位聚集,``near_null_space`` 给出粗层
+必须表示的向量(Vaněk、Mandel 和 Brezina,Computing 56, 1996)。对线弹性,
+这是六个刚体模态,标量 AMG 捕捉不到它们::
+
+    # rigid-body modes of the nodes at coords [N, 3], unknowns u_x, u_y, u_z per node
+    x, y, z = (coords - coords.mean(0)).T
+    B = torch.zeros(3 * len(coords), 6, dtype=torch.float64)
+    B[0::3, 0] = B[1::3, 1] = B[2::3, 2] = 1      # translations
+    B[0::3, 3], B[1::3, 3] = -y, x                 # rotations
+    B[1::3, 4], B[2::3, 4] = -z, y
+    B[0::3, 5], B[2::3, 5] = z, -x
+    M = torch_sla.amg(K, block_size=3, near_null_space=B)
+
+不给 ``near_null_space`` 时,近零空间是每个分量的常向量。这两个选项选择光滑
+聚集和 PyAMG 后端,对 CUDA 矩阵在 ``backend="auto"`` 下也是如此,cycle 保持
+上述性质。``amgx`` 后端对它们抛出 :class:`NotImplementedError`:torch-amgx
+以 AmgX 块大小 1 上传所有矩阵和向量,且 AmgX 不接受近零空间。
+``benchmarks/solvers/benchmark_systems_amg.py`` 在三维线弹性和系数间断的向量
+Laplace 方程上比较方程组 AMG 与标量 AMG、逐分量 AMG。
+
 ----
 
 未来后端(路线图)

@@ -19,6 +19,14 @@ Two backends set up the hierarchy:
   algebraic multigrid and preconditioned iterative methods*, SIAM J. Sci.
   Comput. 37(5), S602-S626, 2015) sets up and runs the cycle on the GPU,
   through the optional package ``torch-amgx``.
+
+Systems of PDEs (linear elasticity, vector Laplacians, ...) take
+``block_size`` -- the unknowns of a node numbered together, node by node --
+and a ``near_null_space``, e.g. the rigid-body modes of elasticity: PyAMG's
+smoothed aggregation (Vanek, Mandel and Brezina, *Algebraic multigrid by
+smoothed aggregation for second and fourth order elliptic problems*,
+Computing 56, 1996) then aggregates whole nodes and interpolates the
+near-null space exactly.
 """
 from __future__ import annotations
 
@@ -62,6 +70,12 @@ _BACKENDS = ("auto", "pyamg", "amgx")
 _PYAMG_METHODS = ("ruge_stuben", "smoothed_aggregation")
 # PyAMG options that configure PyAMG's own cycle, which is not used here.
 _PYAMG_CYCLE_OPTIONS = ("presmoother", "postsmoother", "coarse_solver", "keep")
+# torch-amgx uploads every matrix and vector with AmgX's block size 1.
+_AMGX_NO_BLOCKS = (
+    "the amgx backend has no block systems: torch-amgx uploads every matrix and vector "
+    "with AmgX block size 1 (block_dimx = block_dimy = 1 in AMGX_matrix_upload_all, "
+    "block_dim = 1 in AMGX_vector_upload), and AmgX takes no near-null space; use "
+    "backend='pyamg' (smoothed aggregation with block_size and near_null_space)")
 _AMGX_DTYPES = (torch.float32, torch.float64)
 
 
@@ -83,6 +97,9 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
         M = torch_sla.amg(A_cuda, backend="amgx", config={"presweeps": 2, "postsweeps": 2})
         with torch_sla.amg(A) as M:             # freed when the block is left
             ...
+        # 3-D linear elasticity, unknowns (u_x, u_y, u_z) node by node, and
+        # its six rigid-body modes B [n, 6]: smoothed aggregation of whole nodes
+        M = torch_sla.amg(K, block_size=3, near_null_space=B)
 
     Parameters
     ----------
@@ -93,13 +110,16 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
         definite when ``A`` is.
     backend : {"auto", "pyamg", "amgx"}
         ``"auto"`` (default): ``"amgx"`` when ``A`` is on a CUDA device, of
-        dtype float32 or float64, and torch-amgx is installed; ``"pyamg"``
+        dtype float32 or float64, and torch-amgx is installed, unless
+        ``block_size`` or ``near_null_space`` is given; ``"pyamg"``
         otherwise.
     **options
         For ``backend="pyamg"``:
 
         method : {"ruge_stuben", "smoothed_aggregation"}
-            PyAMG's coarsening. Default ``"ruge_stuben"`` (classical AMG).
+            PyAMG's coarsening. Default ``"ruge_stuben"`` (classical AMG),
+            ``"smoothed_aggregation"`` when ``block_size`` or
+            ``near_null_space`` is given.
         strength : float or PyAMG strength option
             Threshold of the classical (Ruge-Stueben) or symmetric (smoothed
             aggregation) strength of connection; default PyAMG's, 0.25 for
@@ -120,6 +140,19 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
         sweeps : int
             Smoothing sweeps before and after the coarse-grid correction on
             every level, default 1 (equal numbers keep the cycle symmetric).
+        block_size : int
+            For a system of PDEs with ``block_size`` unknowns per node,
+            numbered node by node (``u_x, u_y, u_z`` of node 0, then of node
+            1, ...): smoothed aggregation coarsens the nodes, not the single
+            unknowns (PyAMG's BSR form). ``n`` must be a multiple of it.
+            Default 1.
+        near_null_space : tensor or array of shape [n, m], optional
+            The vectors that ``A`` (nearly) annihilates away from Dirichlet
+            boundaries, which the coarse levels must represent: for linear
+            elasticity the rigid-body modes (``m = 6`` in 3-D, 3 in 2-D).
+            Smoothed aggregation interpolates them exactly on every
+            aggregate. Default: the constant vector of every unknown of a
+            node (``m = block_size``). PyAMG calls it ``B``.
 
         Other options go to PyAMG's ``ruge_stuben_solver`` or
         ``smoothed_aggregation_solver`` (``CF``, ``interpolation``, ``B``,
@@ -140,6 +173,10 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
             smoother, as many sweeps before as after, one iteration -- for
             conjugate gradients.
 
+        AmgX has no systems options here: ``block_size`` > 1 and
+        ``near_null_space`` raise ``NotImplementedError`` (torch-amgx
+        uploads every matrix with AmgX block size 1).
+
     Returns
     -------
     AMGPreconditioner
@@ -149,13 +186,17 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
     ValueError
         ``A`` not square, empty or batched; an unknown ``backend``,
         ``method`` or ``smoother``; a weight that is not positive, a number
-        of sweeps that is not a positive integer; ``backend="amgx"`` for a
-        matrix that is not on a CUDA device; a configuration string without
-        ``config_version``.
+        of sweeps that is not a positive integer; ``block_size`` or
+        ``near_null_space`` with ``method="ruge_stuben"``, a ``block_size``
+        that does not divide ``n``, a ``near_null_space`` that is not a
+        finite ``[n, m]`` array; ``backend="amgx"`` for a matrix that is not
+        on a CUDA device; a configuration string without ``config_version``.
     TypeError
         An option that the chosen backend does not take; ``A`` or a
         ``config`` of an unsupported type; ``backend="amgx"`` for a dtype
         other than float32 and float64.
+    NotImplementedError
+        ``block_size`` > 1 or ``near_null_space`` with ``backend="amgx"``.
     ImportError
         The chosen backend's package (PyAMG, torch-amgx) is not installed.
 
@@ -206,8 +247,9 @@ class AMGPreconditioner:
     options : Mapping
         The options of the setup, defaults included (PyAMG: ``method``,
         ``strength``, ``max_levels``, ``max_coarse``, ``smoother``, ``omega``
-        (the weight in use), ``sweeps`` and any PyAMG option given; AmgX:
-        ``config``, the configuration string).
+        (the weight in use), ``sweeps``, ``block_size``, ``near_null_space``
+        (the number of its vectors, ``None`` for PyAMG's default) and any
+        PyAMG option given; AmgX: ``config``, the configuration string).
     setup_time : float
         Seconds the setup took.
     freed : bool
@@ -236,7 +278,8 @@ class AMGPreconditioner:
         self.shape: Tuple[int, int] = shape
         self.dtype: torch.dtype = val.dtype
         self.device: torch.device = val.device
-        self.backend: str = _resolve_backend(backend, val) if backend == "auto" else backend
+        self.backend: str = (_resolve_backend(backend, val, options) if backend == "auto"
+                             else backend)
         self._impl: Any = None
         self._summary: Dict[str, Any] = {}
 
@@ -355,7 +398,15 @@ def _coo(A) -> Tuple[Tensor, Tensor, Tensor, Tuple[int, int]]:
     return val.detach(), row.to(val.device), col.to(val.device), shape
 
 
-def _resolve_backend(backend: str, val: Tensor) -> str:
+def _systems(options) -> bool:
+    """Whether the options ask for systems AMG (which only PyAMG provides)."""
+    return (options.get("block_size", 1) not in (None, 1)
+            or options.get("near_null_space") is not None or options.get("B") is not None)
+
+
+def _resolve_backend(backend: str, val: Tensor, options=None) -> str:
+    if options and _systems(options):
+        return "pyamg"
     if val.is_cuda and val.dtype in _AMGX_DTYPES:
         from .backends.amgx_backend import is_amgx_available
         if is_amgx_available():
@@ -387,9 +438,26 @@ def _setup_pyamg(val, row, col, shape, backend, options):
     if own:
         raise ValueError(f"PyAMG's options {', '.join(own)} configure PyAMG's own cycle, which "
                          "is not used; the V-cycle's options are smoother, omega and sweeps")
-    method = options.pop("method", "ruge_stuben")
+    if "B" in options:  # PyAMG's name of the near-null space
+        if options.get("near_null_space") is not None:
+            raise TypeError("pass the near-null space once: near_null_space or PyAMG's B")
+        options["near_null_space"] = options.pop("B")
+    systems = _systems(options)
+    method = options.pop("method", "smoothed_aggregation" if systems else "ruge_stuben")
     if method not in _PYAMG_METHODS:
         raise ValueError(f"method must be one of {_PYAMG_METHODS}, got {method!r}")
+    block_size = options.pop("block_size", 1)
+    block_size = 1 if block_size is None else _positive_int("block_size", block_size)
+    near_null_space = options.pop("near_null_space", None)
+    if systems and method != "smoothed_aggregation":
+        raise ValueError("block_size and near_null_space are options of smoothed aggregation "
+                         "(method='smoothed_aggregation'); PyAMG's classical AMG has no "
+                         "systems version")
+    if shape[0] % block_size:
+        raise ValueError(f"block_size {block_size} does not divide the size {shape[0]} of "
+                         f"the matrix")
+    if near_null_space is not None:
+        options["B"] = _near_null_space(near_null_space, shape[0])
     strength = options.pop("strength", None)
     if strength is None:
         strength = 0.25 if method == "ruge_stuben" else 0.0
@@ -403,16 +471,47 @@ def _setup_pyamg(val, row, col, shape, backend, options):
     omega = options.pop("omega", None)
     sweeps = _positive_int("sweeps", options.pop("sweeps", 1))
     _check_smoother(smoother, omega)
-    hierarchy = PyAMGHierarchy.from_coo(
-        val, row, col, shape, device=val.device, dtype=val.dtype, method=method,
-        strength=strength, max_levels=max_levels, max_coarse=max_coarse,
-        smoother=smoother, omega=omega, num_pre_smooth=sweeps, num_post_smooth=sweeps,
-        **options)
+    setup = dict(device=val.device, dtype=val.dtype, method=method, strength=strength,
+                 max_levels=max_levels, max_coarse=max_coarse, smoother=smoother, omega=omega,
+                 num_pre_smooth=sweeps, num_post_smooth=sweeps, **options)
+    if block_size == 1:
+        hierarchy = PyAMGHierarchy.from_coo(val, row, col, shape, **setup)
+    else:
+        import scipy.sparse as sp
+        A = sp.coo_matrix((val.cpu().numpy(), (row.cpu().numpy(), col.cpu().numpy())),
+                          shape=shape).tocsr()
+        # PyAMG's form of a system: dense block_size x block_size blocks, one per
+        # pair of coupled nodes; smoothed aggregation then aggregates nodes.
+        hierarchy = PyAMGHierarchy.from_scipy_csr(
+            A.tobsr(blocksize=(block_size, block_size)), **setup)
+    if near_null_space is not None:
+        options["near_null_space"] = int(options.pop("B").shape[1])
     resolved = dict(method=method, strength=strength, max_levels=max_levels,
                     max_coarse=max_coarse, smoother=smoother,
                     omega=float(omega) if omega is not None else SMOOTHERS[smoother],
-                    sweeps=sweeps, **options)
+                    sweeps=sweeps, block_size=block_size, **options)
+    resolved.setdefault("near_null_space", None)
     return hierarchy, resolved
+
+
+def _near_null_space(B, n: int):
+    """``B`` as a C-contiguous NumPy array ``[n, m]`` of float64 (complex128 for
+    complex vectors) for PyAMG, on the CPU."""
+    import numpy as np
+    if isinstance(B, Tensor):
+        B = B.detach().cpu().resolve_conj().numpy()
+    B = np.asarray(B)
+    if not np.issubdtype(B.dtype, np.number):
+        raise TypeError(f"near_null_space must be numeric, got {B.dtype}")
+    B = np.ascontiguousarray(B, dtype=np.complex128 if np.iscomplexobj(B) else np.float64)
+    if B.ndim == 1:
+        B = B[:, None]
+    if B.ndim != 2 or B.shape[0] != n or B.shape[1] == 0:
+        raise ValueError(f"near_null_space must have shape [{n}, m] with m >= 1, "
+                         f"got {tuple(B.shape)}")
+    if not np.isfinite(B).all():
+        raise ValueError("near_null_space must be finite")
+    return B
 
 
 def _pyamg_summary(hierarchy) -> Dict[str, Any]:
@@ -455,6 +554,12 @@ def _amgx_config_string(config=None) -> str:
 
 def _setup_amgx(val, row, col, shape, backend, options):
     options = dict(options)
+    if options.get("block_size") is not None:
+        _positive_int("block_size", options["block_size"])
+    if _systems(options):
+        raise NotImplementedError(_AMGX_NO_BLOCKS)
+    options.pop("block_size", None)
+    options.pop("near_null_space", None)
     config = options.pop("config", None)
     if options:
         raise _unexpected(backend, "amgx", options, "config")

@@ -615,6 +615,34 @@ PyTorch's allocator. AmgX keeps most of the device memory of a destroyed
 solver in its own pool, which later AmgX setups of the process reuse, until
 the process exits.
 
+Systems of PDEs
+~~~~~~~~~~~~~~~
+
+For a system with several unknowns per node (linear elasticity, a vector
+Laplacian), numbered node by node, ``block_size`` makes smoothed
+aggregation aggregate whole nodes, and ``near_null_space`` gives the
+vectors that the coarse levels must represent (Vaněk, Mandel and Brezina,
+Computing 56, 1996). For elasticity these are the six rigid-body modes,
+which scalar AMG does not capture::
+
+    # rigid-body modes of the nodes at coords [N, 3], unknowns u_x, u_y, u_z per node
+    x, y, z = (coords - coords.mean(0)).T
+    B = torch.zeros(3 * len(coords), 6, dtype=torch.float64)
+    B[0::3, 0] = B[1::3, 1] = B[2::3, 2] = 1      # translations
+    B[0::3, 3], B[1::3, 3] = -y, x                 # rotations
+    B[1::3, 4], B[2::3, 4] = -z, y
+    B[0::3, 5], B[2::3, 5] = z, -x
+    M = torch_sla.amg(K, block_size=3, near_null_space=B)
+
+Without ``near_null_space`` it is the constant vector of each component.
+These options select smoothed aggregation and the PyAMG backend, also for a
+CUDA matrix with ``backend="auto"``, and the cycle keeps the properties
+above. The ``amgx`` backend raises :class:`NotImplementedError` for them:
+torch-amgx uploads every matrix and vector with AmgX block size 1, and
+AmgX takes no near-null space. ``benchmarks/solvers/benchmark_systems_amg.py``
+compares systems AMG with scalar and component-wise AMG on 3-D elasticity
+and on vector Laplacians with coefficient jumps.
+
 ----
 
 Future backends (roadmap)
