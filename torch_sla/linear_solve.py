@@ -784,7 +784,7 @@ def spsolve(
         # ``preconditioner`` propagated from the public solve() API:
         # "none" (Krylov w/o preconditioner), "jacobi"/"jacobi_l1",
         # "block_jacobi", "multicolor_dilu" (etc.), default "amg".
-        amgx_pc = preconditioner or "amg"
+        amgx_pc = getattr(preconditioner, "kind", preconditioner) or "amg"
         if amgx_pc == "jacobi":   # torch-sla's generic name -> AmgX
             amgx_pc = "jacobi_l1"
         report["method"] = amgx_method

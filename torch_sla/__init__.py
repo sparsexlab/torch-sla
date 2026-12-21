@@ -102,6 +102,9 @@ from .sparse_tensor import (
 
 from .factorization import SparseFactorization
 
+# Algebraic multigrid set up once, applied as a preconditioner object
+from .multigrid import amg, AMGPreconditioner
+
 from .backends import (
     # Backend utilities
     get_available_backends,
@@ -187,6 +190,9 @@ __all__ = [
     "LUFactorization",
     "SparseFactorization",
     "galerkin_product",
+    # Algebraic multigrid preconditioner
+    "amg",
+    "AMGPreconditioner",
     # cuDSS plan cache and errors
     "CUDSS_CACHE",
     "CudssError",

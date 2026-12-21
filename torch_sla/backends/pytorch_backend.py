@@ -855,7 +855,15 @@ def select_preconditioner(A: CachedSparseMatrix, method: str = 'cg') -> str:
         return 'amg'
 
 
-def get_preconditioner(A: CachedSparseMatrix, name: str = 'jacobi', 
+def _amg_object(A: CachedSparseMatrix, config=None) -> Callable[[Tensor], Tensor]:
+    """The :class:`~torch_sla.AMGPreconditioner` (PyAMG backend) of ``A``, with
+    the AMG options of a :class:`~torch_sla.PreconditionerConfig` if given."""
+    from ..multigrid import AMGPreconditioner
+    options = config.amg_options() if config is not None else {}
+    return AMGPreconditioner((A.val, A.row, A.col, A.shape), backend="pyamg", **options)
+
+
+def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
                        mixed_precision: bool = False,
                        method: str = 'cg') -> Callable[[Tensor], Tensor]:
     """
@@ -866,7 +874,10 @@ def get_preconditioner(A: CachedSparseMatrix, name: str = 'jacobi',
     - 'ic0': Incomplete Cholesky (best for SPD)
     - 'ilu': ILU(0) incomplete LU, zero fill-in (general matrices)
     - 'asm': Additive Schwarz (overlapping block solves)
-    - 'amg': Algebraic Multigrid (good for Poisson-like)
+    - 'amg': Algebraic Multigrid (good for Poisson-like): one V-cycle of
+      :func:`torch_sla.amg` (PyAMG backend); the 2-level stub when PyAMG is
+      not installed
+    - 'pyamg': the same, raising ``ImportError`` without PyAMG
     - 'polynomial': Chebyshev polynomial (degree 5)
     - 'block_jacobi': Block Jacobi (block_size=32)
     - 'ssor': Symmetric SOR (omega=1.5)
@@ -877,13 +888,20 @@ def get_preconditioner(A: CachedSparseMatrix, name: str = 'jacobi',
     ----------
     A : CachedSparseMatrix
         Sparse matrix
-    name : str
-        Preconditioner name. Use 'auto' for automatic selection.
+    name : str or PreconditionerConfig
+        Preconditioner name. Use 'auto' for automatic selection. A
+        :class:`~torch_sla.PreconditionerConfig` selects its ``kind``; for
+        ``"amg"`` its AMG fields set the hierarchy
+        (:meth:`~torch_sla.PreconditionerConfig.amg_options`).
     mixed_precision : bool
         If True, compute preconditioner in float32 for speed (input/output stay in original dtype)
     method : str
         Solver method ('cg' or 'bicgstab'), used for 'auto' selection.
     """
+    config = None
+    if not isinstance(name, str) and hasattr(name, "amg_options"):
+        config, name = name, name.kind
+
     # Automatic selection
     if name == 'auto':
         name = select_preconditioner(A, method=method)
@@ -907,15 +925,19 @@ def get_preconditioner(A: CachedSparseMatrix, name: str = 'jacobi',
         # original 2-level stub. Both expose the same callable shape.
         try:
             from .pyamg_backend import is_pyamg_available
-            if is_pyamg_available():
-                precond = pyamg_hierarchy_preconditioner(A)
-            else:
-                precond = amg_preconditioner(A)
+            available = is_pyamg_available()
         except ImportError:
+            available = False
+        if available:
+            precond = _amg_object(A, config)
+        else:
+            if config is not None and config.amg_options() != type(config)(kind="amg").amg_options():
+                warnings.warn("PyAMG is not installed: the two-level AMG fallback ignores the "
+                              "AMG options of the PreconditionerConfig (pip install pyamg)")
             precond = amg_preconditioner(A)
     elif name == 'pyamg':
         # Explicit PyAMG path; surface a clear error if not installed.
-        precond = pyamg_hierarchy_preconditioner(A)
+        precond = _amg_object(A, config)
     elif name == 'none':
         return lambda r: r
     else:

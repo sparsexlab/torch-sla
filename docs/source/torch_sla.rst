@@ -50,6 +50,16 @@ repeated, adjoint and differentiable solves, created by
    :members: solve, refactor, free, info, generation, freed
    :show-inheritance:
 
+AMGPreconditioner
+~~~~~~~~~~~~~~~~~
+
+Algebraic multigrid set up once by :func:`torch_sla.amg`; every call applies
+one fixed V-cycle on the device and in the dtype of the matrix.
+
+.. autoclass:: torch_sla.AMGPreconditioner
+   :members: free, info, freed
+   :show-inheritance:
+
 ----
 
 Distributed Classes
@@ -104,6 +114,14 @@ spsolve_csr
 ~~~~~~~~~~~
 
 .. autofunction:: torch_sla.spsolve_csr
+
+amg
+~~~
+
+.. autofunction:: torch_sla.amg
+
+.. autodata:: torch_sla.multigrid.AMGX_CONFIG
+   :annotation:
 
 ----
 

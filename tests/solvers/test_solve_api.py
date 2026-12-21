@@ -147,7 +147,7 @@ def test_preconditioner_config_defaults():
     cfg = PreconditionerConfig()
     assert cfg.kind == "jacobi"
     assert cfg.omega == 1.0
-    assert cfg.amg_strength == 0.25
+    assert cfg.amg_strength is None
 
 
 def test_preconditioner_config_is_frozen():

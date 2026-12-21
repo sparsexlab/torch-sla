@@ -745,6 +745,64 @@ parameters: any combination where the cell is ✔ is supported::
 
 ----
 
+.. _amg-preconditioner:
+
+Algebraic multigrid as a preconditioner object
+----------------------------------------------
+
+:func:`torch_sla.amg` sets up an algebraic multigrid hierarchy once and
+returns an :class:`~torch_sla.AMGPreconditioner`; every call ``z = M(r)``
+applies one V-cycle, on the device and in the dtype of the matrix, to a
+vector ``[n]`` or a block ``[n, k]``::
+
+    import torch_sla
+
+    M = torch_sla.amg(A)        # backend="auto": AmgX for a CUDA matrix when
+                                # torch-amgx is installed, PyAMG otherwise
+    z = M(r)                    # one V-cycle, z ~ A^{-1} r
+    M.info()["levels"]          # rows per level (PyAMG backend)
+    M.free()                    # or: with torch_sla.amg(A) as M: ...
+
+    # PyAMG: coarsening, strength, smoother, sweeps and PyAMG's own options
+    M = torch_sla.amg(A, backend="pyamg", method="smoothed_aggregation", sweeps=2)
+    # AmgX: entries of the solver block, or a complete AmgX configuration
+    M = torch_sla.amg(A_cuda, backend="amgx", config={"presweeps": 2, "postsweeps": 2})
+
+With the defaults of both backends the cycle is a fixed linear map,
+symmetric positive definite for every symmetric positive definite matrix:
+l1-Jacobi smoothing as often after the coarse-grid correction as before,
+the transpose of the interpolation as restriction and an exact solve of
+the coarsest level; for AmgX the configuration
+:data:`~torch_sla.multigrid.AMGX_CONFIG`, one cycle of classical AMG (PMIS
+coarsening, distance-two interpolation) without residual-based stopping. So
+it is a preconditioner for conjugate gradients, and one object serves any
+number of solves with the same matrix.
+``solve(..., backend="pytorch", preconditioner="amg")`` builds the same
+object (PyAMG backend), and the AMG fields of
+:class:`~torch_sla.PreconditionerConfig` (``amg_coarsening``,
+``amg_strength``, ``amg_smoother``) set its options. Pass
+``backend="pytorch"``: the other backends take no preconditioner, and
+``backend="auto"`` picks SciPy for a CPU matrix.
+
+The object owns its hierarchy; it is not kept in
+:data:`~torch_sla.SOLVER_CACHE`. ``free()``, leaving a ``with`` block or
+dropping the last reference releases it. With PyAMG the levels are
+``torch`` tensors on the device of the matrix, and their memory returns to
+PyTorch's allocator. AmgX keeps most of the device memory of a destroyed
+solver in its own pool, which later AmgX setups of the process reuse, until
+the process exits. The object cannot be pickled or copied: set up another
+one where it is needed.
+
+PyAMG's setup seeds NumPy's global random state (``seed=0``) and restores
+it after, so the same matrix and options give the same hierarchy whatever
+the caller's random state; ``seed=None`` draws from the caller's random
+sequence instead. AmgX sets up on the GPU of the matrix, one GPU per
+process: AmgX 2.5 fails to set up a solver on a second GPU of the same
+process, with an illegal memory access from which the process does not
+recover. Run one process per GPU.
+
+----
+
 Future backends (roadmap)
 -------------------------
 
@@ -763,8 +821,8 @@ preconditioning and high-end GPU AMG:
      - **available** (this release)
      - CPU AMG setup + cross-device V-cycle
      - Already shipping. See above. Standalone solver +
-       :class:`~torch_sla.backends.pyamg_backend.PyAMGHierarchy` for
-       preconditioner re-use.
+       :func:`torch_sla.amg` for preconditioner re-use
+       (:ref:`amg-preconditioner`).
    * - ``amgx``
      - **available** (this release)
      - CUDA AMG + Krylov (Nvidia AmgX)
