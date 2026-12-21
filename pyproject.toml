@@ -129,6 +129,9 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
+markers = [
+    "cuda: runs on a CUDA device when there is one; tests/conftest.py adds it from the CUDA skipif guards and device parameters (select with -m cuda)",
+]
 
 [tool.mypy]
 python_version = "3.8"

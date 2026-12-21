@@ -181,6 +181,39 @@ class TestDeterminant:
         pass
 ```
 
+### CUDA Tests and the Simulated GPU
+
+Tests that run on a CUDA device carry the `cuda` marker. `tests/conftest.py`
+adds it to every test with a `skipif` whose reason names CUDA (as in
+`test_det_cuda` above) and to every test with a CUDA device among its
+parameters (`DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])`).
+A test that uses CUDA only inside its body needs `@pytest.mark.cuda`.
+
+```bash
+# The CUDA tests alone, on a machine with a GPU (-rs lists why tests skip)
+pytest tests/ -m cuda -rs
+```
+
+CI runs on CPU-only runners, where these tests skip. The workflow
+**CUDA tests (simulated H100)** (`.github/workflows/gpu-sim.yml`) runs
+`pytest -m cuda` with the CUDA build of PyTorch on a simulated NVIDIA H100
+([PantheonSim](https://github.com/pantheongpu/pantheonsim)), for pull requests
+and pushes to `main` that change `torch_sla/`, `tests/`, `pyproject.toml` or
+`setup.py`. It is not a required check. What it does and does not cover:
+
+- **Functional only.** It checks that the CUDA code paths run and give the right
+  answers (the PyTorch backend's Krylov solvers, `eigsh`, `vi_solve`, gradients,
+  the PyAMG V-cycle on the GPU, errors for tensors on mixed devices). It says
+  nothing about speed or memory: the simulator runs every kernel on the CPU.
+- **No cuDSS, no AmgX.** Neither is installed there, so their tests skip as they
+  do on the CPU. One simulated GPU, so nothing multi-GPU.
+- **Small problems.** Each test may take at most 60 s on the simulator, which
+  runs kernels far slower than a GPU (a test that hangs fails by name); keep
+  the sizes in new CUDA tests small. The slowest one takes about 1.3 s now.
+
+On Linux without a GPU the same run works locally with PantheonSim installed
+(see its documentation): `vgpu run --preload python -m pytest tests/ -m cuda -rs`.
+
 ## 📊 Benchmarking
 
 ### Running Benchmarks
