@@ -497,20 +497,23 @@ def solve(
         ``z = M r`` on vectors of ``b``'s dtype and device (shape ``[n]``;
         the columns of a ``[n, K]`` right-hand side are solved one after
         another), for the PyTorch backend's ``"cg"`` and ``"minres"``
-        (``M`` symmetric -- Hermitian -- positive definite) and
-        ``"bicgstab"`` and ``"gmres"`` (any nonsingular ``M``, applied as a
-        right preconditioner); ``backend="auto"`` then means ``"pytorch"``
-        and ``method="auto"`` BiCGStab, so pass ``method="cg"`` for a
-        symmetric positive definite matrix. The map is applied without a
-        graph: it is not differentiated through, and the gradients with
-        respect to ``b`` and the matrix values come from the adjoint method
-        as for any other solve. The backward pass applies the same map to
-        ``A^H lambda = dL/dx`` (exact for CG and MINRES; for BiCGStab and
-        GMRES the map is not conjugate-transposed, which can slow the
-        adjoint solve down but does not change its solution). CG stops,
-        with a warning and ``SolveInfo.breakdown``, when ``r^H z <= 0`` or
+        (``M`` symmetric -- Hermitian -- positive definite; the symmetry is
+        not checked, and a map that is not symmetric can keep them from
+        converging) and ``"bicgstab"`` and ``"gmres"`` (any nonsingular
+        ``M``, applied as a right preconditioner); ``backend="auto"`` then
+        means ``"pytorch"`` and ``method="auto"`` BiCGStab, so pass
+        ``method="cg"`` for a symmetric positive definite matrix. The map is
+        applied without a graph: it is not differentiated through, and the
+        gradients with respect to ``b`` and the matrix values come from the
+        adjoint method as for any other solve. The backward pass applies the
+        same map to ``A^H lambda = dL/dx`` (exact for CG and MINRES; for
+        BiCGStab and GMRES the map is not conjugate-transposed, which can
+        slow the adjoint solve down or make it stall: it has the same
+        solution only if it converges, as ``SolveInfo.adjoint_converged``
+        tells, and one that does not converge warns). CG stops, with a
+        warning and ``SolveInfo.breakdown``, when ``r^H z <= 0`` or
         ``p^H A p <= 0`` shows that the map or ``A`` is not positive
-        definite.
+        definite, MINRES when ``r^H z = 0`` for ``r != 0``.
     atol, rtol : float
         Absolute / relative tolerances for iterative methods (default
         ``atol = 1e-10``). The PyTorch backend stops at
@@ -562,6 +565,14 @@ def solve(
         method that produced it, the iteration count and convergence of an
         iterative solve and, once a backward pass has run, of its adjoint
         solve, ``fallback``, ``relative_residual``, ``npivots``).
+
+    Notes
+    -----
+    The gradients of the PyTorch and PyAMG backends can be differentiated
+    again (``create_graph=True``, Hessian-vector products): their backward
+    pass solves the adjoint system with the same differentiable solve. The
+    SciPy backend solves it outside the graph, and differentiating its
+    gradients raises ``RuntimeError``.
 
     Examples
     --------

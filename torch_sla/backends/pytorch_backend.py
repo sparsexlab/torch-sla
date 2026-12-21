@@ -1531,7 +1531,7 @@ def pcg_solve_optimized(
     else:
         residual = torch.norm(r).item()
     norms.append(residual)
-    if residual < tol_sq ** 0.5:
+    if residual < tol_sq ** 0.5 or residual == 0.0:
         return finish(x, maxiter, residual, True)
     if not math.isfinite(residual):
         return finish(x, maxiter, residual, False, "the residual is not finite")
@@ -1716,7 +1716,8 @@ def pbicgstab_solve(
 
     Right preconditioning (``x = M y``), so the monitored residual is that of
     ``A x = b``; ``preconditioner`` may be a callable ``r -> z`` (any
-    nonsingular linear map). ``b = 0`` gives ``x = 0`` at once. The iteration
+    nonsingular linear map). ``b = 0`` gives ``x = 0`` at once, and an ``x0``
+    whose residual is below the tolerance is returned as it is. The iteration
     stops early on a breakdown (``rho`` or ``t^H t`` vanishing, ``omega``
     vanishing, a residual that is not finite; a step with a residual that is
     not finite is not taken). ``report``, a dict or ``None``, receives
@@ -1766,6 +1767,11 @@ def pbicgstab_solve(
     
     tol = max(atol, rtol * b_norm)
     residual = torch.norm(r).item()
+    if not math.isfinite(residual):
+        return finish(x, 0, residual, False, "the initial residual is not finite")
+    if residual < tol or residual == 0.0:
+        # x0 is a solution already (and rho = r0^H r would be 0)
+        return finish(x, 0, residual, True)
     
     for i in range(maxiter):
         rho_new = torch.vdot(r0_hat, r)
@@ -1878,9 +1884,10 @@ def pgmres_solve(
     callable ``r -> z`` (any nonsingular linear map).
 
     ``maxiter`` bounds the total number of inner Arnoldi steps across restarts.
-    The iteration stops early on a breakdown: a singular projected system
-    (``A M`` singular) or a residual that is not finite (that cycle's update is
-    then not taken). ``report``, a dict or ``None``, receives ``iter_count``
+    ``b = 0`` gives ``x = 0`` at once. The iteration stops early on a
+    breakdown: a singular projected system (``A M`` singular), or a vector
+    ``A M v`` or a residual that is not finite (that cycle's update is then
+    not taken). ``report``, a dict or ``None``, receives ``iter_count``
     (inner steps), ``converged``, ``residual`` and ``breakdown``; ``warn``
     controls the warnings of a solve that does not converge.
     """
@@ -1902,17 +1909,18 @@ def pgmres_solve(
                           breakdown=breakdown)
         return x, iters, residual
 
+    b_norm = torch.norm(b).item()
+    if b_norm == 0:
+        # A x = 0: x = 0 for a nonsingular A, without an iteration
+        return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
+    tol = max(atol, rtol * b_norm)
+
     if x0 is None:
         x = torch.zeros(n, dtype=dtype, device=device)
         r = b.clone()
     else:
         x = x0.clone()
         r = b - A.matvec(x)
-
-    b_norm = torch.norm(b).item()
-    if b_norm == 0:
-        b_norm = 1.0
-    tol = max(atol, rtol * b_norm)
 
     r_norm = torch.norm(r).item()
     if r_norm <= tol:
@@ -1943,6 +1951,10 @@ def pgmres_solve(
                 H[i][j] = hij
                 w = w - V[:, i] * hij
             hjp = torch.norm(w).item()
+            if not math.isfinite(hjp):
+                # A M v is NaN or infinite: the cycle is dropped, x is its start
+                return finish(x, total, r_norm, False,
+                              f"A M v is not finite in iteration {total}")
             H[j + 1][j] = hjp
             if hjp > 1e-30:
                 V[:, j + 1] = w / hjp
@@ -2014,11 +2026,13 @@ def minres_solve(
     memory (unlike GMRES).
 
     ``report``, a dict or ``None``, receives ``iter_count``, ``converged``,
-    ``residual`` (the preconditioned residual estimate) and ``breakdown`` (why
-    the iteration stopped early without converging: an estimate of ``cond(A)``
-    beyond ``0.1 / eps``, or a recurrence scalar that is not finite, in which
-    case that step is not taken); ``warn`` controls the warnings of a solve that
-    does not converge.
+    ``residual`` (the preconditioned residual estimate; ``||b - A x0||_2`` at a
+    breakdown before the first step) and ``breakdown`` (why the iteration
+    stopped early without converging: an estimate of ``cond(A)`` beyond
+    ``0.1 / eps``; ``r^H z = 0`` for ``z = M r`` and ``r != 0``, a
+    preconditioner that is not positive definite; or a recurrence scalar that
+    is not finite; in the last two cases that step is not taken); ``warn``
+    controls the warnings of a solve that does not converge.
     """
     A = CachedSparseMatrix(val, row, col, shape)
     M = get_preconditioner(A, preconditioner, method='minres')
@@ -2030,6 +2044,11 @@ def minres_solve(
                           breakdown=breakdown)
         return x, iters, residual
 
+    b_norm = torch.norm(b).item()
+    if b_norm == 0:
+        # b == 0  =>  x == 0 is the exact solution
+        return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
+
     if x0 is None:
         x = torch.zeros(n, dtype=dtype, device=device)
         r1 = b.clone()
@@ -2037,23 +2056,28 @@ def minres_solve(
         x = x0.clone()
         r1 = b - A.matvec(x)
 
+    def initial_breakdown(what):
+        if warn:
+            warnings.warn(f"MINRES broke down after 0 iterations: {what}")
+        return finish(x, 0, r1_norm, False, what)
+
+    # The residual itself first: r^H M r = 0 is a solution only if r = 0.
+    r1_norm = torch.norm(r1).item()
+    if r1_norm == 0:
+        return finish(x, 0, 0.0, True)
+    if not math.isfinite(r1_norm):
+        return initial_breakdown("the initial residual is not finite")
     y = M(r1)
     beta_start = torch.vdot(r1, y).real.item()    # r1^H M^{-1} r1
     if beta_start < 0:
         raise ValueError("MINRES requires an SPD preconditioner (got <r,M r> < 0)")
+    if beta_start == 0:
+        return initial_breakdown("r^H z = 0 for the initial residual r != 0 (z = M r): "
+                                 "the preconditioner is not positive definite")
+    if not math.isfinite(beta_start):
+        return initial_breakdown(f"r^H z = {beta_start} for the initial residual (z = M r)")
     beta = math.sqrt(beta_start)
-
-    b_norm = torch.norm(b).item()
-    if b_norm == 0:
-        # b == 0  =>  x == 0 is the exact solution
-        return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
     beta1 = beta
-    if beta == 0:
-        return finish(x, 0, 0.0, True)
-    if not math.isfinite(beta):
-        if warn:
-            warnings.warn("MINRES: the initial residual is not finite")
-        return finish(x, 0, beta, False, "the initial residual is not finite")
 
     # Machine epsilon for the (real) working precision. For complex dtypes use
     # the precision of the underlying real scalars, which is what the recurrence
@@ -2106,6 +2130,14 @@ def minres_solve(
                               "scalar is not finite")
             return finish(x, itn - 1, rnorm, False,
                           f"a recurrence scalar is not finite in iteration {itn}")
+        if beta_sq == 0 and torch.norm(r2).item() > 0:
+            # r^H M r = 0 for r != 0 (r = 0 ends the Lanczos process): the step
+            # would take phibar, the residual estimate, to 0
+            what = (f"r^H z = 0 for r != 0 (z = M r) in iteration {itn}: the preconditioner "
+                    "is not positive definite")
+            if warn:
+                warnings.warn(f"MINRES broke down after {itn - 1} iterations: {what}")
+            return finish(x, itn - 1, rnorm, False, what)
         beta = math.sqrt(beta_sq)
         tnorm2 += alfa * alfa + oldb * oldb + beta * beta
 
@@ -2180,12 +2212,14 @@ def minres_solve(
 
         if istop != 0:
             converged = istop in (1, 2, 3)
-            if not converged and istop == 6 and warn:
-                warnings.warn(
-                    f"MINRES did not converge in {maxiter} iterations "
-                    f"(residual={rnorm:.2e})"
-                )
             breakdown = ("the estimate of cond(A) exceeds 0.1 / eps" if istop == 4 else None)
+            if not converged and warn:
+                if breakdown is None:
+                    warnings.warn(f"MINRES did not converge in {maxiter} iterations "
+                                  f"(residual={rnorm:.2e})")
+                else:
+                    warnings.warn(f"MINRES broke down after {itn} iterations "
+                                  f"(residual={rnorm:.2e}): {breakdown}")
             return finish(x, itn, rnorm, converged, breakdown)
 
     if warn:

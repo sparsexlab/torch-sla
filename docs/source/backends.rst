@@ -587,8 +587,10 @@ for any other solve, and that solve uses the same map::
     info.adjoint_iter_count, info.adjoint_converged
 
 - ``"cg"`` and ``"minres"`` need a symmetric (Hermitian) positive definite
-  map; ``"bicgstab"`` and ``"gmres"`` take any nonsingular map, applied as a
-  right preconditioner (the residual they monitor is that of ``A x = b``).
+  map (its symmetry is not checked: a map that is not symmetric can keep them
+  from converging); ``"bicgstab"`` and ``"gmres"`` take any nonsingular map,
+  applied as a right preconditioner (the residual they monitor is that of
+  ``A x = b``).
   ``backend="auto"`` means the PyTorch backend, ``method="auto"`` BiCGStab;
   another backend or method, or ``mixed_precision=True``, raises
   ``ValueError``.
@@ -602,21 +604,35 @@ for any other solve, and that solve uses the same map::
   forward solve that stops on an ``atol`` larger than ``rtol``,
   ``adjoint_rtol=rtol`` keeps the gradients as accurate as ``x``). For CG and
   MINRES that is the preconditioned adjoint system exactly (the map is
-  self-adjoint); BiCGStab and GMRES apply the map as it is, not its adjoint,
-  which can change the number of iterations but not the solution.
+  self-adjoint). BiCGStab and GMRES apply the map as it is, not its adjoint:
+  the adjoint solve has the same solution if it converges, but it can take
+  more iterations or stall. For example ``M = A^{-1}`` with
+  ``A = diag(e^{i theta})``, ``theta`` in ``[0, pi)``, takes one iteration
+  forward, while ``A^H M = diag(e^{-2 i theta})`` has its eigenvalues all
+  around the origin: with 200 unknowns the adjoint GMRES does not converge in
+  5000 iterations. Check ``info.adjoint_converged`` (an adjoint solve that does
+  not converge warns).
 - The iteration stops at ``||r||_2 < max(atol, rtol ||b||_2)``. CG with a
   callable also stops at the first sign that the map or ``A`` is not positive
-  definite (``r^H z <= 0``, ``p^H A p <= 0``), and every method stops when a
-  step would produce a NaN or an infinity: the last iterate is returned,
-  ``info.breakdown`` says why and a warning is issued. A solve that does not
-  converge in ``maxiter`` warns as well, forward or adjoint
-  (``info.adjoint_converged``).
+  definite (``r^H z <= 0``, ``p^H A p <= 0``), MINRES when ``r^H z = 0`` for
+  ``r != 0``, and every method stops when a step would produce a NaN or an
+  infinity: the last iterate is returned, ``info.breakdown`` says why and a
+  warning is issued. A solve that does not converge in ``maxiter`` warns as
+  well, forward or adjoint (``info.adjoint_converged``).
 
 ``SolveInfo.iter_count`` and ``converged`` come from the loop of the iterative
 methods (PyTorch backend, PyAMG, SciPy's Krylov methods), and the
 ``adjoint_*`` fields from the adjoint solve once a backward pass has run. CG
 with one right-hand side also keeps the residual norms of its iterations in
 ``info.residual_norms``.
+
+The gradients of the PyTorch backend (every method, with or without a
+preconditioner) and of PyAMG can be differentiated again
+(``create_graph=True``, Hessian-vector products): the backward pass solves the
+adjoint system with the same differentiable solve, so the second derivatives
+come from the adjoint method too and the iterations are not differentiated
+through. The SciPy backend solves its adjoint system outside the graph:
+differentiating its gradients raises ``RuntimeError``.
 
 ----
 

@@ -26,12 +26,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A preconditioner given as a callable** `r -> z` in `solve` and `spsolve`
   (an AMG cycle, an auxiliary-space preconditioner, ...) for the PyTorch
   backend's `"cg"` and `"minres"` (a symmetric / Hermitian positive definite
-  map) and `"bicgstab"` and `"gmres"` (any nonsingular map, applied as a right
-  preconditioner); `backend="auto"` then means the PyTorch backend. The map is
-  applied to one `[n]` vector at a time without a graph (it is not
-  differentiated through), and the adjoint solve of the backward pass uses the
-  same map (BiCGStab and GMRES apply it as it is, not its adjoint). Another
-  backend or method raises `ValueError`.
+  map; the symmetry is not checked) and `"bicgstab"` and `"gmres"` (any
+  nonsingular map, applied as a right preconditioner); `backend="auto"` then
+  means the PyTorch backend. The map is applied to one `[n]` vector at a time
+  without a graph (it is not differentiated through), and the adjoint solve of
+  the backward pass uses the same map (BiCGStab and GMRES apply it as it is,
+  not its adjoint: the same gradients if the adjoint solve converges, which can
+  take longer or stall, see `SolveInfo.adjoint_converged`). Another backend or
+  method raises `ValueError`.
 - **Iteration counts from the loop**: `SolveInfo.iter_count` (always `0`
   before) and `converged` are those of the loops of the PyTorch backend's
   methods, of PyAMG and of SciPy's Krylov methods. New `SolveInfo` fields:
@@ -60,11 +62,21 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the shape of `b`).
 - The PyTorch backend's iterations stop instead of returning NaN: PCG stops
   before a step that would divide by zero or by a non-finite number (`p^H A p`,
-  `r^H z`) or once the residual is not finite, BiCGStab, GMRES and MINRES
-  likewise, with the last iterate, a warning and `SolveInfo.breakdown`. A
-  callable preconditioner of CG must keep `r^H z > 0` and `p^H A p > 0` (a map
-  or a matrix that is not positive definite stops it). `b = 0` gives `x = 0`
-  without iterating (PCG returned NaN for `atol=0`; BiCGStab warned twice).
+  `r^H z`) or once the residual is not finite, BiCGStab, GMRES (at the first
+  vector `A M v` that is not finite) and MINRES likewise, with the last
+  iterate, a warning and `SolveInfo.breakdown`. A callable preconditioner of CG
+  must keep `r^H z > 0` and `p^H A p > 0` (a map or a matrix that is not
+  positive definite stops it). MINRES stops when `r^H z = 0` for `r != 0` (it
+  reported convergence, at `x = 0` when it was the first residual) and warns
+  when it stops on its estimate of `cond(A)` (it stopped without a warning).
+  `b = 0` gives `x = 0` without iterating, whatever `x0` (PCG returned NaN for
+  `atol=0`; BiCGStab warned twice). BiCGStab returns an initial iterate whose
+  residual is below the tolerance as it is (it took a step, or reported a
+  breakdown for a zero residual), and PCG counts an exact solve on its last
+  step as converged when `atol = rtol = 0`.
+- `solve` and `spsolve` raise `ValueError` for a batched `SparseTensor` (more
+  than one matrix), pointing to `SparseTensor.solve`; it was an
+  `AssertionError` on the dimension of the values.
 - `SolveInfo.converged` of SciPy's Krylov methods is their own verdict (they
   stop at SciPy's default relative tolerance, `1e-5`); it compared the final
   residual with `1e-6 * ||b||` and could report a converged solve as not
@@ -76,6 +88,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Second derivatives** (the gradients differentiated again,
+  `create_graph=True`). The backward pass of the PyTorch backend and of PyAMG
+  solves the adjoint system with its own differentiable solve, so the second
+  derivatives come from the adjoint method as well and are right for every
+  method and preconditioner. The PyTorch backend's were taken through the
+  iterations: right for BiCGStab and MINRES, an internal `RuntimeError` for CG
+  (and for GMRES with respect to the matrix values); PyAMG's left out the terms
+  through the matrix values (30-60 % off). The SciPy backend, whose adjoint
+  solve runs outside the graph, raises `RuntimeError` instead of second
+  derivatives without the terms through that solve (50-100 % off).
 - `spsolve(..., backend="pyamg")` with a `[n, K]` right-hand side (it raised).
 - The PyTorch backend no longer warns that float64 is recommended for a
   complex128 matrix.

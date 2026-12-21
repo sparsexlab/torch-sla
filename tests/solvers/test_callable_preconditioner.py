@@ -17,7 +17,11 @@ pass. These tests check
   right-hand side is normalised, so the adjoint iteration does not change);
 * that a map or a matrix that is not positive definite, a map that returns NaN
   and a zero right-hand side give a clear report instead of NaN, and that an
-  adjoint solve that does not converge warns.
+  adjoint solve that does not converge warns;
+* that an x0 that solves the system is returned without an iteration, and the
+  stops of MINRES, GMRES and CG at their edges (a map that is singular or turns
+  so, the condition estimate, the first vector that is not finite, an exact
+  solve on the last step with a zero tolerance).
 """
 
 import re
@@ -37,6 +41,14 @@ SCALES = (1e-6, 1e-3, 1.0, 1e3, 1e6)
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 needs_pyamg = pytest.mark.skipif(not is_pyamg_available(), reason="pyamg not installed")
+
+# torch's notices about its sparse support come once per process, with the
+# first sparse CSR tensor: out of the way here, so that a test that turns
+# warnings into errors does not depend on which test ran first.
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    torch.sparse_coo_tensor(torch.zeros(2, 1, dtype=torch.long), torch.ones(1),
+                            (1, 1)).to_sparse_csr()
 
 
 # ---------------------------------------------------------------------- #
@@ -567,16 +579,153 @@ def test_breakdown_that_leaves_the_residual_as_it_was():
 
 @pytest.mark.parametrize("method", ["cg", "minres", "bicgstab", "gmres"])
 @pytest.mark.parametrize("callable_", [False, True])
-def test_zero_right_hand_side(method, callable_):
+@pytest.mark.parametrize("x0", [False, True])
+def test_zero_right_hand_side(method, callable_, x0):
+    """x = 0 at once, whatever x0 (GMRES iterated from a non-zero x0)."""
     A = _diffusion()
     b = torch.zeros(A.shape[0], dtype=torch.float64)
     pc = SymmetricGaussSeidel(A) if callable_ else "jacobi"
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         x, info = solve(SparseTensor(*_torch_coo(A)), b, backend="pytorch", method=method,
-                        preconditioner=pc, atol=0.0, return_info=True)
+                        preconditioner=pc, atol=0.0, return_info=True,
+                        x0=_rhs(A.shape[0]) if x0 else None)
     assert torch.equal(x, torch.zeros_like(b))
     assert info.converged and info.iter_count == 0
+
+
+def _integer_tridiagonal(n=40):
+    """tridiag(-1, 4, -1): with an integer x, b = A x is exact."""
+    i = torch.arange(n)
+    val = torch.cat([torch.full((n,), 4.0), torch.full((2 * n - 2,), -1.0)]).double()
+    return SparseTensor(val, torch.cat([i, i[:-1], i[1:]]), torch.cat([i, i[1:], i[:-1]]), (n, n))
+
+
+@pytest.mark.parametrize("method", ["cg", "minres", "bicgstab", "gmres"])
+@pytest.mark.parametrize("callable_", [False, True])
+@pytest.mark.parametrize("exact", [True, False])
+def test_initial_guess_that_solves_the_system(method, callable_, exact):
+    """An x0 with a zero residual -- or, except for MINRES, whose stopping
+    tests need a step, one below the tolerance -- is returned as it is, without
+    an iteration (BiCGStab reported a breakdown, rho = r0^H r = 0)."""
+    if method == "minres" and not exact:
+        pytest.skip("MINRES's stopping tests are made after a step")
+    A = _integer_tridiagonal()
+    n = A.shape[0]
+    x_true = (torch.arange(n) % 7 - 3).double()
+    b = A @ x_true
+    assert torch.equal(b - A @ x_true, torch.zeros(n, dtype=torch.float64))
+    x0 = x_true if exact else x_true + 1e-12 * torch.cos(torch.arange(n, dtype=torch.float64))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        x, info = solve(A, b, backend="pytorch", method=method, x0=x0, rtol=1e-8,
+                        preconditioner=(lambda r: r / 4.0) if callable_ else "jacobi",
+                        return_info=True)
+    assert info.converged and info.breakdown is None and info.iter_count == 0
+    assert torch.equal(x, x0)
+
+
+@pytest.mark.parametrize("name", ["zero", "singular"])
+def test_minres_preconditioner_that_is_not_positive_definite(name):
+    """r^H z = 0 for the initial residual r != 0 -- a map that returns zeros, or
+    a singular positive semidefinite one that annihilates r: a breakdown with a
+    warning (it reported convergence at x0 = 0)."""
+    A = _diffusion()
+    n = A.shape[0]
+    b = _rhs(n)
+    if name == "zero":
+        M = torch.zeros_like
+    else:
+        e = torch.zeros(n, dtype=torch.float64)
+        e[0] = 1.0
+        b[0] = 0.0                                  # e^H b = 0
+        M = lambda r: e * torch.vdot(e, r)          # noqa: E731 (projection on e)
+    x, info, _ = _solve_report(SparseTensor(*_torch_coo(A)), b, backend="pytorch",
+                               method="minres", preconditioner=M)
+    assert not info.converged and info.iter_count == 0
+    assert "the initial residual" in info.breakdown
+    assert "preconditioner is not positive definite" in info.breakdown
+    assert torch.equal(x, torch.zeros_like(b))
+    assert info.residual == pytest.approx(float(b.norm()))
+
+
+def test_minres_preconditioner_that_turns_singular():
+    """The map returns zeros from its fourth call on (r^H z = 0 in iteration
+    3): MINRES stops with the iterate of two steps, instead of reporting
+    convergence."""
+    A = SparseTensor(*_torch_coo(_diffusion()))
+    b = _rhs(A.shape[0])
+    calls = []
+
+    def M(r):
+        calls.append(1)
+        return r.clone() if len(calls) < 4 else torch.zeros_like(r)
+
+    x, info, _ = _solve_report(A, b, backend="pytorch", method="minres", preconditioner=M)
+    assert not info.converged and info.iter_count == 2
+    assert "in iteration 3" in info.breakdown and "not positive definite" in info.breakdown
+    with pytest.warns(UserWarning, match="did not converge in 2 iterations"):
+        x2 = solve(A, b, backend="pytorch", method="minres", preconditioner=lambda r: r,
+                   maxiter=2)
+    torch.testing.assert_close(x, x2, rtol=0, atol=0)
+
+
+def test_minres_end_of_the_lanczos_process_is_not_a_breakdown():
+    """r^H z = 0 because r = 0 (an invariant Krylov space: here after one step
+    of a 1 x 1 system) is the exact solution, not a breakdown."""
+    A = SparseTensor(torch.tensor([2.0], dtype=torch.float64), torch.tensor([0]),
+                     torch.tensor([0]), (1, 1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        x, info = solve(A, torch.tensor([3.0], dtype=torch.float64), backend="pytorch",
+                        method="minres", preconditioner=lambda r: r, return_info=True)
+    assert info.converged and info.breakdown is None and x.item() == 1.5
+
+
+def test_minres_warns_when_it_stops_on_the_condition_estimate():
+    """MINRES stops when its estimate of cond(A) exceeds 0.1 / eps: not
+    converged, with a breakdown and (now) a warning."""
+    ev = torch.tensor([4e-15, -2e-17, 0.9, 6e-18], dtype=torch.float64)
+    i = torch.arange(4)
+    x, info, _ = _solve_report(SparseTensor(ev, i, i, (4, 4)),
+                               torch.tensor([-0.075, 0.74, 0.87, -2.27], dtype=torch.float64),
+                               backend="pytorch", method="minres", preconditioner=None,
+                               rtol=0.0, atol=0.0)
+    assert not info.converged and info.iter_count == 2
+    assert info.breakdown == "the estimate of cond(A) exceeds 0.1 / eps"
+
+
+def test_gmres_stops_at_the_first_vector_that_is_not_finite():
+    """A map that returns NaN stops GMRES in its first step (it ran the 30
+    steps of the cycle)."""
+    A = _diffusion()
+    b = _rhs(A.shape[0])
+    calls = []
+
+    def M(r):
+        calls.append(1)
+        return r * float("nan")
+
+    x, info, _ = _solve_report(SparseTensor(*_torch_coo(A)), b, backend="pytorch",
+                               method="gmres", preconditioner=M)
+    assert len(calls) == 1 and info.iter_count == 1 and not info.converged
+    assert "A M v is not finite in iteration 1" in info.breakdown
+    assert torch.equal(x, torch.zeros_like(b))
+
+
+@pytest.mark.parametrize("preconditioner", ["none", "jacobi", "callable"])
+def test_cg_exact_on_the_last_iteration_with_zero_tolerance(preconditioner):
+    """atol = rtol = 0 and a residual of exactly 0 after the last allowed step:
+    converged (it was reported as not converged, with a warning)."""
+    A = SparseTensor(torch.tensor([2.0], dtype=torch.float64), torch.tensor([0]),
+                     torch.tensor([0]), (1, 1))
+    pc = (lambda r: r) if preconditioner == "callable" else preconditioner
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        x, info = solve(A, torch.tensor([3.0], dtype=torch.float64), backend="pytorch",
+                        method="cg", preconditioner=pc, rtol=0.0, atol=0.0, maxiter=1,
+                        return_info=True)
+    assert info.converged and info.iter_count == 1 and x.item() == 1.5
 
 
 def test_adjoint_that_does_not_converge_warns():
@@ -630,6 +779,17 @@ def test_unsupported_combinations_raise(kwargs, error, match):
     A = SparseTensor(*_torch_coo(_diffusion()))
     with pytest.raises(error, match=match):
         solve(A, _rhs(A.shape[0]), preconditioner=lambda r: r, **kwargs)
+
+
+@pytest.mark.parametrize("preconditioner", [None, "jacobi", "callable"])
+def test_batched_matrix_raises_a_clear_error(preconditioner):
+    """solve takes one matrix: a batched SparseTensor raises ValueError (an
+    AssertionError on val's dimension before), with or without a callable."""
+    val, row, col, shape = _torch_coo(_diffusion())
+    A = SparseTensor(torch.stack([val, 2 * val]), row, col, (2,) + tuple(shape))
+    pc = (lambda r: r) if preconditioner == "callable" else preconditioner
+    with pytest.raises(ValueError, match="one matrix.*A.solve"):
+        solve(A, torch.ones(2, shape[0], dtype=torch.float64), method="cg", preconditioner=pc)
 
 
 @pytest.mark.parametrize("bad,error", [
