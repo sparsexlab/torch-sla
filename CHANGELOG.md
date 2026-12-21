@@ -23,12 +23,30 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `RuntimeError` in `vi_solve`, a warning and the last iterate elsewhere).
 - `vi_solve`'s info dict has `line_search_max_iter_hits`, the number of Newton
   iterations whose bisection ran out of `max_iter`.
+- **`torch_sla.galerkin_product(A, P, R=None, *, max_products=None)`**: the
+  Galerkin product `P^H A P` (`P^T A P` for a real `P`), or `R A P`, of
+  `SparseTensor`s with bounded memory -- the coarse matrix of a multigrid
+  method or the matrix of an auxiliary-space preconditioner (the use case of
+  TensorMesh PR #136). On a GPU, torch's sparse-sparse product (cuSPARSE's
+  SpGEMM) holds all its intermediate products at once, about 32 bytes each in
+  double precision; `galerkin_product` takes the rows of `P^H` in blocks of at
+  most `2**26` intermediate products (about 2 GiB), fewer if half the free
+  memory holds fewer, counted from the row lengths, and splits a block that
+  runs out of memory all the same (CUDA out of memory, or cuSPARSE's
+  `INSUFFICIENT_RESOURCES`) in two. On the CPU the
+  product is taken at once. The entries are those of `P.H() @ (A @ P)` up to
+  round-off, sorted and without duplicates; the result is not symmetrised.
+  Differentiable with respect to the values of `A`, `P` and `R`.
 
 ### Changed
 
 - `line_search` of the Newton solvers is validated: anything but a `bool`,
   `"backtracking"` or `"bisection"` raises `ValueError` (integers such as `1`
   used to be taken as truthy).
+- `SparseTensor @ SparseTensor` no longer sorts (coalesces) an operand whose
+  entries are sorted by row and column already, without duplicates -- the
+  result of a product, or a matrix that comes from CSR -- which one pass over
+  its indices tells. The results and gradients are bitwise the same.
 
 ## [0.4.2] - 2026-12-02
 

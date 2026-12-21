@@ -76,6 +76,16 @@ Partition
 
 ----
 
+稀疏乘积
+--------
+
+galerkin_product
+~~~~~~~~~~~~~~~~
+
+.. autofunction:: torch_sla.galerkin_product
+
+----
+
 线性求解函数
 ------------
 

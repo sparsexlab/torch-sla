@@ -92,6 +92,7 @@ from .sparse_tensor import (
     SparseTensor,
     SparseTensorList,
     LUFactorization,
+    galerkin_product,
     auto_select_method,
     estimate_direct_solver_memory,
     get_available_gpu_memory,
@@ -182,6 +183,7 @@ __all__ = [
     "SparseTensorList",
     "LUFactorization",
     "SparseFactorization",
+    "galerkin_product",
     # cuDSS plan cache and errors
     "CUDSS_CACHE",
     "CudssError",
