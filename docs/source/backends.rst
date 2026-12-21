@@ -620,8 +620,9 @@ PyAMG's setup seeds NumPy's global random state (``seed=0``) and restores
 it after, so the same matrix and options give the same hierarchy whatever
 the caller's random state; ``seed=None`` draws from the caller's random
 sequence instead. AmgX sets up on the GPU of the matrix, one GPU per
-process: AmgX 2.5 cannot set up a solver on a second GPU of the same
-process.
+process: AmgX 2.5 fails to set up a solver on a second GPU of the same
+process, with an illegal memory access from which the process does not
+recover. Run one process per GPU.
 
 ----
 
