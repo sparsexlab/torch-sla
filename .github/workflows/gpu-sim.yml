@@ -1,0 +1,120 @@
+name: CUDA tests (simulated H100)
+
+# An extra check, separate from CI (ci.yml) and not a required one. The hosted
+# runners have no GPU, so the tests that run on a CUDA device skip there. This
+# workflow runs them with the CUDA build of PyTorch on a simulated NVIDIA H100
+# from PantheonSim (https://github.com/pantheongpu/pantheonsim). It checks that
+# the CUDA code paths work, not how fast they are, and it has neither cuDSS nor
+# AmgX, so the tests that need them skip here as on the CPU. A simulator does
+# not reproduce hardware-specific behavior or timing: this complements testing
+# on a real GPU and does not replace it.
+#
+# It runs the tests that carry the `cuda` marker (see tests/conftest.py); CI
+# runs all the others on the CPU. A run takes about 3 minutes, most of it
+# installing the CUDA toolkit and PyTorch; the tests take about 10 seconds.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "torch_sla/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - ".github/workflows/gpu-sim.yml"
+  push:
+    branches: [main]
+    paths:
+      - "torch_sla/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - ".github/workflows/gpu-sim.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: tests (CUDA 13.0, simulated H100)
+    runs-on: ubuntu-24.04
+    # A run takes 3 to 4 minutes; one that has to build the simulator from
+    # source (see below) about 12.
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No pip cache: the CUDA build of PyTorch and its libraries are 3 GB,
+      # which download in about a minute, and the run time should not depend
+      # on a cache hit.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The runner image lists packages.microsoft.com among its apt sources.
+      # Nothing in this job comes from there, and it has answered the
+      # simulator setup's `apt-get update` with 403, which failed the job
+      # before any test ran.
+      - name: Remove the Microsoft apt repository
+        timeout-minutes: 1
+        run: |
+          if grep -rqE 'packages\.microsoft\.com' /etc/apt/sources.list.d/; then
+            grep -rlZE 'packages\.microsoft\.com' /etc/apt/sources.list.d/ | xargs -0 sudo rm -fv --
+          else
+            echo "no apt source names packages.microsoft.com"
+          fi
+
+      # The simulator's own action at a release tag: the release carries the
+      # simulator prebuilt for ubuntu-24.04 with CUDA 13.0, which the action
+      # downloads and checks (sha256 and build provenance) instead of building
+      # it; the step takes 1.5 to 2.5 minutes, mostly installing the toolkit
+      # from NVIDIA's repository. If the prebuilt simulator cannot be used, the
+      # action builds it from source (about 9 minutes with `build-tests: false`,
+      # which leaves out the simulator's own test programs) and caches it.
+      - name: Set up the simulated GPU and CUDA toolkit
+        timeout-minutes: 15
+        uses: pantheongpu/pantheonsim@4a6a9e506e3beceee2a76166680a41e812589184 # v0.2.3
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+          build-tests: "false"
+
+      # pyamg: the PyAMG hierarchy runs its V-cycle on the GPU
+      # (tests/backends/test_pyamg_backend.py). pytest-timeout: a test that
+      # hangs fails by name instead of using up the job.
+      - name: Install torch-sla with the CUDA build of PyTorch
+        timeout-minutes: 8
+        env:
+          PIP_NO_CACHE_DIR: "1"
+          PIP_PROGRESS_BAR: "off"
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cu130
+          pip install -e ".[test,pyamg]" pytest-timeout
+
+      # --preload makes the simulator's CUDA libraries win over the ones inside
+      # the PyTorch wheel. Without a usable device every test below would skip
+      # and the job would pass, so this fails first.
+      - name: Check the simulated device
+        timeout-minutes: 2
+        run: |
+          vgpu run --preload python -c "
+          import torch
+          assert torch.cuda.is_available(), 'torch.cuda.is_available() is False'
+          print(torch.__version__, 'CUDA', torch.version.cuda, torch.cuda.get_device_name(0))
+          "
+
+      # The slowest test takes about 1.3 s on the simulated GPU. --timeout
+      # stops a test after 60 s and prints the stacks; the thread method
+      # works even when the test hangs inside the simulator, but ends the run.
+      - name: Run the CUDA tests on the simulated GPU
+        timeout-minutes: 10
+        run: >-
+          vgpu run --preload python -m pytest tests -m cuda --strict-markers
+          -rfEs --durations=20 --timeout=60 --timeout-method=thread
