@@ -405,7 +405,7 @@ def test_large_singular_coarsest_level_falls_back_to_the_pseudo_inverse(monkeypa
     a Neumann Laplacian keep the constants in the kernel): the dense
     pseudo-inverse after all, with a warning."""
     monkeypatch.setattr(pyamg_backend, "DENSE_COARSE_MAX", 8)
-    with pytest.warns(UserWarning, match="pseudo-inverse"):
+    with pytest.warns(UserWarning, match="singular or nearly so"):
         H = two_level(neumann(16))
     assert H.levels[-1].A_dense_inv is not None
     B = full_basis(H, 256)
@@ -468,6 +468,50 @@ def test_indefinite_coarsest_level_is_inverted_with_a_warning():
     assert float(torch.linalg.eigvalsh(Ac)[0]) < 0
     assert torch.allclose(H.levels[-1].A_dense_inv @ Ac, torch.eye(Ac.shape[0], dtype=DT),
                           rtol=0, atol=1e-12)
+
+
+def islands(n, t):
+    """Aggregates of the ``n x n`` grid of :func:`jump`: the islands of the
+    large coefficient in the left half one aggregate each, those in the right
+    half ``t x t`` tiles, the rest one aggregate per checkerboard block."""
+    b = n // 4
+    i, j = np.indices((n, n))
+    split = (((i // b) + (j // b)) % 2 == 1) & (j >= n // 2)
+    agg = np.where(split, (i // t) * (n // t) + j // t + 16, (i // b) * 4 + j // b)
+    return np.unique(agg.ravel(), return_inverse=True)[1]
+
+
+GENUINE = {"two-level": lambda A: two_level(A, aggregates=islands(24, 2)),
+           "pyamg": pytest.param(hierarchy, marks=needs_pyamg)}
+
+
+@pytest.mark.parametrize("neumann", [False, True], ids=["dirichlet", "neumann"])
+@pytest.mark.parametrize("build", list(GENUINE.values()), ids=list(GENUINE))
+def test_small_genuine_eigenvalues_of_the_coarsest_level_are_kept(build, neumann):
+    """A coefficient of 10^8 on a checkerboard. Where an island of it is one
+    coarse unknown, the Galerkin product cancels its entries of 10^8 into
+    entries of order 1, and the round-off bound of the whole scaled coarsest
+    matrix is large (5e-6 on the two levels); where an island has several
+    coarse unknowns, its modes have scaled eigenvalues of 1e-9 to 1e-8,
+    genuine and far above the round-off of their own eigenvectors (about
+    1e-13). Judged by the bound, they were dropped (two levels: one with
+    Dirichlet conditions, three besides the kernel with pure Neumann ones;
+    PyAMG's hierarchy of the Neumann problem: seven), and the spectrum of
+    ``B A`` reached down to 1e-9. Every eigenvalue is judged by the round-off
+    of its own eigenvector: only the round-off kernel (scaled eigenvalues of
+    1e-16) is dropped."""
+    A = jump(24, 1e8, neumann=neumann)
+    H = build(A)
+    Ac, G = H.levels[-1].A.to_dense(), H.levels[-1].A_dense_inv
+    r = torch.diagonal(Ac).abs().sqrt()
+    w = torch.linalg.eigvalsh(Ac / r[:, None] / r[None, :])
+    kept = r[:, None] * (G @ Ac) / r[None, :]        # S^+ S, the projection on what is kept
+    assert round(float(torch.trace(kept))) == int((w.abs() > 1e-12).sum())
+    assert int((w.abs() < 1e-7).sum()) > int((w.abs() < 1e-12).sum())  # small genuine ones
+    B = full_basis(H, A.shape[0])
+    ev = spectrum_on_range(A, B) if neumann else spectrum_of_BA(A, B)
+    # (1 to the round-off of this spectrum, through a factor of entries 10^4)
+    assert float(ev.min()) > 1e-3 and float(ev.max()) <= 1 + 1e-5
 
 
 @needs_pyamg
