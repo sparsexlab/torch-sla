@@ -28,7 +28,7 @@
 ## Features
 
 - **Differentiable**: gradients flow through solves, factorizations, and eigensolves via `torch.autograd`
-- **Six verified backends**: `pytorch` native Krylov (CPU/CUDA/ROCm), `scipy` (CPU), `cudss` (NVIDIA CUDA), `strumpack` direct (CPU/CUDA/ROCm), `pyamg` (CPU), `amgx` (NVIDIA CUDA) — each checked to ‖Ax−b‖/‖b‖ at or near machine precision
+- **Seven verified backends**: `pytorch` native Krylov (CPU/CUDA/ROCm), `scipy` (CPU), `cudss` (NVIDIA CUDA), `strumpack` direct (CPU/CUDA/ROCm), `pyamg` (CPU), `amgx` (NVIDIA CUDA), `pardiso` Cholesky (CPU, Intel oneMKL) — each checked to ‖Ax−b‖/‖b‖ at or near machine precision
 - **Batched operations**: batched sparse tensors `[..., M, N, ...]`
 - **Property detection**: auto-detect symmetry and positive definiteness
 - **Solver auto-selection**: picks a backend and method from the device, dtype, and problem size
@@ -47,6 +47,9 @@ pip install torch-sla[cudss]   # + cuDSS (fastest direct solver on NVIDIA)
 
 # CPU AMG
 pip install torch-sla[pyamg]   # + PyAMG (CPU AMG setup + on-device V-cycle)
+
+# CPU sparse Cholesky for SPD / HPD systems (Linux x86_64, Windows)
+pip install torch-sla[pardiso] # + Intel oneMKL PARDISO (backend="pardiso")
 
 # NOTE: STRUMPACK (direct, CPU/CUDA/ROCm) and AmgX (NVIDIA GPU) are NOT pip
 # extras — they are prebuilt wheels on GitHub Releases (see next section).
@@ -163,7 +166,7 @@ Based on benchmarks on 2D Poisson equations (tested up to **400M DOF** multi-GPU
 
 ### Available Backends
 
-All 6 backends are verified correct — each is checked against a reference
+All 7 backends are verified correct — each is checked against a reference
 solution with relative residual ‖Ax−b‖/‖b‖ at/near machine precision
 (measured `strumpack` ≈ 3e-13, `amgx` ≈ 5.6e-13).
 
@@ -175,6 +178,7 @@ solution with relative residual ‖Ax−b‖/‖b‖ at/near machine precision
 | `strumpack` | CPU/CUDA/ROCm | STRUMPACK multifrontal direct (LU) via torch-strumpack | **Portable direct solver, incl. AMD ROCm** |
 | `pyamg` | CPU/CUDA/ROCm | PyAMG (Ruge-Stuben / smoothed-aggregation AMG) | CPU AMG setup + on-device V-cycle |
 | `amgx` | CUDA | NVIDIA AmgX (AMG, PCG, PBiCGStab, FGMRES) via torch-amgx | NVIDIA GPU AMG/Krylov (incl. Blackwell sm_120) |
+| `pardiso` | CPU | Intel oneMKL PARDISO supernodal Cholesky (needs `mkl`; never chosen automatically) | **SPD / HPD systems on the CPU** |
 
 > The two native compiled backends — `strumpack` (torch-strumpack) and
 > `amgx` (torch-amgx) — ship as **prebuilt wheels on GitHub Releases**, not
@@ -185,7 +189,7 @@ solution with relative residual ‖Ax−b‖/‖b‖ at/near machine precision
 | Method | Backends | Best For | Precision |
 |--------|----------|----------|-----------|
 | `lu` | scipy, strumpack, cudss | General matrices (direct) | Machine precision |
-| `cholesky` | cudss | **SPD matrices (fastest)** | Machine precision |
+| `cholesky` | cudss, pardiso | **SPD matrices (fastest)** | Machine precision |
 | `ldlt` | cudss | Symmetric matrices | Machine precision |
 | `umfpack` | scipy | General matrices (requires scikit-umfpack) | Machine precision |
 | `cg` | scipy, pytorch, amgx (PCG) | SPD matrices (iterative) | ~1e-6 to 1e-7 |
@@ -578,7 +582,7 @@ torchrun --standalone --nproc_per_node=4 examples/distributed/distributed_solve.
 - `get_backend_methods(backend)` - List methods for a backend
 - `get_default_method(backend)` - Default method for a backend
 - `select_backend(device, n, dtype)` - Auto-select backend
-- Availability checks: `is_scipy_available()`, `is_pytorch_available()`, `is_cudss_available()`, `is_pyamg_available()`, `is_amgx_available()`, `is_strumpack_available()`
+- Availability checks: `is_scipy_available()`, `is_pytorch_available()`, `is_cudss_available()`, `is_pyamg_available()`, `is_amgx_available()`, `is_strumpack_available()`, `is_pardiso_available()`
 
 ## Performance Tips
 
@@ -607,6 +611,7 @@ torchrun --standalone --nproc_per_node=4 examples/distributed/distributed_solve.
 - torch-amgx (optional, NVIDIA AmgX backend — GitHub Releases wheel)
 - torch-strumpack (optional, STRUMPACK direct backend — GitHub Releases wheel)
 - pyamg (optional, for PyAMG backend)
+- mkl (optional, Intel oneMKL for the PARDISO Cholesky backend)
 
 ## Performance Tips
 

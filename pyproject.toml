@@ -84,6 +84,11 @@ pyamg = [
 strumpack = [
     "torch-strumpack",
 ]
+# Intel oneMKL PARDISO sparse Cholesky (CPU; Intel publishes mkl wheels for
+# Linux x86_64 and Windows only -- elsewhere this extra installs nothing)
+pardiso = [
+    "mkl; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+]
 # All PyPI-installable runtime backends (cuDSS + PyAMG). Does NOT include
 # dev/docs, nor the native amgx / strumpack backends -- those ship as
 # ABI-specific prebuilt wheels from GitHub Releases (see their extras).

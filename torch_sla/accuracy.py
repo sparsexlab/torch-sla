@@ -67,18 +67,18 @@ class SolveAccuracyWarning(UserWarning):
 
 
 class SolverFallbackWarning(UserWarning):
-    """A cuDSS solve failed (its residual check, or with a
-    :class:`~torch_sla.CudssError`) and was redone by SciPy's SuperLU on the CPU
-    (``on_failure="fallback"``).
+    """A cuDSS or PARDISO solve failed (its residual check, or with a
+    :class:`~torch_sla.CudssError` / :class:`~torch_sla.PardisoError`) and was
+    redone by SciPy's SuperLU on the CPU (``on_failure="fallback"``).
 
     Attributes
     ----------
     relative_residual : float
-        The failed check's ``max_j rho_j`` (NaN when a ``CudssError`` caused the fallback).
+        The failed check's ``max_j rho_j`` (NaN when an error caused the fallback).
     tolerance : float
         ``check_residual`` (NaN when no check was requested).
     error : Exception or None
-        The ``CudssError`` that caused the fallback, if one did.
+        The ``CudssError`` / ``PardisoError`` that caused the fallback, if one did.
     """
 
     def __init__(self, message="", relative_residual=float("nan"), tolerance=float("nan"),
@@ -234,11 +234,12 @@ def warn_accuracy(relative_residual, tolerance, backend, stacklevel=3):
                   stacklevel=stacklevel)
 
 
-def warn_fallback(relative_residual=float("nan"), tolerance=float("nan"), error=None, stacklevel=3):
+def warn_fallback(relative_residual=float("nan"), tolerance=float("nan"), error=None, stacklevel=3,
+                  solver="cuDSS"):
     if error is not None:
-        reason = f"cuDSS raised {type(error).__name__}: {error}"
+        reason = f"{solver} raised {type(error).__name__}: {error}"
     else:
-        reason = f"the cuDSS solve failed its residual check: {_numbers(relative_residual, tolerance)}"
+        reason = f"the {solver} solve failed its residual check: {_numbers(relative_residual, tolerance)}"
     warnings.warn(SolverFallbackWarning(f"{reason}; solved again by SciPy's SuperLU on the CPU",
                                         relative_residual, tolerance, error),
                   stacklevel=stacklevel)

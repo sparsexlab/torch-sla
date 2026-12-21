@@ -82,10 +82,20 @@ dtype、问题规模以及已安装的可选依赖来选择。
      - --
      - --
      - ✔
+   * - ``pardiso``
+     - ✔
+     - --
+     - --
+     - Cholesky(超节点;仅 SPD / HPD)
+     - --
+     - ✔ (HPD)
+     - --
+     - --
+     - ✔
 
 .. note::
 
-   **全部六个后端均经过正确性验证。** 每个后端都对照参考解做了校验,相对残差
+   **全部七个后端均经过正确性验证。** 每个后端都对照参考解做了校验,相对残差
    ‖Ax − b‖ / ‖b‖ 达到或接近机器精度。两条 GPU 直接法路径稳稳落在该范围内 ——
    在验证矩阵上实测 ``strumpack`` ≈ ``3e-13``、``amgx`` ≈ ``5.6e-13``。
 
@@ -120,6 +130,123 @@ MSVC 编译的 PyTorch(纯净环境下求解的相对残差约 1.7e-16);经 CI �
     # 从下面这里获取匹配的 wheel
     #   https://github.com/sparsexlab/torch-strumpack/releases
     pip install --no-deps <release-url>/torch_strumpack-...-linux_x86_64.whl
+
+----
+
+.. _pardiso-backend-zh:
+
+PARDISO 后端
+------------
+
+``backend="pardiso"`` 用 Intel oneMKL PARDISO 的超节点 Cholesky 分解,在嵌套剖分
+排序(METIS)之后把 CPU 上的**对称(实数)或 Hermite(复数)正定**矩阵分解为
+``A = L L^H``,再用分解因子求解。它是可选后端,``backend="auto"`` 从不选择它:
+
+* **安装**:``pip install torch-sla[pardiso]``\ (或 ``pip install mkl``)。
+  torch-sla 通过 ``ctypes`` 调用 MKL 的 ``pardiso_64`` C 接口,无需编译,因此
+  在 Intel 发布 ``mkl`` wheel 的任何 Python 与 PyTorch 版本上都能用(Linux
+  x86_64 与 Windows;Apple Silicon 的 macOS 没有),也可以使用库搜索路径上
+  conda / oneAPI 提供的 MKL。没有 MKL 时 ``torch_sla.is_pardiso_available()``
+  为 ``False``,请求该后端会抛出 ``RuntimeError`` 并说明需要安装什么。
+* **用法**:``A.solve(b, backend="pardiso")``、``spsolve(..., backend="pardiso")``,
+  或用 ``A.factorize(backend="pardiso")`` 保留分解因子供多次求解。
+  ``matrix_type`` 可为 ``"auto"``、``"spd"`` 或 ``"hpd"``;其他类型抛出
+  ``ValueError``。
+* **检查**:PARDISO 只读取一个三角,因此先检查矩阵在舍入误差范围内是否对称 /
+  Hermite(``|a_ij - conj(a_ji)| <= 1e4 eps max |a|``),否则 ``ValueError``
+  —— 例如只在行上施加的 Dirichlet 条件会被发现。非正定矩阵会在分解时失败
+  (出现非正主元):抛出 ``error == -4`` 的 :class:`~torch_sla.PardisoError`;
+  若 ``on_failure="fallback"``,则给出 :class:`~torch_sla.SolverFallbackWarning`
+  并改用 SuperLU 求解。
+* **复用与梯度**:一次分解服务于所有右端项、伴随求解(``A^H = A``)以及反向
+  传播;:meth:`~torch_sla.SparseFactorization.refactor` 只重做数值分解。对矩阵
+  值的梯度与 cuDSS 对称类型的约定相同,针对每个存储的元素:对保持矩阵对称 /
+  Hermite 的扰动是精确的。
+* **精度**:float64 / complex128;float32 / complex64 以单精度分解。
+* **线程**:使用 MKL 的 OpenMP 线程,默认每个可用核心一个;在首次调用前设置
+  ``MKL_NUM_THREADS``\ (或 ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``)
+  即可修改。
+* **许可证**:绑定是 torch-sla 自己的代码(Apache-2.0)。torch-sla 不附带 MKL;
+  ``pip install mkl`` 安装 Intel 的软件包:``mkl``、``tbb`` 与 ``tcmlib`` 采用
+  Intel Simplified Software License,``intel-openmp`` 与 ``intel-cmplr-lib-ur``
+  采用 Intel End User License Agreement for Developer Tools,``umf`` 采用带 LLVM
+  例外的 Apache-2.0。它们都不对调用该库的代码施加任何条款。
+
+**实测**\ (``benchmarks/solvers/benchmark_pardiso_cholesky.py``;AMD EPYC
+9654,16 核,float64,PyTorch 2.10,MKL 2026.3):方形 / 立方体网格上
+``-div grad u + u`` 的 ``Q_k`` 有限元矩阵。下表为分解(含分析)时间与其增加的
+峰值内存,对比 SciPy 的 SuperLU(``backend="scipy"``):
+
+.. list-table::
+   :header-rows: 1
+
+   * - 矩阵
+     - 行数
+     - SuperLU
+     - PARDISO,16 线程
+     - PARDISO,1 线程
+   * - 2-D,Q1
+     - 100 489
+     - 0.55 s,410 MiB
+     - 0.21 s,211 MiB
+     - 0.28 s,151 MiB
+   * - 2-D,Q2
+     - 100 489
+     - 1.07 s,582 MiB
+     - 0.33 s,225 MiB
+     - 0.38 s,204 MiB
+   * - 3-D,Q1
+     - 103 823
+     - 152 s,9.0 GiB
+     - 0.94 s,698 MiB
+     - 3.2 s,606 MiB
+   * - 3-D,Q2
+     - 103 823
+     - 220 s,9.9 GiB
+     - 1.5 s,897 MiB
+     - 4.1 s,831 MiB
+   * - 3-D,Q1
+     - 262 144
+     - 1 429 s,38.0 GiB
+     - 3.0 s,2.1 GiB
+     - 17.4 s,1.9 GiB
+   * - 2-D,Q1
+     - 1 000 000
+     - 13.7 s,4.8 GiB
+     - 2.9 s,2.0 GiB
+     - 3.9 s,1.5 GiB
+   * - 2-D,Q2
+     - 1 002 001
+     - 38.3 s,7.2 GiB
+     - 4.0 s,2.4 GiB
+     - 5.0 s,1.9 GiB
+   * - 3-D,Q1
+     - 1 000 000
+     - 24 min 后 ``MemoryError``
+     - 30 s,11.7 GiB
+     - 247 s,11.1 GiB
+
+在 1 000 000 行的 3-D 矩阵上,SuperLU 运行 24 分钟后以 ``MemoryError`` 终止,
+此时只用了可用 128 GiB 中的 31 GiB(SciPy 的 SuperLU 用 32 位整数计数其因子的
+非零元)。在 TensorMesh 的 Nédélec 与 Raviart-Thomas 单元的 curl-curl 与
+div-div(加质量项)矩阵上(216 372 到 319 560 行),PARDISO 的分解耗时
+2.2–4.7 s、内存 1.0–1.9 GiB;SuperLU 则需要 963 s 和 28 GiB(Nédélec,2 次)、
+402 s 和 15 GiB(Raviart-Thomas,2 次),而 Nédélec 1 次单元的矩阵 30 分钟内未
+完成。
+
+``spsolve`` 的反向传播中,PARDISO 直接用已有的因子求解(0.004–0.4 s),而
+SuperLU 需要重新分解,耗时与前向相同。梯度与 SuperLU 的结果在矩阵条件数允许
+的范围内一致(相对误差 2e-13 到 6e-10)。采用对称排序
+(``permc_spec="MMD_AT_PLUS_A"``)的 SuperLU 比默认排序快 1.8–8 倍,但在 2-D
+中仍比 PARDISO 慢 1.5–3.5 倍,在 3-D 中慢 19–71 倍,在 TensorMesh 的矩阵上慢
+25–240 倍。进程中的第一次分解还要
+加载 MKL 的计算内核:从网络文件系统加载时最多约 2.5 s。
+
+参考文献:O. Schenk and K. Gärtner, *Solving unsymmetric sparse systems of
+linear equations with PARDISO*, Future Generation Computer Systems 20(3),
+475-487, 2004;G. Karypis and V. Kumar, *A fast and high quality multilevel
+scheme for partitioning irregular graphs*, SIAM Journal on Scientific
+Computing 20(1), 359-392, 1998。
 
 ----
 
@@ -170,6 +297,13 @@ MSVC 编译的 PyTorch(纯净环境下求解的相对残差约 1.7e-16);经 CI �
        运行;V-cycle 通过 ``torch.sparse`` 分派,因此 cycle 本身会在矩阵
        所在的任意设备上运行。**跨平台 AMG**:macOS 得到 CPU AMG,
        CUDA 机器得到 GPU V-cycle。
+   * - ``pardiso``
+     - ✔ (x86_64)
+     - ✔
+     - --
+     - 经 ``ctypes`` 调用 Intel oneMKL PARDISO;需要 ``mkl``
+       (``pip install torch-sla[pardiso]``)。已在 Linux x86_64 上测试;
+       Windows 有 ``mkl`` wheel 但未测试。Intel 不为 Apple Silicon 提供 MKL。
 
 ----
 
@@ -184,6 +318,7 @@ MSVC 编译的 PyTorch(纯净环境下求解的相对残差约 1.7e-16);经 CI �
 * **CPU 张量,小 / 中规模**:优先 ``scipy`` LU。
 * **CPU 张量,大规模或重复求解**:``pytorch`` CG / BiCGStab 能让内存占用
   保持平稳。
+* ``pardiso`` 从不被自动选择:对 CPU 上的对称 / Hermite 正定矩阵请显式指定。
 
 当你需要精确控制时,随时用 ``backend="..."`` 覆盖(例如用 ``backend="cudss"``
 强制在 NVIDIA 上做直接 GPU 求解,或在没有 cuDSS 的 AMD ROCm 上用

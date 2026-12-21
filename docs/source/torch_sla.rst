@@ -285,6 +285,10 @@ Backend Availability Checks
 
 .. autofunction:: torch_sla.is_strumpack_available
 
+.. autofunction:: torch_sla.is_pardiso_available
+
+.. autoexception:: torch_sla.PardisoError
+
 cuDSS plan cache
 ~~~~~~~~~~~~~~~~
 
