@@ -663,7 +663,8 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
   ``A^H M = diag(e^{-2 i theta})`` 的特征值环绕原点:200 个未知数时伴随 GMRES 在
   5000 次迭代内不收敛。请检查 ``info.adjoint_converged`` (未收敛的伴随求解会发出
   警告)。
-- 迭代在 ``||r||_2 < max(atol, rtol ||b||_2)`` 时停止。使用 callable 的 CG 在
+- 迭代在 ``||r||_2 < max(atol, rtol ||b||_2)`` 时停止(MINRES 除外,它按自身相对
+  ``||A|| ||x||`` 的后向误差准则停止)。使用 callable 的 CG 在
   第一次发现映射或 ``A`` 不正定( ``r^H z <= 0`` 、 ``p^H A p <= 0`` )时也会停止,
   MINRES 在 ``r != 0`` 而 ``r^H z = 0`` 时停止,并且每种方法在某一步会产生 NaN 或
   无穷大时都会停止:返回最后一个迭代值, ``info.breakdown`` 说明原因并发出警告。在
@@ -671,7 +672,9 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
   会发出警告。
 
 ``SolveInfo.iter_count`` 和 ``converged`` 来自迭代方法的循环(PyTorch 后端、
-PyAMG、SciPy 的 Krylov 方法);反向传播运行之后, ``adjoint_*`` 字段来自伴随求解。
+PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,而
+``SolveInfo.residual`` 是所返回解的真实残差 ``||b - A x||_2``;反向传播运行之后,
+``adjoint_*`` 字段来自伴随求解。
 PyAMG 的 ``converged`` 还要求解在给定矩阵下满足容差,即每个右端项都有
 ``||b - A x||_2 < atol ||b||_2`` 。
 单个右端项的 CG 还在 ``info.residual_norms`` 中保存各次迭代的残差范数。

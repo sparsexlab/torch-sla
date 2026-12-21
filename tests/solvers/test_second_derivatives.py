@@ -201,8 +201,8 @@ def test_first_derivatives_unchanged_by_create_graph():
 
 
 # The solvers with second derivatives: every method of the PyTorch backend, and
-# PyAMG with a symmetric and a general matrix (its cycle warns: torch.sparse
-# beta warnings, and NumPy's for the complex matrices, whose diagonal is real).
+# PyAMG with a symmetric and a general matrix (Ruge-Stuben for real matrices,
+# smoothed aggregation for complex ones).
 SECOND_ORDER = [pytest.param(dict(backend="pytorch", method=m, **TIGHT), s, id=m)
                 for m, s in METHODS] + [
     pytest.param(dict(backend="pyamg", atol=1e-13, maxiter=500), s,
@@ -212,10 +212,13 @@ SECOND_ORDER = [pytest.param(dict(backend="pytorch", method=m, **TIGHT), s, id=m
 
 def _solver(kwargs, symmetric, inputs, dtype):
     """``solve`` with ``kwargs``. Complex systems of the PyTorch backend take a
-    callable map, as in ``test_second_derivatives_complex``; PyAMG builds a
-    fresh hierarchy for every solve, as in ``test_second_derivatives_pyamg``."""
+    callable map, as in ``test_second_derivatives_complex``; complex PyAMG uses
+    smoothed aggregation (Ruge-Stuben is real only), and PyAMG builds a fresh
+    hierarchy for every solve, as in ``test_second_derivatives_pyamg``."""
     if kwargs["backend"] == "pytorch" and dtype.is_complex:
         kwargs = dict(kwargs, preconditioner=_jacobi_like(symmetric, inputs))
+    elif kwargs["backend"] == "pyamg" and dtype.is_complex:
+        kwargs = dict(kwargs, method="smoothed_aggregation")
 
     def run(A, b):
         if kwargs["backend"] == "pyamg":

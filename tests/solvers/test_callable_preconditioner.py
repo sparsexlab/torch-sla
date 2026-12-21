@@ -36,7 +36,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 import torch
 
-from torch_sla import SolverConfig, SparseTensor, solve, spsolve
+from torch_sla import SolverConfig, SparseTensor, amg, solve, spsolve
 from torch_sla.backends import is_pyamg_available
 
 GRID = 16                  # 256 unknowns
@@ -858,17 +858,16 @@ def _dense(A):
     return torch.sparse_coo_tensor(torch.stack([row, col]), val, shape).to_dense()
 
 
-def _pyamg_with_backward(A, b):
+def _pyamg_with_backward(A, b, method="ruge_stuben"):
     """``(x, info, warnings about convergence)`` of a PyAMG solve and a
     backward pass through it."""
     val, row, col, shape = A
     val = val.clone().requires_grad_(True)
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
-        x, info = solve(SparseTensor(val, row, col, shape), b, backend="pyamg", atol=1e-10,
-                        maxiter=100, return_info=True)
+        x, info = solve(SparseTensor(val, row, col, shape), b, backend="pyamg",
+                        method=method, atol=1e-10, maxiter=100, return_info=True)
         (x.real if x.is_complex() else x).sum().backward()
-    # (a complex hierarchy's setup also warns, about its diagonal)
     messages = [str(w.message) for w in record]
     return x.detach(), info, [m for m in messages if re.search("tolerance|converge", m)]
 
@@ -886,25 +885,28 @@ def test_pyamg_converged_is_judged_with_the_given_matrix(complex_):
     from torch_sla.backends.pyamg_backend import pyamg_solve
     from torch_sla.solver_cache import SOLVER_CACHE
 
+    method = "smoothed_aggregation" if complex_ else "ruge_stuben"
+
     def cycles(A, b):            # the loop's own count, with the hierarchy the cache gives
-        return pyamg_solve(*A, b, tol=1e-10, maxiter=100, return_info=True)[1]["iter_count"]
+        return pyamg_solve(*A, b, tol=1e-10, maxiter=100, method=method,
+                           return_info=True)[1]["iter_count"]
 
     first, second = _two_matrices_with_one_hierarchy(complex_)
     b = torch.ones(40, dtype=first[0].dtype)
     SOLVER_CACHE.clear()
-    x, info, warned = _pyamg_with_backward(first, b)
+    x, info, warned = _pyamg_with_backward(first, b, method=method)
     assert _rel(x, torch.linalg.solve(_dense(first), b)) < 1e-12
     assert info.converged and info.adjoint_converged and warned == []
     assert info.iter_count == cycles(first, b) > 0
 
-    x, info, warned = _pyamg_with_backward(second, b)
+    x, info, warned = _pyamg_with_backward(second, b, method=method)
     assert _rel(x, torch.linalg.solve(_dense(second), b)) > 1e-3
     assert not info.converged and not info.adjoint_converged
     assert info.iter_count == cycles(second, b) > 0
     assert len(warned) == 2
     assert warned[0].startswith("PyAMG's solution does not reach the tolerance on the given "
                                 "matrix")
-    assert warned[1].startswith("the adjoint solve of the backward pass (PyAMG ruge_stuben")
+    assert warned[1].startswith(f"the adjoint solve of the backward pass (PyAMG {method}")
     assert "does not reach the tolerance on the given matrix" in warned[1]
 
 
@@ -962,3 +964,68 @@ def test_scipy_adjoint_that_does_not_converge_warns():
     with pytest.warns(UserWarning, match=r"the adjoint solve of the backward pass \(SciPy cg"):
         _loss(x, _rhs(n, seed=2)).backward()
     assert info.adjoint_converged is False and info.adjoint_iter_count == 5
+
+
+# ---------------------------------------------------------------------- #
+# Joint test: torch_sla.amg(A, backend="pyamg") as a callable preconditioner
+# ---------------------------------------------------------------------- #
+@needs_pyamg
+def test_amg_object_as_callable_preconditioner():
+    """``torch_sla.amg(A, backend="pyamg")`` passed as ``preconditioner=`` to
+    ``solve(..., method="cg")`` converges, reports the loop's iteration count
+    (matching ``preconditioner="amg"``), and gives first and second derivatives
+    (``create_graph=True``) matching a dense ``torch.linalg.solve`` reference."""
+    A_sp = _diffusion(m=8)
+    val, row, col, shape = _torch_coo(A_sp)
+    n = shape[0]
+    b = _rhs(n, seed=6)
+    w = _rhs(n, seed=7)
+    dv = torch.randn(val.shape, dtype=val.dtype, generator=torch.Generator().manual_seed(8))
+    db = _rhs(n, seed=9)
+
+    M = amg(SparseTensor(val, row, col, shape), backend="pyamg")
+
+    # Forward solve: converges, loop iteration count matches named "amg"
+    x, info = solve(SparseTensor(val, row, col, shape), b, method="cg", preconditioner=M,
+                    rtol=1e-12, atol=0.0, return_info=True)
+    assert info.backend == "pytorch"
+    assert info.converged and info.breakdown is None
+    assert info.iter_count > 0
+    x_named, named_info = solve(SparseTensor(val, row, col, shape), b, backend="pytorch",
+                                method="cg", preconditioner="amg", rtol=1e-12, atol=0.0,
+                                return_info=True)
+    assert info.iter_count == named_info.iter_count
+    assert torch.equal(x, x_named)
+
+    # First and second derivatives (create_graph=True) against a dense reference
+    def run_sparse():
+        v = val.clone().requires_grad_(True)
+        rhs = b.clone().requires_grad_(True)
+        sol, sinfo = solve(SparseTensor(v, row, col, shape), rhs, method="cg", preconditioner=M,
+                           rtol=1e-12, atol=0.0, return_info=True)
+        loss = (sol ** 3 * w).sum()
+        gv, gb = torch.autograd.grad(loss, (v, rhs), create_graph=True)
+        hv, hb = torch.autograd.grad((gv * dv).sum() + (gb * db).sum(), (v, rhs))
+        return sol.detach(), sinfo, gv.detach(), gb.detach(), hv.detach(), hb.detach()
+
+    def run_dense():
+        v = val.clone().requires_grad_(True)
+        rhs = b.clone().requires_grad_(True)
+        dense_A = torch.zeros(shape, dtype=v.dtype).index_put((row, col), v, accumulate=True)
+        sol = torch.linalg.solve(dense_A, rhs)
+        loss = (sol ** 3 * w).sum()
+        gv, gb = torch.autograd.grad(loss, (v, rhs), create_graph=True)
+        hv, hb = torch.autograd.grad((gv * dv).sum() + (gb * db).sum(), (v, rhs))
+        return sol.detach(), gv.detach(), gb.detach(), hv.detach(), hb.detach()
+
+    x_s, sinfo, gv_s, gb_s, hv_s, hb_s = run_sparse()
+    x_d, gv_d, gb_d, hv_d, hb_d = run_dense()
+
+    assert sinfo.converged and sinfo.iter_count > 0
+    assert sinfo.adjoint_converged and sinfo.adjoint_iter_count > 0
+    assert sinfo.adjoint_breakdown is None
+    assert _rel(x_s, x_d) < 1e-10
+    assert _rel(gv_s, gv_d) < 1e-9
+    assert _rel(gb_s, gb_d) < 1e-9
+    assert _rel(hv_s, hv_d) < 1e-8
+    assert _rel(hb_s, hb_d) < 1e-8

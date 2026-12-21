@@ -791,17 +791,21 @@ for any other solve, and that solve uses the same map::
   around the origin: with 200 unknowns the adjoint GMRES does not converge in
   5000 iterations. Check ``info.adjoint_converged`` (an adjoint solve that does
   not converge warns).
-- The iteration stops at ``||r||_2 < max(atol, rtol ||b||_2)``. CG with a
-  callable also stops at the first sign that the map or ``A`` is not positive
-  definite (``r^H z <= 0``, ``p^H A p <= 0``), MINRES when ``r^H z = 0`` for
-  ``r != 0``, and every method stops when a step would produce a NaN or an
-  infinity: the last iterate is returned, ``info.breakdown`` says why and a
-  warning is issued. A solve that does not converge in ``maxiter`` warns as
-  well, forward or adjoint (``info.adjoint_converged``).
+- The iteration stops at ``||r||_2 < max(atol, rtol ||b||_2)`` (except MINRES,
+  which stops on its own backward-error test relative to ``||A|| ||x||``). CG
+  with a callable also stops at the first sign that the map or ``A`` is not
+  positive definite (``r^H z <= 0``, ``p^H A p <= 0``), MINRES when
+  ``r^H z = 0`` for ``r != 0``, and every method stops when a step would
+  produce a NaN or an infinity: the last iterate is returned,
+  ``info.breakdown`` says why and a warning is issued. A solve that does not
+  converge in ``maxiter`` warns as well, forward or adjoint
+  (``info.adjoint_converged``).
 
 ``SolveInfo.iter_count`` and ``converged`` come from the loop of the iterative
-methods (PyTorch backend, PyAMG, SciPy's Krylov methods), and the
-``adjoint_*`` fields from the adjoint solve once a backward pass has run.
+methods (PyTorch backend, PyAMG, SciPy's Krylov methods) -- ``converged`` is
+the loop's verdict while ``SolveInfo.residual`` is the true residual
+``||b - A x||_2`` of the returned solution -- and the
+``adjoint_*`` fields come from the adjoint solve once a backward pass has run.
 PyAMG's ``converged`` also needs the solution to meet the tolerance with the
 given matrix, ``||b - A x||_2 < atol ||b||_2`` for every right-hand side. CG
 with one right-hand side also keeps the residual norms of its iterations in
