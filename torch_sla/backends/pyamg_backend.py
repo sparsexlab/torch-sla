@@ -520,10 +520,12 @@ class PyAMGHierarchy:
     Galerkin products keep the null space of a positive semidefinite matrix,
     such as the constants under pure Neumann conditions -- its pseudo-inverse
     drops the eigenvalues at the round-off, of either sign, which keeps the
-    cycle positive definite; the round-off floor accounts for the
-    cancellation of large entries in the products (coefficient jumps). An
-    indefinite coarsest matrix (an indefinite problem) is inverted with a
-    warning: the cycle is then not positive definite (see
+    cycle positive definite. Each eigenvalue of the matrix scaled by its
+    diagonal is compared with the round-off of its own eigenvector through
+    the Galerkin products, which accounts for the cancellation of large
+    entries (coefficient jumps) where it happens and keeps small genuine
+    eigenvalues. An indefinite coarsest matrix (an indefinite problem) is
+    inverted with a warning: the cycle is then not positive definite (see
     :func:`_coarse_inverse`).
 
     **Complex matrices.** Smoothed aggregation and both smoothers take
