@@ -146,15 +146,28 @@ PARDISO 后端
   torch-sla 通过 ``ctypes`` 调用 MKL 的 ``pardiso_64`` C 接口,无需编译,因此
   在 Intel 发布 ``mkl`` wheel 的任何 Python 与 PyTorch 版本上都能用(Linux
   x86_64 与 Windows;Apple Silicon 的 macOS 没有),也可以使用库搜索路径上
-  conda / oneAPI 提供的 MKL。没有 MKL 时 ``torch_sla.is_pardiso_available()``
-  为 ``False``,请求该后端会抛出 ``RuntimeError`` 并说明需要安装什么。
+  conda / oneAPI 提供的 MKL。只在 Linux x86_64 上测试过:**Windows 未经测试**。
+  没有 MKL 时 ``torch_sla.is_pardiso_available()`` 为 ``False``,请求该后端会
+  抛出 ``RuntimeError`` 并说明需要安装什么。
+* **使用哪个 MKL**:按以下顺序找到的第一个 ``mkl_rt``:进程已经加载的那个
+  (Linux 与 macOS,按文件名查找——例如通过用 MKL 构建的 NumPy 或 SciPy
+  加载——这样一个进程里不会运行两份 MKL);已安装的 ``mkl`` 包的文件;Python
+  安装的库目录(``lib``;Windows 上为 ``Library\bin``、``DLLs``、``bin``);
+  动态链接器的搜索路径(``LD_LIBRARY_PATH``、``PATH``)。在 Windows 上,库所在
+  目录在使用期间一直留在 DLL 搜索路径中,因为 MKL 从那里加载它的其他库。
 * **用法**:``A.solve(b, backend="pardiso")``、``spsolve(..., backend="pardiso")``,
   或用 ``A.factorize(backend="pardiso")`` 保留分解因子供多次求解。
   ``matrix_type`` 可为 ``"auto"``、``"spd"`` 或 ``"hpd"``;其他类型抛出
   ``ValueError``。
-* **检查**:PARDISO 只读取一个三角,因此先检查矩阵在舍入误差范围内是否对称 /
-  Hermite(``|a_ij - conj(a_ji)| <= 1e4 eps max |a|``),否则 ``ValueError``
-  —— 例如只在行上施加的 Dirichlet 条件会被发现。非正定矩阵会在分解时失败
+* **检查**:PARDISO 只读取一个三角(分解的是上三角),因此先逐个元素、以对角元
+  为单位检查矩阵在舍入误差范围内是否对称 / Hermite:
+  ``|a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|)``,``sqrt(eps)`` 在双精度
+  下为 1.5e-8,单精度下为 3.5e-4;否则 ``ValueError`` —— 例如只在行上施加的
+  Dirichlet 条件会被发现。用对角矩阵缩放行和列不改变检查结果,因此某些行上的
+  大罚参数不会放宽其他行的检查。以这个单位计,有限元矩阵与 Galerkin 乘积
+  ``P^T A P`` 的舍入不对称至多为 ``1 eps``,TensorMesh 的 ``G^T A G``\ (其中
+  curl-curl 部分相互抵消)为 ``2.5e4 eps``\ (5.6e-12)。``check_residual`` 针对
+  给定的矩阵本身计算残差。非正定矩阵会在分解时失败
   (出现非正主元):抛出 ``error == -4`` 的 :class:`~torch_sla.PardisoError`;
   若 ``on_failure="fallback"``,则给出 :class:`~torch_sla.SolverFallbackWarning`
   并改用 SuperLU 求解。
@@ -163,9 +176,16 @@ PARDISO 后端
   值的梯度与 cuDSS 对称类型的约定相同,针对每个存储的元素:对保持矩阵对称 /
   Hermite 的扰动是精确的。
 * **精度**:float64 / complex128;float32 / complex64 以单精度分解。
-* **线程**:使用 MKL 的 OpenMP 线程,默认每个可用核心一个;在首次调用前设置
-  ``MKL_NUM_THREADS``\ (或 ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``)
-  即可修改。
+* **线程**:PARDISO 运行在 ``mkl_rt`` 加载时选定的线程层的 OpenMP 线程上。在
+  Linux 上含 PyTorch 的进程中,PyTorch 的 wheel 会加载 GNU OpenMP(``libgomp``),
+  此时选定的是 MKL 的 GNU 线程层(即使设置了 ``MKL_THREADING_LAYER=INTEL``):
+  MKL 与 PyTorch 共用同一个 OpenMP 运行时,PARDISO 的线程数就是 PyTorch 的
+  线程数——``torch.set_num_threads`` 会同时改变两者——除非在首次调用前设置了
+  ``MKL_NUM_THREADS``\ (或 ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``)。
+  进程中没有 GNU OpenMP 时则是 Intel OpenMP。(在 Linux 上用 MKL 2026.3 与
+  PyTorch 2.10 实测。)每个分解在之后的重新分解、求解与释放中都沿用创建时的
+  线程数:线程数少于分析阶段时,数值分解曾经崩溃、挂起,或把正定矩阵报告为
+  非正定。
 * **许可证**:绑定是 torch-sla 自己的代码(Apache-2.0)。torch-sla 不附带 MKL;
   ``pip install mkl`` 安装 Intel 的软件包:``mkl``、``tbb`` 与 ``tcmlib`` 采用
   Intel Simplified Software License,``intel-openmp`` 与 ``intel-cmplr-lib-ur``

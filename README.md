@@ -48,7 +48,7 @@ pip install torch-sla[cudss]   # + cuDSS (fastest direct solver on NVIDIA)
 # CPU AMG
 pip install torch-sla[pyamg]   # + PyAMG (CPU AMG setup + on-device V-cycle)
 
-# CPU sparse Cholesky for SPD / HPD systems (Linux x86_64, Windows)
+# CPU sparse Cholesky for SPD / HPD systems (Linux x86_64; Windows untested)
 pip install torch-sla[pardiso] # + Intel oneMKL PARDISO (backend="pardiso")
 
 # NOTE: STRUMPACK (direct, CPU/CUDA/ROCm) and AmgX (NVIDIA GPU) are NOT pip

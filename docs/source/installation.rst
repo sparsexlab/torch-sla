@@ -40,7 +40,7 @@ run CPU solvers out of the box. GPU users can pick the backend(s) they need:
     # CPU users (all platforms, including macOS):
     pip install torch-sla[pyamg]    # + PyAMG (CPU AMG setup + on-device V-cycle)
 
-    # CPU, symmetric / Hermitian positive definite systems (Linux x86_64, Windows):
+    # CPU, symmetric / Hermitian positive definite systems (Linux x86_64; Windows untested):
     pip install torch-sla[pardiso]  # + Intel oneMKL PARDISO Cholesky (backend="pardiso")
 
     # STRUMPACK direct solver (CPU/CUDA/ROCm) and AmgX (NVIDIA GPU AMG/Krylov)
@@ -175,7 +175,8 @@ Backend Requirements
      - Sparse **Cholesky** of symmetric / Hermitian positive definite CPU
        matrices with Intel oneMKL PARDISO, called through ``ctypes`` (nothing
        compiled). Linux x86_64 and Windows, where Intel publishes ``mkl``
-       wheels; not macOS on Apple silicon. Never chosen automatically --
+       wheels (Windows is not tested); not macOS on Apple silicon. Never
+       chosen automatically --
        see :ref:`pardiso-backend`.
 
 Recommended Setup by Environment

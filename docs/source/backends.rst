@@ -155,16 +155,35 @@ factorization of Intel oneMKL PARDISO, after a nested-dissection ordering
   nothing is compiled, so it works with any Python and PyTorch for which
   Intel publishes ``mkl`` wheels (Linux x86_64 and Windows; none for macOS on
   Apple silicon), or with an MKL from conda / oneAPI on the library search
-  path. Without it ``torch_sla.is_pardiso_available()`` is ``False`` and
-  asking for the backend raises ``RuntimeError`` saying what to install.
+  path. It is tested on Linux x86_64 only: **Windows is not tested**. Without
+  it ``torch_sla.is_pardiso_available()`` is ``False`` and asking for the
+  backend raises ``RuntimeError`` saying what to install.
+* **Which MKL**: the first ``mkl_rt`` found, in this order: one the process
+  has loaded already (Linux and macOS, by its file name -- for instance
+  through a NumPy or SciPy built with MKL -- so that one process does not run
+  two MKLs); the files of the installed ``mkl`` package; the library
+  directories of the Python installation (``lib``; on Windows
+  ``Library\bin``, ``DLLs``, ``bin``); the dynamic loader's search path
+  (``LD_LIBRARY_PATH``, ``PATH``). On Windows the library's directory stays on
+  the DLL search path while it is used, since MKL loads its other libraries
+  from there.
 * **Use**: ``A.solve(b, backend="pardiso")``, ``spsolve(..., backend="pardiso")``,
   or ``A.factorize(backend="pardiso")`` to keep the factors for many solves.
   ``matrix_type`` may be ``"auto"``, ``"spd"`` or ``"hpd"``; the other types
   raise ``ValueError``.
-* **Checks**: PARDISO reads one triangle, so the matrix is first checked to
-  be symmetric / Hermitian up to round-off (``|a_ij - conj(a_ji)| <= 1e4 eps
-  max |a|``), else ``ValueError`` -- a Dirichlet row imposed on the row only,
-  for instance, is caught. A matrix that is not positive definite fails the
+* **Checks**: PARDISO reads one triangle (what it factorises is the upper
+  one), so the matrix is first checked to be symmetric / Hermitian up to
+  round-off, entry by entry in the units of the diagonal:
+  ``|a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|)``, with ``sqrt(eps)``
+  1.5e-8 in double and 3.5e-4 in single precision; else ``ValueError`` -- a
+  Dirichlet row imposed on the row only, for instance, is caught. Scaling rows
+  and columns by a diagonal matrix does not change the test, so a large
+  penalty on some rows does not loosen it on the others. In these units the
+  round-off asymmetry was at most ``1 eps`` for finite-element matrices and
+  Galerkin products ``P^T A P``, and ``2.5e4 eps`` (5.6e-12) for TensorMesh's
+  ``G^T A G``, in which the curl-curl part cancels. ``check_residual``
+  measures the residual against the matrix as given. A matrix that is not
+  positive definite fails the
   factorization (a non-positive pivot): :class:`~torch_sla.PardisoError` with
   ``error == -4``, or, with ``on_failure="fallback"``, a
   :class:`~torch_sla.SolverFallbackWarning` and a solve by SuperLU.
@@ -176,9 +195,18 @@ factorization of Intel oneMKL PARDISO, after a nested-dissection ordering
   perturbations that keep the matrix symmetric / Hermitian.
 * **Precision**: float64 / complex128; float32 / complex64 are factorised in
   single precision.
-* **Threads**: MKL's OpenMP threads, by default one per core the process may
-  use; ``MKL_NUM_THREADS`` (or ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``)
-  set before the first call changes that.
+* **Threads**: PARDISO runs on the OpenMP threads of the threading layer that
+  ``mkl_rt`` picks when it is loaded. In a process with PyTorch on Linux,
+  whose wheels load GNU OpenMP (``libgomp``), that is MKL's GNU layer, also
+  with ``MKL_THREADING_LAYER=INTEL``: MKL and PyTorch share one OpenMP
+  runtime, and PARDISO's thread count is PyTorch's -- ``torch.set_num_threads``
+  sets both -- unless ``MKL_NUM_THREADS`` (or
+  ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``) is set before the first
+  call. Without GNU OpenMP in the process it is Intel OpenMP. (Measured with
+  MKL 2026.3 and PyTorch 2.10 on Linux.) A factorization keeps the thread
+  count it was made with for its refactorizations, solves and release: a
+  numerical factorization on fewer threads than its analysis crashed,
+  hung or reported a positive definite matrix as not positive definite.
 * **Licences**: the binding is torch-sla's own code (Apache-2.0). MKL is not
   shipped with torch-sla; ``pip install mkl`` installs Intel's packages:
   ``mkl``, ``tbb`` and ``tcmlib`` under the Intel Simplified Software License,

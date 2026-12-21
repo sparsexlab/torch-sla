@@ -31,11 +31,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   adjoint solve and the backward pass; `refactor()` reruns the numerical
   factorization only. Real and complex, double and single precision. MKL's
   `pardiso_64` is called through `ctypes` (nothing compiled); it needs Intel's
-  `mkl` package (`pip install torch-sla[pardiso]`, Linux x86_64 and Windows) and
-  is never chosen by `backend="auto"`. The matrix is checked to be symmetric /
-  Hermitian (`ValueError`); one that is not positive definite raises the new
+  `mkl` package (`pip install torch-sla[pardiso]`; Linux x86_64 and Windows
+  wheels, Windows untested) and is never chosen by `backend="auto"`. The
+  matrix is checked to be symmetric / Hermitian entry by entry in the units of
+  the diagonal, `|a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|)`
+  (`ValueError`); one that is not positive definite raises the new
   `torch_sla.PardisoError`, or falls back to SuperLU with
-  `on_failure="fallback"`. `torch_sla.is_pardiso_available()`;
+  `on_failure="fallback"`. PARDISO runs on MKL's OpenMP threads -- with
+  PyTorch on Linux the GNU OpenMP runtime PyTorch uses, so
+  `torch.set_num_threads` also sets PARDISO's thread count -- and each
+  factorization keeps the thread count of its analysis (a numerical
+  factorization on fewer threads crashed MKL 2026.3).
+  `torch_sla.is_pardiso_available()`;
   `benchmarks/solvers/benchmark_pardiso_cholesky.py` compares it with SuperLU
   (16 cores, a 3-D Q1 finite-element matrix of 103 823 rows: 0.94 s and
   0.7 GiB against 152 s and 9.0 GiB).

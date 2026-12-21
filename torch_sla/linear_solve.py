@@ -709,25 +709,34 @@ def spsolve(
             pardiso_backend._require()      # RuntimeError: what is missing, how to install it
         from .backends.pardiso_backend import PardisoError
         try:
-            x = _pardiso_solve(val, row, col, shape, b, matrix_type)
-        except PardisoError as exc:
+            x, fac = _pardiso_solve(val, row, col, shape, b, matrix_type)
+        except PardisoError as exc:         # the factors are released already
             if on_failure != "fallback":
                 raise
             return _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
                                       error=exc, solver="PARDISO")
-        if check_residual is not None:
-            rr = _acc.coo_relative_residual(row, col, val, _acc.as_rows(b), _acc.as_rows(x))
-            report["relative_residual"] = rr
-            if not _acc.passes(rr, check_residual):
-                if on_failure == "fallback":
-                    return _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
-                                              failed_residual=rr, solver="PARDISO")
-                _publish(info, report)
-                if on_failure == "warn":
-                    _acc.warn_accuracy(rr, check_residual, "pardiso")
-                else:
-                    raise _acc.accuracy_error(rr, check_residual, "pardiso")
-        _publish(info, report)
+        # The factors outlive this call only in the graph of a returned x: on any
+        # other way out they are released here, before SuperLU runs and before a
+        # traceback (which would keep x and its graph) leaves.
+        try:
+            if check_residual is not None:
+                rr = _acc.coo_relative_residual(row, col, val, _acc.as_rows(b), _acc.as_rows(x))
+                report["relative_residual"] = rr
+                if not _acc.passes(rr, check_residual):
+                    if on_failure == "fallback":
+                        del x
+                        fac.free()
+                        return _fallback_to_scipy(val, row, col, shape, b, check_residual, report,
+                                                  info, failed_residual=rr, solver="PARDISO")
+                    _publish(info, report)
+                    if on_failure == "warn":
+                        _acc.warn_accuracy(rr, check_residual, "pardiso")
+                    else:
+                        raise _acc.accuracy_error(rr, check_residual, "pardiso")
+            _publish(info, report)
+        except BaseException:
+            fac.free()
+            raise
         return x
 
     # ========================================================================
@@ -859,19 +868,25 @@ def _cudss_factorisation(matrix_type, dtype):
 def _pardiso_solve(val, row, col, shape, b, matrix_type):
     """``x = A^{-1} b`` with a PARDISO Cholesky factorization made for this solve.
 
-    The factorization of :class:`~torch_sla.SparseFactorization`: the gradient
-    with respect to ``val`` and ``b`` reuses its factors (one more solve), and it
-    is released once neither the result's graph nor anything else refers to it.
+    Returns ``x`` and the :class:`~torch_sla.SparseFactorization`. The gradient
+    with respect to ``val`` and ``b`` reuses its factors (one more solve), which
+    are released once neither the result's graph nor anything else refers to
+    them -- at once when ``x`` needs no graph, and before an error of the solve
+    propagates (its traceback would keep them alive).
     """
     from .sparse_tensor import SparseTensor
     from .factorization import SparseFactorization
     fac = SparseFactorization(SparseTensor(val, row, col, tuple(shape)),
                               matrix_type="auto" if matrix_type is None else matrix_type,
                               backend="pardiso")
-    x = fac.solve(b)
+    try:
+        x = fac.solve(b)
+    except BaseException:
+        fac.free()
+        raise
     if not x.requires_grad:
         fac.free()                     # no graph refers to the factors
-    return x
+    return x, fac
 
 
 def _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,

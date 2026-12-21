@@ -15,7 +15,11 @@ Two layers, as for the STRUMPACK backend:
 from __future__ import annotations
 
 import gc
+import os
+import sys
 import warnings
+import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,6 +27,7 @@ import torch
 
 import torch_sla
 from torch_sla import PardisoError, SparseFactorization, SparseTensor, SolverFallbackWarning
+from torch_sla import SolveAccuracyError, SolveAccuracyWarning
 from torch_sla import factorization as _factorization
 from torch_sla import linear_solve as _linear_solve
 from torch_sla.backends import pardiso_backend as _pd
@@ -294,6 +299,125 @@ def test_residual_check(engine):
 
 
 # --------------------------------------------------------------------------- #
+# The factors spsolve makes: released on every way out but a returned graph
+# --------------------------------------------------------------------------- #
+class _Factors:
+    """Weak references to the ``PardisoCholesky`` objects (stand-in or MKL) that
+    spsolve makes, a switch that makes their solves fail (``"raise"``) or come
+    out wrong (``"wrong"``: twice the solution, so a residual check fails), and
+    which of them were released when the SuperLU fallback started."""
+
+    def __init__(self):
+        self.made, self.solve, self.at_fallback = [], "ok", []
+
+    def released(self):
+        """Per object made: its memory is gone (freed, or the object collected)."""
+        return [r() is None or r().freed for r in self.made]
+
+
+@pytest.fixture
+def factors(engine, monkeypatch):
+    rec = _Factors()
+    base = _pd.PardisoCholesky
+
+    class Recorded(base):
+        def __init__(self, *args):
+            super().__init__(*args)
+            rec.made.append(weakref.ref(self))
+
+        def solve(self, B):
+            if rec.solve == "raise":
+                raise PardisoError("injected failure of the solve", -1, "solve")
+            X = super().solve(B)
+            return 2 * X if rec.solve == "wrong" else X
+
+    fallback = _linear_solve._fallback_to_scipy
+
+    def recorded_fallback(*args, **kwargs):
+        rec.at_fallback.append(rec.released())
+        return fallback(*args, **kwargs)
+
+    monkeypatch.setattr(_pd, "PardisoCholesky", Recorded)
+    monkeypatch.setattr(_linear_solve, "_fallback_to_scipy", recorded_fallback)
+    return rec
+
+
+@pytest.mark.parametrize("grad", [False, True])
+def test_failed_solve_releases_the_factors_before_the_fallback(factors, grad):
+    val, row, col, shape = _graph(5)
+    b = _rhs(shape[0], torch.float64)
+    factors.solve = "raise"
+    v = val.clone().requires_grad_(grad)
+    with pytest.warns(SolverFallbackWarning, match="PARDISO raised PardisoError"):
+        x = spsolve(v, row, col, shape, b, backend="pardiso", on_failure="fallback")
+    assert factors.at_fallback == [[True]]      # not kept by the caught error's traceback
+    assert _rel(x.detach(), _reference(val, row, col, shape, b)) < 1e-12
+
+
+def test_failed_solve_releases_the_factors_before_raising(factors):
+    val, row, col, shape = _graph(5)
+    factors.solve = "raise"
+    with pytest.raises(PardisoError, match="injected") as err:
+        spsolve(val.clone().requires_grad_(True), row, col, shape,
+                _rhs(shape[0], torch.float64), backend="pardiso")
+    assert err.tb is not None                   # the traceback is alive, the factors are not
+    assert factors.released() == [True]
+
+
+def test_failed_check_releases_the_factors_before_the_fallback(factors):
+    """The discarded result would keep the factors in its graph while SuperLU runs."""
+    val, row, col, shape = _graph(5)
+    b = _rhs(shape[0], torch.float64)
+    factors.solve = "wrong"
+    v = val.clone().requires_grad_(True)
+    with pytest.warns(SolverFallbackWarning):
+        x = spsolve(v, row, col, shape, b, backend="pardiso", check_residual=1e-8,
+                    on_failure="fallback")
+    assert factors.at_fallback == [[True]]
+    assert _rel(x.detach(), _reference(val, row, col, shape, b)) < 1e-12
+    x.sum().backward()                          # through SciPy
+    assert torch.isfinite(v.grad).all()
+
+
+def test_failed_check_releases_the_factors_before_raising(factors):
+    val, row, col, shape = _graph(5)
+    b = _rhs(shape[0], torch.float64)
+    factors.solve = "wrong"
+    v = val.clone().requires_grad_(True)
+    with pytest.raises(SolveAccuracyError) as err:
+        spsolve(v, row, col, shape, b, backend="pardiso", check_residual=1e-8)
+    assert err.tb is not None and factors.released() == [True]
+    # on_failure="warn" with the warning made an error: no result is returned either
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SolveAccuracyWarning)
+        with pytest.raises(SolveAccuracyWarning):
+            spsolve(v, row, col, shape, b, backend="pardiso", check_residual=1e-8,
+                    on_failure="warn")
+    assert factors.released() == [True, True]
+
+
+def test_factors_are_kept_for_the_graph_of_a_returned_result(factors):
+    val, row, col, shape = _graph(5)
+    b = _rhs(shape[0], torch.float64)
+    v = val.clone().requires_grad_(True)
+    x = spsolve(v, row, col, shape, b, backend="pardiso", check_residual=1e-8)
+    factors.solve = "wrong"
+    with pytest.warns(SolveAccuracyWarning):
+        y = spsolve(v, row, col, shape, b, backend="pardiso", check_residual=1e-8,
+                    on_failure="warn")
+    assert factors.released() == [False, False]
+    factors.solve = "ok"
+    (x.sum() + y.sum()).backward()
+    assert torch.isfinite(v.grad).all()
+    del x, y
+    gc.collect()
+    assert factors.released() == [True, True]   # with the graphs
+    spsolve(val, row, col, shape, b, backend="pardiso")
+    assert factors.released()[-1]               # no graph: at once
+    assert factors.at_fallback == []
+
+
+# --------------------------------------------------------------------------- #
 # Matrices PARDISO's Cholesky must not take
 # --------------------------------------------------------------------------- #
 def test_indefinite_raises_or_falls_back(engine):
@@ -309,7 +433,7 @@ def test_indefinite_raises_or_falls_back(engine):
     with pytest.warns(SolverFallbackWarning, match="PARDISO raised PardisoError"):
         x = spsolve(val, row, col, shape, b, backend="pardiso", on_failure="fallback", info=info)
     assert info["backend"] == "scipy" and info["fallback"]
-    assert _rel(x, _reference(val, row, col, shape, b)) < 1e-12
+    assert _rel(x.detach(), _reference(val, row, col, shape, b)) < 1e-12
 
 
 def test_non_positive_diagonal_is_caught_before_pardiso(engine):
@@ -328,6 +452,70 @@ def test_non_symmetric_matrix_is_refused(engine):
     val[(row == 5) & (col == 5)] = 1.0
     with pytest.raises(ValueError, match="not symmetric"):
         spsolve(val, row, col, shape, _rhs(shape[0], torch.float64), backend="pardiso")
+
+
+def _upper(A):
+    """``upper_triangle`` of a dense array (its stored entries: the non-zeros)."""
+    row, col = np.nonzero(A)
+    return _pd.upper_triangle(A[row, col], row, col, A.shape[0])
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.complex128, np.complex64])
+def test_symmetry_is_checked_entry_wise_in_units_of_the_diagonal(dtype):
+    """Accepted: |a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|), entry by entry."""
+    tol = float(np.sqrt(np.finfo(dtype).eps))
+    A = np.array([[4.0, -1.0, 0.0], [-1.0, 9.0, -2.0], [0.0, -2.0, 1.0]]).astype(dtype)
+    if np.iscomplexobj(A):
+        A[0, 1], A[1, 0] = -1.0 + 0.5j, -1.0 - 0.5j
+    _upper(A)
+    for factor, accepted in ((0.5, True), (2.0, False)):
+        B = A.copy()
+        B[2, 1] = B[2, 1] + factor * tol * np.sqrt(9.0 * 1.0)     # a_21 vs a_12, diagonal 9 and 1
+        if accepted:
+            _upper(B)
+        else:
+            with pytest.raises(ValueError, match=r"not (symmetric|Hermitian).*\((1, 2|2, 1)\)"):
+                _upper(B)
+        # a symmetric diagonal scaling D B D changes nothing (penalties, units)
+        d = np.array([1e5, 1.0, 1e-5], dtype=np.float64).astype(B.real.dtype)
+        if accepted:
+            _upper(d[:, None] * B * d[None, :])
+        else:
+            with pytest.raises(ValueError):
+                _upper(d[:, None] * B * d[None, :])
+
+
+def test_symmetry_check_of_the_review_cases():
+    # single precision: 0.45 % of a_01 (2.8e3 sqrt(eps)) is refused
+    A = np.array([[4.0, 1.0], [0.9955, 4.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="not symmetric"):
+        _upper(A)
+    # a penalty of 1e10 on some rows does not hide a 1 % asymmetry elsewhere
+    val, row, col, shape = _graph(5)
+    A = np.zeros(shape)
+    np.add.at(A, (row.numpy(), col.numpy()), val.numpy())
+    A[[0, 1, 2], [0, 1, 2]] = 1e10
+    A[12, 13] *= 1.01
+    with pytest.raises(ValueError, match=r"\((12, 13|13, 12)\)"):
+        _upper(A)
+
+
+def test_symmetric_up_to_cancellation_is_accepted(engine):
+    """A product in which large terms cancel is symmetric to round-off only: for
+    TensorMesh's G^T A G (curl-curl + mass against the discrete gradient) the
+    asymmetry is 2.5e4 eps in units of the diagonal, 1.4e4 eps of max |a|."""
+    val, row, col, shape = _graph(6)
+    v = val.clone()
+    k = torch.nonzero((row == 7) & (col == 8)).item()
+    v[k] = v[k] * (1 + 1e-10)
+    eps = torch.finfo(torch.float64).eps
+    defect = float((v[k] - val[k]).abs())
+    diag = {int(i): float(a) for i, a in zip(row[row == col], v[row == col])}
+    assert defect > 1e4 * eps * float(v.abs().max())          # the first version refused it
+    assert defect < eps ** 0.5 * (diag[7] * diag[8]) ** 0.5   # accepted now
+    b = _rhs(shape[0], torch.float64)
+    x = spsolve(v, row, col, shape, b, backend="pardiso")
+    assert _rel(x, _reference(v, row, col, shape, b)) < 1e-9
 
 
 def test_complex_symmetric_is_not_hermitian(engine):
@@ -369,6 +557,85 @@ def test_unavailable_backend_says_how_to_install(monkeypatch):
         SparseTensor(val, row, col, shape).factorize(backend="pardiso")
 
 
+class _DllDirectory:
+    """What ``os.add_dll_directory`` returns: removes the directory on ``close()``."""
+
+    def __init__(self, events, path):
+        self.events, self.path = events, path
+        events.append(("add", path))
+
+    def close(self):
+        self.events.append(("close", self.path))
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_loading_keeps_the_dll_directory_of_the_library_on_windows(monkeypatch, platform):
+    """Windows, mocked (it is not tested on a Windows machine): the directory of
+    mkl_rt is added to the DLL search path before the library is opened and kept
+    while it is used -- mkl_rt loads its other libraries from it later -- while
+    the directory of a candidate that cannot be used is removed again."""
+    events = []
+
+    def cdll(path):
+        events.append(("open", path))
+        if path.startswith("/broken/"):
+            raise OSError("not a valid library")
+        lib = SimpleNamespace()
+        if path.startswith("/mkl/"):
+            lib.pardiso_64 = SimpleNamespace()
+        return lib
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(os, "add_dll_directory", lambda path: _DllDirectory(events, path),
+                        raising=False)
+    monkeypatch.setattr(_pd.ctypes, "CDLL", cdll)
+    monkeypatch.setattr(_pd, "_candidates", lambda: [
+        "/broken/mkl_rt.2.dll", "/other/mkl_rt.2.dll", "/mkl/mkl_rt.2.dll", "mkl_rt.dll"])
+    monkeypatch.setattr(_pd, "_lib", None)
+    monkeypatch.setattr(_pd, "_load_error", None)
+    monkeypatch.setattr(_pd, "_dll_directories", [])
+    lib = _pd._load()
+    assert hasattr(lib, "pardiso_64")
+    if platform == "win32":
+        assert events == [
+            ("add", "/broken"), ("open", "/broken/mkl_rt.2.dll"), ("close", "/broken"),
+            ("add", "/other"), ("open", "/other/mkl_rt.2.dll"), ("close", "/other"),
+            ("add", "/mkl"), ("open", "/mkl/mkl_rt.2.dll")]
+        assert [d.path for d in _pd._dll_directories] == ["/mkl"]     # kept, not closed
+    else:
+        assert events == [("open", "/broken/mkl_rt.2.dll"), ("open", "/other/mkl_rt.2.dll"),
+                          ("open", "/mkl/mkl_rt.2.dll")]
+        assert _pd._dll_directories == []
+
+
+@pytest.mark.skipif(not hasattr(os, "RTLD_NOLOAD"), reason="no RTLD_NOLOAD on this platform")
+def test_an_mkl_the_process_has_loaded_is_tried_first(monkeypatch):
+    """With several MKL installations, an mkl_rt the process has loaded already
+    (found with dlopen(RTLD_NOLOAD), which loads nothing) is tried first, so that
+    the process runs one MKL; the other candidates keep their order."""
+    names = ("libmkl_rt.so.3", "libmkl_rt.so.2", "libmkl_rt.so", "libmkl_rt.so.1")
+    resident = set()
+    probed = []
+
+    def cdll(name, mode=0, **kwargs):
+        assert mode & os.RTLD_NOLOAD, "only probes: nothing is loaded here"
+        probed.append(name)
+        if name not in resident:
+            raise OSError(f"{name}: not loaded")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(_pd, "_NAMES", names)
+    monkeypatch.setattr(_pd.ctypes, "CDLL", cdll)
+    before = _pd._candidates()
+    assert probed == list(names) and _pd._resident() == []
+    resident.add("libmkl_rt.so.2")
+    after = _pd._candidates()
+    assert after == ["libmkl_rt.so.2"] + [c for c in before if c != "libmkl_rt.so.2"]
+    monkeypatch.setattr(sys, "platform", "win32")          # no such probe on Windows
+    assert _pd._resident() == []
+
+
 def test_registry_and_never_automatic():
     assert torch_sla.BACKEND_METHODS["pardiso"] == ["cholesky"]
     assert torch_sla.DEFAULT_METHODS["pardiso"] == "cholesky"
@@ -408,6 +675,70 @@ def test_mkl_reports_version_threads_and_memory():
     f.free()                                            # idempotent
     with pytest.raises(RuntimeError, match="released"):
         f.solve(np.ones((1, shape[0])))
+
+
+@needs_mkl
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="dlopen(RTLD_NOLOAD) by soname")
+def test_mkl_the_loaded_library_is_found_as_resident():
+    """Once mkl_rt is loaded, _resident() finds it by its soname, and opening that
+    name gives the same copy (what a second torch-sla load in a process with an
+    MKL already loaded relies on)."""
+    import ctypes
+    names = _pd._resident()
+    assert names, "the loaded mkl_rt is not found with RTLD_NOLOAD"
+    same = ctypes.CDLL(names[0])
+    assert (ctypes.cast(same.pardiso_64, ctypes.c_void_p).value
+            == ctypes.cast(_pd._lib.pardiso_64, ctypes.c_void_p).value)
+
+
+_FEWER_THREADS = r"""
+import ctypes, sys
+import numpy as np, scipy.sparse as sp, torch
+from torch_sla.backends import pardiso_backend as pd
+
+def set_threads(k):
+    if sys.argv[1] == "torch":          # with GNU OpenMP, MKL's threads are PyTorch's
+        torch.set_num_threads(k)
+    else:                               # MKL's own setting for PARDISO
+        fn = pd._require().MKL_Domain_Set_Num_Threads
+        fn.restype = ctypes.c_int
+        fn(ctypes.c_int(k), ctypes.c_int(4))
+
+m = 12
+T = sp.diags([-np.ones(m - 1), 2.01 * np.ones(m), -np.ones(m - 1)], [-1, 0, 1], format="csr")
+I = sp.identity(m, format="csr")
+A = (sp.kron(sp.kron(T, I), I) + sp.kron(sp.kron(I, T), I) + sp.kron(sp.kron(I, I), T)).tocsr()
+C = A.tocoo()
+set_threads(2)
+_, U = pd.upper_triangle(C.data, C.row, C.col, A.shape[0])
+f = pd.PardisoCholesky(*U, A.shape[0])
+set_threads(1)
+b = np.ones((2, A.shape[0]))
+for _ in range(3):
+    f.refactor(U[2])
+    X = f.solve(b)
+    assert np.abs(A @ X.T - b.T).max() < 1e-10
+print(getattr(f, "threads", -1), pd.max_threads())
+"""
+
+
+@needs_mkl
+@pytest.mark.parametrize("how", ["torch", "mkl"])
+def test_mkl_refactor_after_the_thread_count_went_down(how):
+    """Each factorization keeps the thread count of its analysis. PARDISO's
+    numerical factorization on fewer threads than the analysis had crashed the
+    process (MKL 2026.3: a segmentation fault from 2 threads to 1), so this
+    runs in a separate process."""
+    import subprocess
+    env = dict(os.environ)
+    here = os.path.dirname(os.path.dirname(os.path.abspath(torch_sla.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (here, env.get("PYTHONPATH")) if p)
+    run = subprocess.run([sys.executable, "-c", _FEWER_THREADS, how],
+                         capture_output=True, text=True, timeout=300, env=env)
+    assert run.returncode == 0, f"exit {run.returncode}: {run.stderr[-3000:]}"
+    pinned, now = map(int, run.stdout.split())
+    if how == "mkl":
+        assert (pinned, now) == (2, 1)
 
 
 @needs_mkl

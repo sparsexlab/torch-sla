@@ -15,9 +15,20 @@ is missing -- for instance on macOS on Apple silicon, for which Intel ships no
 MKL -- :func:`is_pardiso_available` is ``False`` and the backend cannot be
 selected; nothing else in torch-sla depends on it.
 
-Threads: PARDISO runs on MKL's OpenMP threads, by default one per physical
-core. ``MKL_NUM_THREADS`` (or ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``)
-set before the first call changes that.
+If several MKLs are installed, the first found is used of: an ``mkl_rt`` the
+process has loaded already (Linux, macOS), the ``mkl`` package's, the Python
+installation's, and the one on the dynamic loader's search path. Windows is
+not tested.
+
+Threads: PARDISO runs on the OpenMP threads of the threading layer ``mkl_rt``
+picks when it is loaded. In a process with PyTorch on Linux, whose wheels load
+GNU OpenMP, that is MKL's GNU layer (also with ``MKL_THREADING_LAYER=INTEL``),
+so MKL and PyTorch share one OpenMP runtime and PARDISO's thread count is
+PyTorch's -- ``torch.set_num_threads`` sets both -- unless ``MKL_NUM_THREADS``
+or ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"`` is set before the first
+call; without GNU OpenMP in the process it is Intel OpenMP (measured with MKL
+2026.3 and PyTorch 2.10). Each factorization keeps the thread count it was
+made with (:class:`PardisoCholesky`).
 
 References
 ----------
@@ -123,16 +134,39 @@ class PardisoError(RuntimeError):
 _LOAD_LOCK = threading.Lock()
 _lib = None             # the loaded mkl_rt, once found
 _load_error = None      # why it could not be loaded
+_dll_directories = []   # Windows: the os.add_dll_directory() handle of mkl_rt's directory
+_threads_local = None   # MKL_Set_Num_Threads_Local of the loaded library
+
+
+def _resident():
+    """The names in ``_NAMES`` of an ``mkl_rt`` this process has loaded already
+    (for instance by a NumPy or SciPy built with MKL): ``dlopen`` with
+    ``RTLD_NOLOAD`` finds it without loading anything. Linux and macOS; empty
+    elsewhere."""
+    if sys.platform == "win32" or not hasattr(os, "RTLD_NOLOAD"):
+        return []
+    found = []
+    for name in _NAMES:
+        try:
+            ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LOCAL)
+        except OSError:
+            continue
+        found.append(name)
+    return found
 
 
 def _candidates():
-    """Paths and names to try for ``mkl_rt``, most specific first."""
+    """Paths and names to try for ``mkl_rt``, in this order."""
     seen = []
 
     def add(path):
         if path and path not in seen:
             seen.append(path)
 
+    # 0. An mkl_rt the process has loaded already: opening it by name returns
+    #    that copy, so that one process does not run two MKLs.
+    for name in _resident():
+        add(name)
     # 1. The files of an installed ``mkl`` distribution (pip), wherever its
     #    data files went (a virtual environment, --user, --prefix).
     try:
@@ -162,15 +196,24 @@ def _candidates():
 
 
 def _open(path):
+    """``(ctypes.CDLL(path), handle)``. On Windows the library's directory is
+    added to the DLL search path first -- mkl_rt loads its computational and
+    threading layers from there, also later, at its first calls -- and
+    ``handle`` (from :func:`os.add_dll_directory`, else ``None``) must be kept
+    while the library is used, or closed if it is not used."""
     if sys.platform == "win32" and os.path.isabs(path) and hasattr(os, "add_dll_directory"):
-        # mkl_rt loads its computational and threading layers from its own directory
-        os.add_dll_directory(os.path.dirname(path))
-    return ctypes.CDLL(path)
+        handle = os.add_dll_directory(os.path.dirname(path))
+        try:
+            return ctypes.CDLL(path), handle
+        except BaseException:
+            handle.close()
+            raise
+    return ctypes.CDLL(path), None
 
 
 def _load():
     """The ``mkl_rt`` library with ``pardiso_64``, or ``None`` (reason in ``_load_error``)."""
-    global _lib, _load_error
+    global _lib, _load_error, _threads_local
     if _lib is not None or _load_error is not None:
         return _lib
     with _LOAD_LOCK:
@@ -179,17 +222,26 @@ def _load():
         problems = []                   # libraries found that could not be used
         for path in _candidates():
             try:
-                lib = _open(path)
+                lib, directory = _open(path)
             except OSError as exc:
                 if os.path.isabs(path):
                     problems.append(f"{path}: {exc}")
                 continue
             if not hasattr(lib, "pardiso_64"):
+                if directory is not None:
+                    directory.close()
                 problems.append(f"{path}: no pardiso_64")
                 continue
             fn = lib.pardiso_64
             fn.restype = None
             fn.argtypes = [ctypes.c_void_p] * 16
+            local = getattr(lib, "MKL_Set_Num_Threads_Local", None)
+            if local is not None:
+                local.restype = ctypes.c_int
+                local.argtypes = [ctypes.c_int]
+            if directory is not None:
+                _dll_directories.append(directory)      # for the life of the process
+            _threads_local = local
             _lib = lib
             return _lib
         _load_error = ("Intel oneMKL's runtime library (mkl_rt) was not found"
@@ -255,13 +307,33 @@ def upper_triangle(values, row, col, n):
     ------
     ValueError
         Values that are not finite, or a matrix that is not Hermitian (real:
-        symmetric) to round-off: an entry with ``|a_ij - conj(a_ji)|`` above
-        ``1e4 * eps * max |a|`` (``eps`` of the values' precision). PARDISO
-        reads only one triangle, so the solve of such a matrix would be that of
-        another matrix.
+        symmetric) to round-off. PARDISO reads only one triangle, so the solve
+        of such a matrix would be that of another matrix. Accepted are the
+        matrices with
+
+        ``|a_ij - conj(a_ji)| <= sqrt(eps) * sqrt(|a_ii| |a_jj|)``
+
+        for every stored entry (``eps`` of the values' precision:
+        ``sqrt(eps)`` is 1.5e-8 in double and 3.5e-4 in single precision).
+        The test is entry-wise in the units of the diagonal -- the units in
+        which the backward error of a Cholesky factorization is bounded,
+        ``|dA_ij| <= gamma_{n+1} sqrt(a_ii a_jj)`` [3]_ -- so it does not
+        change under a symmetric diagonal scaling: a penalty of ``1e10`` on
+        some rows does not loosen it on the others. In these units the
+        round-off asymmetry of finite-element matrices and of Galerkin products
+        ``P^T A P`` was at most ``1 eps`` in either precision, and ``2.5e4
+        eps`` (5.6e-12) for a product in which large terms cancel (TensorMesh's
+        ``G^T A G``, the discrete gradient against curl-curl plus mass), while
+        a boundary condition imposed on rows only gives ``O(1)``.
     PardisoError
         A diagonal entry that is missing or not positive (real part): the
         matrix is not positive definite.
+
+    References
+    ----------
+    .. [3] J. W. Demmel, "On floating point errors in Cholesky", LAPACK Working
+       Note 14, 1989; N. J. Higham, "Accuracy and Stability of Numerical
+       Algorithms", 2nd ed., SIAM, 2002, section 10.1.
     """
     import scipy.sparse as sp
     values = np.asarray(values)
@@ -269,23 +341,32 @@ def upper_triangle(values, row, col, n):
     A.sum_duplicates()
     if not np.isfinite(A.data).all():
         raise ValueError("the matrix has values that are not finite")
-    scale = float(np.abs(A.data).max()) if A.nnz else 0.0
     AH = A.conj().transpose().tocsr()
     AH.sum_duplicates()
     if np.array_equal(A.indptr, AH.indptr) and np.array_equal(A.indices, AH.indices):
-        defect = float(np.abs(A.data - AH.data).max()) if A.nnz else 0.0
-    else:
-        D = A - AH
-        defect = float(np.abs(D.data).max()) if D.nnz else 0.0
+        indptr, indices, defect = A.indptr, A.indices, np.abs(A.data - AH.data)
+    else:                               # A - A^H on the union of the patterns
+        D = (A - AH).tocsr()
+        indptr, indices, defect = D.indptr, D.indices, np.abs(D.data)
     del AH
-    eps = float(np.finfo(A.dtype).eps)
-    if defect > 1e4 * eps * scale:
+    # |a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii| |a_jj|), entry by entry
+    tol = float(np.sqrt(np.finfo(A.dtype).eps))
+    root = np.sqrt(np.abs(A.diagonal()))
+    bound = np.repeat(root, np.diff(indptr))
+    bound *= root[indices]
+    bad = np.flatnonzero(defect > tol * bound)
+    if bad.size:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            k = bad[int(np.argmax(defect[bad] / bound[bad]))]
+        i, j = int(np.searchsorted(indptr, k, side="right")) - 1, int(indices[k])
         kind = "Hermitian" if np.iscomplexobj(A.data) else "symmetric"
         raise ValueError(
             f"backend='pardiso' factorises {kind} positive definite matrices and reads one "
-            f"triangle only, but this matrix is not {kind}: max |a_ij - conj(a_ji)| = "
-            f"{defect:.3g} ({defect / scale:.3g} of max |a_ij|). Use another backend, or "
-            f"symmetrise it, (A + A^H) / 2, if the difference is round-off")
+            f"triangle only, but this matrix is not {kind}: |a_ij - conj(a_ji)| = "
+            f"{defect[k]:.3g} at (i, j) = ({i}, {j}), against sqrt(|a_ii a_jj|) = {bound[k]:.3g} "
+            f"({bad.size} entr{'y' if bad.size == 1 else 'ies'} above {tol:.2g} sqrt(|a_ii a_jj|),"
+            f" the square root of the precision's eps). Use another backend, or symmetrise "
+            f"it, (A + A^H) / 2, if the difference is round-off")
     diag = A.diagonal()
     bad = np.flatnonzero(~(diag.real > 0))
     if bad.size:
@@ -317,21 +398,28 @@ def _iparm(single):
     return p
 
 
-def _call(fn, pt, iparm, mtype, phase, n, a, ia, ja, perm, nrhs, b, x):
-    """One call of ``pardiso_64``; returns PARDISO's error code."""
+def _call(fn, pt, iparm, mtype, phase, n, a, ia, ja, perm, nrhs, b, x, threads):
+    """One call of ``pardiso_64`` on ``threads`` OpenMP threads (MKL's setting for
+    the calling thread, restored afterwards); returns PARDISO's error code."""
     # maxfct, mnum, mtype, phase, n, nrhs, msglvl, error
     s = np.array([1, 1, mtype, phase, n, nrhs, 0, 0], dtype=np.int64)
     p = s.ctypes.data
-    fn(pt.ctypes.data, p, p + 8, p + 16, p + 24, p + 32,
-       a.ctypes.data, ia.ctypes.data, ja.ctypes.data, perm.ctypes.data, p + 40,
-       iparm.ctypes.data, p + 48, b.ctypes.data, x.ctypes.data, p + 56)
+    local = _threads_local if threads > 0 else None
+    previous = local(threads) if local is not None else 0
+    try:
+        fn(pt.ctypes.data, p, p + 8, p + 16, p + 24, p + 32,
+           a.ctypes.data, ia.ctypes.data, ja.ctypes.data, perm.ctypes.data, p + 40,
+           iparm.ctypes.data, p + 48, b.ctypes.data, x.ctypes.data, p + 56)
+    finally:
+        if local is not None:
+            local(previous)             # 0: back to the global settings
     return int(s[7])
 
 
-def _release(fn, pt, iparm, mtype, n, ia, ja, perm, dummy):
+def _release(fn, pt, iparm, mtype, n, ia, ja, perm, dummy, threads):
     """Release PARDISO's memory of the handle ``pt`` (idempotent)."""
     if pt.any():
-        _call(fn, pt, iparm, mtype, _RELEASE, n, dummy, ia, ja, perm, 1, dummy, dummy)
+        _call(fn, pt, iparm, mtype, _RELEASE, n, dummy, ia, ja, perm, 1, dummy, dummy, threads)
         pt[:] = 0
 
 
@@ -360,6 +448,23 @@ class PardisoCholesky:
         single precision types are factorised in single precision.
     n : int
         Order of the matrix.
+
+    Attributes
+    ----------
+    threads : int
+        The number of OpenMP threads of every phase of this factorization.
+
+    Notes
+    -----
+    Every phase of a factorization -- the analysis, the numerical
+    factorization, :meth:`refactor`, :meth:`solve` and the release -- runs on
+    the number of threads PARDISO had at the construction (:attr:`threads`,
+    from :func:`max_threads`; MKL's setting for the calling thread, restored
+    after each call), whatever happens to the threading settings later. A
+    numerical factorization on fewer threads than its analysis had crashed
+    MKL 2026.3 with a segmentation fault, hung, or reported a positive
+    definite matrix as not positive definite (from 16 threads to 15 already,
+    and from 2 to 1).
 
     Raises
     ------
@@ -392,9 +497,10 @@ class PardisoCholesky:
         self._dummy = np.zeros(1, dtype=data.dtype)
         self._lock = threading.Lock()
         self._freed = False
+        self.threads = max_threads()     # for every phase of this factorization
         self._release = weakref.finalize(
             self, _release, self._fn, self._pt, self._iparm, self.mtype, self.n,
-            self.indptr, self.indices, self._perm, self._dummy)
+            self.indptr, self.indices, self._perm, self._dummy, self.threads)
         self._release.atexit = False     # the process's memory goes back at exit anyway
         with self._lock:
             try:
@@ -409,7 +515,7 @@ class PardisoCholesky:
         b = self._dummy if b is None else b
         x = self._dummy if x is None else x
         error = _call(self._fn, self._pt, self._iparm, self.mtype, phase, self.n, self._a,
-                      self.indptr, self.indices, self._perm, nrhs, b, x)
+                      self.indptr, self.indices, self._perm, nrhs, b, x, self.threads)
         if error:
             _raise(error, phase, self.mtype)
 
