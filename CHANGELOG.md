@@ -188,7 +188,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `SOLVER_CACHE` keeps the PyAMG hierarchies and AmgX solvers of a matrix per
   CUDA device (`pyamg_preconditioner`, `amgx_preconditioner`, and the
   `backend="pyamg"` and `backend="amgx"` solves): the same matrix on a second
-  GPU got the setup of the first, which lives on the first GPU.
+  GPU got the setup of the first, which lives on the first GPU. (AmgX 2.5
+  itself works on one GPU per process: the documentation says so.)
 
 ## [0.4.2] - 2026-12-02
 

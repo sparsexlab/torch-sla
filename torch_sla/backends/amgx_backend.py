@@ -116,8 +116,9 @@ class AmgXSolver:
         # equivalent Config dataclass instances.
         self._config_str = config_str
         # torch-amgx binds the solver to one device (cuda:0 when none is given).
-        # AmgX itself is set up for one GPU per process: solvers on a second
-        # GPU of the same process fail inside AmgX (AmgX 2.5).
+        # AmgX 2.5 works on one GPU per process: a solver on a second GPU of
+        # the same process fails inside AmgX with an illegal memory access,
+        # whichever GPU comes first.
         self._solver = tam.Solver(tam.Config(amgx_config_str=config_str), device=device)
         self._is_setup = False
 
