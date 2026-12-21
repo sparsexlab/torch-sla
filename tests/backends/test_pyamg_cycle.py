@@ -622,6 +622,20 @@ def test_ruge_stuben_refuses_complex_matrices():
         PyAMGHierarchy.from_scipy_csr(A, method="ruge_stuben")
 
 
+def test_complex_matrix_keeps_its_dtype():
+    """``from_scipy_csr`` builds the levels of a complex matrix in complex128
+    by default (float64 before, without the imaginary part) and refuses a real
+    dtype for it, before PyAMG's setup."""
+    A = (poisson(8) + 1j * sp.eye(64)).tocsr()
+    for dtype in (torch.float64, torch.float32):
+        with pytest.raises(TypeError, match="imaginary part"):
+            PyAMGHierarchy.from_scipy_csr(A, method="smoothed_aggregation", dtype=dtype)
+    if is_pyamg_available():
+        H = PyAMGHierarchy.from_scipy_csr(A, method="smoothed_aggregation")
+        assert H.dtype == CT and all(level.A.dtype == CT for level in H.levels)
+        assert PyAMGHierarchy.from_scipy_csr(poisson(8)).dtype == torch.float64
+
+
 def hermitian(n):
     """A Hermitian positive definite matrix: the Laplacian plus an imaginary
     antisymmetric part."""

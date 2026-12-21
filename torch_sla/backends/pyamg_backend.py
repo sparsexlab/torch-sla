@@ -530,7 +530,9 @@ class PyAMGHierarchy:
     Hermitian positive definite, like that of a real symmetric one. A complex
     matrix that is not Hermitian (shifted Helmholtz, say) gets a cycle without
     that guarantee -- ``"jacobi"`` divides by its complex diagonal -- for
-    GMRES or BiCGStab rather than conjugate gradients.
+    GMRES or BiCGStab rather than conjugate gradients. The levels of a
+    complex matrix are complex (complex128 unless ``dtype`` says otherwise);
+    a real ``dtype`` for a complex matrix raises a ``TypeError``.
 
     ``__call__`` / :meth:`v_cycle` take a vector ``[n]`` or a block of
     vectors ``[n, k]`` (one cycle per column).
@@ -580,7 +582,9 @@ class PyAMGHierarchy:
             Coarsening algorithm. Ruge-Stuben takes real matrices only.
         device, dtype : optional
             Device and dtype of the resulting :class:`torch.sparse`
-            operators. Default: CPU + float64.
+            operators. Default: the CPU, and float64 for a real matrix,
+            complex128 for a complex one. A real dtype for a complex matrix
+            raises ``TypeError`` (the imaginary part would be dropped).
         num_pre_smooth, num_post_smooth : int
             Smoothing sweeps (non-negative) before and after the coarse-grid
             correction on every level. Keep them equal for a symmetric cycle.
@@ -615,9 +619,15 @@ class PyAMGHierarchy:
         _check_seed(seed)
         if method not in ("ruge_stuben", "smoothed_aggregation"):
             raise ValueError(f"Unknown method {method!r}")
-        if method == "ruge_stuben" and np.iscomplexobj(A_csr.data):
+        complex_matrix = np.iscomplexobj(A_csr.data)
+        if method == "ruge_stuben" and complex_matrix:
             raise TypeError("PyAMG's Ruge-Stuben coarsening takes real matrices only; "
                             "use method='smoothed_aggregation' for a complex matrix")
+        if dtype is None:
+            dtype = torch.complex128 if complex_matrix else torch.float64
+        elif complex_matrix and not dtype.is_complex:
+            raise TypeError(f"the matrix is complex but dtype is {dtype}: its imaginary part "
+                            "would be dropped; pass a complex dtype")
         if isinstance(strength, numbers.Real) and not isinstance(strength, bool):
             kind = "classical" if method == "ruge_stuben" else "symmetric"
             strength = (kind, {"theta": float(strength)})
