@@ -36,7 +36,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   method raises `ValueError`.
 - **Iteration counts from the loop**: `SolveInfo.iter_count` (always `0`
   before) and `converged` are those of the loops of the PyTorch backend's
-  methods, of PyAMG and of SciPy's Krylov methods. New `SolveInfo` fields:
+  methods, of PyAMG and of SciPy's Krylov methods. PyAMG's `converged`, forward
+  and adjoint, also needs the solution to meet the tolerance with the given
+  matrix (`||b - A x|| < atol ||b||` for every right-hand side; one more sparse
+  product per solve), and warns when it does not although the cycles stopped
+  as converged: the cycles measure the residual with the matrix of the cached
+  multigrid hierarchy, which can belong to another matrix with the same
+  sampled values. New `SolveInfo` fields:
   `breakdown` (why an iteration stopped early) and `adjoint_iter_count`,
   `adjoint_converged`, `adjoint_breakdown`, filled in by the backward pass. The
   `info` dict of `spsolve` gets the same keys.
@@ -102,7 +108,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   side (0.3.3) was differentiated with it. The scale is now a constant; first
   derivatives are unchanged. The SciPy backend, whose adjoint
   solve runs outside the graph, raises `RuntimeError` instead of second
-  derivatives without the terms through that solve (50-100 % off).
+  derivatives without the terms through that solve (50-100 % off). The other
+  backends (cuDSS, AmgX, STRUMPACK) do not support second derivatives yet.
 - `spsolve(..., backend="pyamg")` with a `[n, K]` right-hand side (it raised).
 - The PyTorch backend no longer warns that float64 is recommended for a
   complex128 matrix.

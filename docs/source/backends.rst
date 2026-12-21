@@ -622,7 +622,9 @@ for any other solve, and that solve uses the same map::
 
 ``SolveInfo.iter_count`` and ``converged`` come from the loop of the iterative
 methods (PyTorch backend, PyAMG, SciPy's Krylov methods), and the
-``adjoint_*`` fields from the adjoint solve once a backward pass has run. CG
+``adjoint_*`` fields from the adjoint solve once a backward pass has run.
+PyAMG's ``converged`` also needs the solution to meet the tolerance with the
+given matrix, ``||b - A x||_2 < atol ||b||_2`` for every right-hand side. CG
 with one right-hand side also keeps the residual norms of its iterations in
 ``info.residual_norms``.
 
@@ -632,7 +634,9 @@ preconditioner) and of PyAMG can be differentiated again
 adjoint system with the same differentiable solve, so the second derivatives
 come from the adjoint method too and the iterations are not differentiated
 through. The SciPy backend solves its adjoint system outside the graph:
-differentiating its gradients raises ``RuntimeError``.
+differentiating its gradients raises ``RuntimeError``. The other backends
+(cuDSS, AmgX, STRUMPACK) do not support second derivatives yet: do not
+differentiate their gradients.
 
 ----
 

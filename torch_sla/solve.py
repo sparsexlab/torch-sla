@@ -572,7 +572,8 @@ def solve(
     again (``create_graph=True``, Hessian-vector products): their backward
     pass solves the adjoint system with the same differentiable solve. The
     SciPy backend solves it outside the graph, and differentiating its
-    gradients raises ``RuntimeError``.
+    gradients raises ``RuntimeError``. The other backends (cuDSS, AmgX,
+    STRUMPACK) do not support second derivatives yet.
 
     Examples
     --------

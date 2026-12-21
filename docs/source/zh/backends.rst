@@ -516,12 +516,15 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
 
 ``SolveInfo.iter_count`` 和 ``converged`` 来自迭代方法的循环(PyTorch 后端、
 PyAMG、SciPy 的 Krylov 方法);反向传播运行之后, ``adjoint_*`` 字段来自伴随求解。
+PyAMG 的 ``converged`` 还要求解在给定矩阵下满足容差,即每个右端项都有
+``||b - A x||_2 < atol ||b||_2`` 。
 单个右端项的 CG 还在 ``info.residual_norms`` 中保存各次迭代的残差范数。
 
 PyTorch 后端(每种方法,有无预处理器均可)和 PyAMG 的梯度可以再次求导
 ( ``create_graph=True`` ,例如 Hessian 向量积):反向传播用同一个可微的求解来解伴随
 系统,因此二阶导数同样来自伴随方法,而不对迭代过程求导。SciPy 后端在计算图之外求解
-其伴随系统:对它的梯度再求导会抛出 ``RuntimeError``。
+其伴随系统:对它的梯度再求导会抛出 ``RuntimeError``。其他后端(cuDSS、AmgX、
+STRUMPACK)尚不支持二阶导数:不要对它们的梯度再求导。
 
 ----
 

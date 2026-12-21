@@ -5,7 +5,9 @@ Times, on a 3-D Poisson matrix (7-point stencil, N^3 unknowns), the PCG loop
 with the built-in ``"jacobi"`` and with the same Jacobi map given as a callable
 ``r -> r / diag(A)``. The two must take the same iterations; the time per
 iteration shows what the loop costs (one transfer to the host per iteration,
-the checks for a breakdown) and what a callable adds. Run it against an older
+the checks for a breakdown) and what a callable adds. The PyAMG rows time the
+backend's V-cycle iteration (its hierarchy is set up in the warm-up run and
+reused) with the same tolerance, relative for PyAMG. Run it against an older
 checkout to compare the loop: the parts that need a callable are skipped there.
 
     python benchmarks/solvers/benchmark_callable_preconditioner.py --device cuda --sizes 64 100
@@ -23,6 +25,7 @@ import torch
 
 import torch_sla
 from torch_sla import SparseTensor, solve
+from torch_sla.backends import is_pyamg_available
 from torch_sla.backends.pytorch_backend import pcg_solve_fused
 
 
@@ -86,16 +89,20 @@ def main():
         print(f"{n:>10} {A.nnz:>10}  {'pcg_solve_fused, jacobi':<28} {res.num_iters:>6} "
               f"{t:>10.4f} {1e3 * t / max(res.num_iters, 1):>14.4f} {'':>12}")
 
-        for name, pc in (("solve, 'jacobi'", "jacobi"), ("solve, callable r / diag(A)", jacobi)):
+        variants = [("solve, 'jacobi'", dict(backend="pytorch", method="cg",
+                                             preconditioner="jacobi", atol=0.0, rtol=args.rtol)),
+                    ("solve, callable r / diag(A)", dict(backend="pytorch", method="cg",
+                                                         preconditioner=jacobi, atol=0.0,
+                                                         rtol=args.rtol))]
+        if is_pyamg_available():
+            variants.append(("solve, PyAMG ruge_stuben", dict(backend="pyamg", atol=args.rtol)))
+        for name, kwargs in variants:
             def forward():
-                return solve(SparseTensor(val, row, col, (n, n)), b, backend="pytorch",
-                             method="cg", preconditioner=pc, atol=0.0, rtol=args.rtol,
-                             return_info=True)
+                return solve(SparseTensor(val, row, col, (n, n)), b, return_info=True, **kwargs)
 
             def forward_backward():
                 v = val.clone().requires_grad_(True)
-                x = solve(SparseTensor(v, row, col, (n, n)), b, backend="pytorch", method="cg",
-                          preconditioner=pc, atol=0.0, rtol=args.rtol)
+                x = solve(SparseTensor(v, row, col, (n, n)), b, **kwargs)
                 (w * x).sum().backward()
                 return v.grad
 
