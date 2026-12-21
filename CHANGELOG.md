@@ -122,10 +122,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Under pure Neumann conditions with a coefficient jump the Galerkin products
   cancel large entries, and the zero eigenvalue of the coarsest matrix comes
   out at their round-off, of either sign (a coefficient of 1e6 on a
-  checkerboard, 144 unknowns: -3.5e-10, against entries of order 10). Its
-  inverse made the cycle indefinite (an eigenvalue of -3e10; the
-  least-squares solve of 0.4.2 kept it too), and PCG stalled at a relative
-  residual of 4e-7 to 1e-6. The coarsest matrix is now scaled by its
+  checkerboard, 144 unknowns: -3.5e-10, against entries of order 10). The
+  least-squares solve of 0.4.2 kept it: the cycle was indefinite (an
+  eigenvalue of -3e10), and PCG stalled at a relative residual of 1e-6 to
+  3e-6. The coarsest matrix is now scaled by its
   diagonal, and an eigenvalue of either sign is dropped when it is below the
   round-off of its own Galerkin product, which accounts for the cancellation:
   `n eps (s|v|)^T |R| |A| |P| (s|v|)` for its eigenvector `v` and the scaling
