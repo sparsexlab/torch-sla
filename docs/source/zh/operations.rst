@@ -503,6 +503,51 @@ matvec / ``@`` (SpMV)
 
 ----
 
+.. _op-galerkin-product:
+
+galerkin_product (``P^T A P``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``torch_sla.galerkin_product(A, P, R=None, *, max_products=None) -> SparseTensor``
+
+Galerkin 乘积 :math:`P^H A P`\ (实数 ``P`` 即 :math:`P^T A P`),或给定 ``R``
+时的 :math:`R A P`:多重网格的粗网格矩阵,或辅助空间预条件子的矩阵。结果的元素与
+``P.H() @ (A @ P)`` 相同(至舍入误差),按行、列排序,且内存有界。
+
+**示例**
+
+.. code-block:: python
+
+   import torch
+   import torch_sla
+
+   A = torch_sla.SparseTensor.tridiagonal(6, 2.0, -1.0)
+   # 相邻两个未知量聚合为一个(分片常数)
+   P = torch_sla.SparseTensor(torch.ones(6, dtype=torch.float64),
+                              torch.arange(6), torch.arange(6) // 2, (6, 3))
+   Ac = torch_sla.galerkin_product(A, P)   # [[2, -1, 0], [-1, 2, -1], [0, -1, 2]]
+
+**内存。** 在 GPU 上,两个稀疏矩阵的乘积(``torch.sparse.mm`` 与 ``@`` 调用的
+cuSPARSE SpGEMM)同时保存所有中间乘积 ``X[i, k] Y[k, j]``,双精度下每个约
+32 字节。高阶有限元的行很长,中间乘积的个数可以是结果元素个数的许多倍。
+``galerkin_product`` 把 ``P^H`` 的行分块,每块的中间乘积(由行长度精确计数)
+至多 ``2**26`` 个(双精度下约 2 GiB),且不超过空闲显存的一半;若某块仍然内存不足(``torch.cuda.OutOfMemoryError``
+或 cuSPARSE 的 ``INSUFFICIENT_RESOURCES``),则将其一分为二重新计算。
+``max_products`` 可直接指定每块的中间乘积个数。CPU 上的乘积不保存中间乘积,
+因此一次算完。操作数只排序一次,每块都是它们的切片。
+
+**对称性。** 对称(Hermitian)的 ``A`` 且 ``R = P^H`` 时,结果在舍入误差内
+对称;不做对称化。
+
+**梯度** 对 ``A``、``P``、``R`` 的值可微(一阶导数),同样按行分块计算。
+
+**可用于** :class:`~torch_sla.SparseTensor`\ (不支持批量或块矩阵)。
+
+**API** :func:`torch_sla.galerkin_product`;基准测试
+``benchmarks/ops/benchmark_galerkin_product.py``。
+
+----
+
 标量 / 结构性
 -------------
 
