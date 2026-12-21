@@ -39,6 +39,7 @@ def test_spd_cpu_direct_picks_scipy_lu():
     assert cfg.method == "lu"
 
 
+@pytest.mark.cuda
 def test_spd_bare_picks_auto_device():
     """``spd()`` alone uses whatever device is the current default."""
     cfg = SolverConfig.spd()
@@ -238,6 +239,7 @@ def test_auto_general_cpu_routes_to_scipy():
     assert cfg.backend == "scipy"
 
 
+@pytest.mark.cuda
 def test_auto_respects_explicit_device_override():
     if not torch.cuda.is_available():
         pytest.skip("no CUDA -- this test verifies the override works")

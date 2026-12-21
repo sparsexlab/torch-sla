@@ -153,6 +153,7 @@ def test_lu_on_the_cpu_is_unchanged():
     _close(lu.solve(b), torch.linalg.solve(A.to_dense(), b))
 
 
+@pytest.mark.cuda
 def test_pattern_is_validated_before_anything_is_copied():
     A, _ = _matrix("real_general", n=6)
     v, r, c = A.values, A.row_indices, A.col_indices
@@ -172,6 +173,7 @@ def test_pattern_is_validated_before_anything_is_copied():
             SparseTensor(v, r.cuda(), c.cuda(), (6, 6)).factorize()           # indices elsewhere
 
 
+@pytest.mark.cuda
 def test_free_releases_the_index_copies_and_refactor_checks_index_tensors():
     v = torch.tensor([2.0, 3.0], dtype=torch.float64)
     idx = torch.tensor([0, 1])
@@ -230,6 +232,7 @@ def test_empty_right_hand_sides():
     assert xc.shape == (2, 0, 5) and xc.dtype == torch.complex128
 
 
+@pytest.mark.cuda
 def test_bad_shapes_dtypes_devices():
     A, _ = _matrix("real_general", n=5)
     fac = A.factorize()
@@ -290,6 +293,7 @@ def test_lazily_conjugated_rhs():
 # refactor, free, the context manager, stale graphs
 # =====================================================================
 
+@pytest.mark.cuda
 def test_refactor():
     A, _ = _matrix("real_general", n=6)
     fac = A.factorize()

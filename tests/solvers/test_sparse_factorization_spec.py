@@ -260,6 +260,7 @@ def test_solve_dtype_promotion(device, matrix_dtype, b_dtype):
         assert standin.rel_err(Xb, torch.linalg.solve(Ad, Bb.to(wide).t()).t()) < tol
 
 
+@pytest.mark.cuda
 @pytest.mark.parametrize("device", DEVICES)
 def test_solve_rejects_other_precisions_and_devices(device):
     """6.2: the precision of ``b`` must be the matrix's (``TypeError``); ``b`` on another
