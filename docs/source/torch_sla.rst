@@ -77,6 +77,16 @@ Dataclass representing a single partition/subdomain for distributed computing.
 
 ----
 
+Sparse Products
+---------------
+
+galerkin_product
+~~~~~~~~~~~~~~~~
+
+.. autofunction:: torch_sla.galerkin_product
+
+----
+
 Linear Solve Functions
 ----------------------
 
@@ -284,6 +294,10 @@ Backend Availability Checks
 .. autofunction:: torch_sla.is_amgx_available
 
 .. autofunction:: torch_sla.is_strumpack_available
+
+.. autofunction:: torch_sla.is_pardiso_available
+
+.. autoexception:: torch_sla.PardisoError
 
 cuDSS plan cache
 ~~~~~~~~~~~~~~~~

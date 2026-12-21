@@ -692,13 +692,10 @@ class SparseSparseMatmulFunction(Function):
         K2, N = shape_b
         assert K == K2, f"Inner dimensions must match: {K} vs {K2}"
         
-        # Create torch sparse tensors for multiplication
-        A_coo = torch.sparse_coo_tensor(
-            torch.stack([row_a, col_a]), val_a, (M, K)
-        ).coalesce()
-        B_coo = torch.sparse_coo_tensor(
-            torch.stack([row_b, col_b]), val_b, (K, N)
-        ).coalesce()
+        # Create torch sparse tensors for multiplication (coalesced: sorted
+        # only if they are not sorted already)
+        A_coo = _coalesced_coo(row_a, col_a, val_a, (M, K))
+        B_coo = _coalesced_coo(row_b, col_b, val_b, (K, N))
         
         # Sparse @ Sparse -> Sparse
         with torch.no_grad():
@@ -729,9 +726,7 @@ class SparseSparseMatmulFunction(Function):
         if ctx.needs_input_grad[0]:
             # grad_A = (grad_C @ B^T)[A_row, A_col]
             # Keep sparse end-to-end; never materialise an (M, K) dense.
-            grad_C_coo = torch.sparse_coo_tensor(
-                torch.stack([row_c, col_c]), grad_C_values, (M, N)
-            ).coalesce()
+            grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
             B_T_coo = torch.sparse_coo_tensor(
                 torch.stack([col_b, row_b]), val_b, (N, K)
             ).coalesce()
@@ -743,13 +738,25 @@ class SparseSparseMatmulFunction(Function):
             A_T_coo = torch.sparse_coo_tensor(
                 torch.stack([col_a, row_a]), val_a, (K, M)
             ).coalesce()
-            grad_C_coo = torch.sparse_coo_tensor(
-                torch.stack([row_c, col_c]), grad_C_values, (M, N)
-            ).coalesce()
+            grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
             grad_B_sparse = torch.sparse.mm(A_T_coo, grad_C_coo)
             grad_val_b = _gather_sparse_at_coords(grad_B_sparse, row_b, col_b, N)
 
         return grad_val_a, None, None, None, grad_val_b, None, None, None
+
+
+def _coalesced_coo(row, col, values, shape):
+    """``torch.sparse_coo_tensor(...).coalesce()`` of the entries -- without
+    its sort when they are sorted by row and then column already, without
+    duplicates (as the result of a product, or a matrix that comes from CSR),
+    which one pass over the indices tells: then they are only flagged as
+    coalesced. Same indices and values either way."""
+    coo = torch.sparse_coo_tensor(torch.stack([row, col]), values, shape)
+    if row.numel() > 1:
+        key = row.long() * shape[1] + col.long()
+        if bool((key[1:] > key[:-1]).all()):
+            return coo._coalesced_(True)
+    return coo.coalesce()
 
 
 def _gather_sparse_at_coords(C_sparse, row_q, col_q, n_cols):

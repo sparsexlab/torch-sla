@@ -83,10 +83,20 @@ The current backend lineup and what each supports:
      - --
      - --
      - ✔
+   * - ``pardiso``
+     - ✔
+     - --
+     - --
+     - Cholesky (supernodal; SPD / HPD only)
+     - --
+     - ✔ (HPD)
+     - --
+     - --
+     - ✔
 
 .. note::
 
-   **All six backends are verified correct.** Each is checked against a
+   **All seven backends are verified correct.** Each is checked against a
    reference solution with the relative residual ‖Ax − b‖ / ‖b‖ at or near
    machine precision. The two direct GPU paths land well inside that
    envelope — measured ``strumpack`` ≈ ``3e-13`` and ``amgx`` ≈ ``5.6e-13``
@@ -126,6 +136,163 @@ prebuilt Windows wheel via CI is being added::
     # Grab the matching wheel from
     #   https://github.com/sparsexlab/torch-strumpack/releases
     pip install --no-deps <release-url>/torch_strumpack-...-linux_x86_64.whl
+
+----
+
+.. _pardiso-backend:
+
+The PARDISO backend
+-------------------
+
+``backend="pardiso"`` factorises a **symmetric (real) or Hermitian (complex)
+positive definite** CPU matrix as ``A = L L^H`` with the supernodal Cholesky
+factorization of Intel oneMKL PARDISO, after a nested-dissection ordering
+(METIS), and solves with the factors. It is optional and never chosen by
+``backend="auto"``:
+
+* **Install**: ``pip install torch-sla[pardiso]`` (or ``pip install mkl``).
+  torch-sla calls MKL's ``pardiso_64`` C interface through ``ctypes``;
+  nothing is compiled, so it works with any Python and PyTorch for which
+  Intel publishes ``mkl`` wheels (Linux x86_64 and Windows; none for macOS on
+  Apple silicon), or with an MKL from conda / oneAPI on the library search
+  path. It is tested on Linux x86_64 only: **Windows is not tested**. Without
+  it ``torch_sla.is_pardiso_available()`` is ``False`` and asking for the
+  backend raises ``RuntimeError`` saying what to install.
+* **Which MKL**: the first ``mkl_rt`` found, in this order: one the process
+  has loaded already (Linux and macOS, by its file name -- for instance
+  through a NumPy or SciPy built with MKL -- so that one process does not run
+  two MKLs); the files of the installed ``mkl`` package; the library
+  directories of the Python installation (``lib``; on Windows
+  ``Library\bin``, ``DLLs``, ``bin``); the dynamic loader's search path
+  (``LD_LIBRARY_PATH``, ``PATH``). On Windows the library's directory stays on
+  the DLL search path while it is used, since MKL loads its other libraries
+  from there.
+* **Use**: ``A.solve(b, backend="pardiso")``, ``spsolve(..., backend="pardiso")``,
+  or ``A.factorize(backend="pardiso")`` to keep the factors for many solves.
+  ``matrix_type`` may be ``"auto"``, ``"spd"`` or ``"hpd"``; the other types
+  raise ``ValueError``.
+* **Checks**: PARDISO reads one triangle (what it factorises is the upper
+  one), so the matrix is first checked to be symmetric / Hermitian up to
+  round-off, entry by entry in the units of the diagonal:
+  ``|a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|)``, with ``sqrt(eps)``
+  1.5e-8 in double and 3.5e-4 in single precision; else ``ValueError`` -- a
+  Dirichlet row imposed on the row only, for instance, is caught. Scaling rows
+  and columns by a diagonal matrix does not change the test, so a large
+  penalty on some rows does not loosen it on the others. In these units the
+  round-off asymmetry was at most ``1 eps`` for finite-element matrices and
+  Galerkin products ``P^T A P``, and ``2.5e4 eps`` (5.6e-12) for TensorMesh's
+  ``G^T A G``, in which the curl-curl part cancels. ``check_residual``
+  measures the residual against the matrix as given. A matrix that is not
+  positive definite fails the
+  factorization (a non-positive pivot): :class:`~torch_sla.PardisoError` with
+  ``error == -4``, or, with ``on_failure="fallback"``, a
+  :class:`~torch_sla.SolverFallbackWarning` and a solve by SuperLU.
+* **Reuse and gradients**: one factorization serves every right-hand side,
+  the adjoint solve (``A^H = A``) and the backward pass;
+  :meth:`~torch_sla.SparseFactorization.refactor` reruns the numerical
+  factorization only. The gradient with respect to the values is taken with
+  respect to every stored entry, as for cuDSS's symmetric types: exact for
+  perturbations that keep the matrix symmetric / Hermitian.
+* **Precision**: float64 / complex128; float32 / complex64 are factorised in
+  single precision.
+* **Threads**: PARDISO runs on the OpenMP threads of the threading layer that
+  ``mkl_rt`` picks when it is loaded. In a process with PyTorch on Linux,
+  whose wheels load GNU OpenMP (``libgomp``), that is MKL's GNU layer, also
+  with ``MKL_THREADING_LAYER=INTEL``: MKL and PyTorch share one OpenMP
+  runtime, and PARDISO's thread count is PyTorch's -- ``torch.set_num_threads``
+  sets both -- unless ``MKL_NUM_THREADS`` (or
+  ``MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_PARDISO=<n>"``) is set before the first
+  call. Without GNU OpenMP in the process it is Intel OpenMP. (Measured with
+  MKL 2026.3 and PyTorch 2.10 on Linux.) A factorization keeps the thread
+  count it was made with for its refactorizations, solves and release: a
+  numerical factorization on fewer threads than its analysis crashed,
+  hung or reported a positive definite matrix as not positive definite.
+* **Licences**: the binding is torch-sla's own code (Apache-2.0). MKL is not
+  shipped with torch-sla; ``pip install mkl`` installs Intel's packages:
+  ``mkl``, ``tbb`` and ``tcmlib`` under the Intel Simplified Software License,
+  ``intel-openmp`` and ``intel-cmplr-lib-ur`` under the Intel End User License
+  Agreement for Developer Tools, and ``umf`` under Apache-2.0 with LLVM
+  exceptions. None of them puts terms on code that calls the library.
+
+**Measured** with ``benchmarks/solvers/benchmark_pardiso_cholesky.py`` on an
+AMD EPYC 9654 (16 cores), float64, PyTorch 2.10, MKL 2026.3. The matrices are
+those of ``Q_k`` finite elements for ``-div grad u + u`` on square / cube
+grids. The table gives the time of the factorization (with the analysis) and
+the peak memory it adds, against SciPy's SuperLU (``backend="scipy"``):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Matrix
+     - Rows
+     - SuperLU
+     - PARDISO, 16 threads
+     - PARDISO, 1 thread
+   * - 2-D, Q1
+     - 100 489
+     - 0.55 s, 410 MiB
+     - 0.21 s, 211 MiB
+     - 0.28 s, 151 MiB
+   * - 2-D, Q2
+     - 100 489
+     - 1.07 s, 582 MiB
+     - 0.33 s, 225 MiB
+     - 0.38 s, 204 MiB
+   * - 3-D, Q1
+     - 103 823
+     - 152 s, 9.0 GiB
+     - 0.94 s, 698 MiB
+     - 3.2 s, 606 MiB
+   * - 3-D, Q2
+     - 103 823
+     - 220 s, 9.9 GiB
+     - 1.5 s, 897 MiB
+     - 4.1 s, 831 MiB
+   * - 3-D, Q1
+     - 262 144
+     - 1 429 s, 38.0 GiB
+     - 3.0 s, 2.1 GiB
+     - 17.4 s, 1.9 GiB
+   * - 2-D, Q1
+     - 1 000 000
+     - 13.7 s, 4.8 GiB
+     - 2.9 s, 2.0 GiB
+     - 3.9 s, 1.5 GiB
+   * - 2-D, Q2
+     - 1 002 001
+     - 38.3 s, 7.2 GiB
+     - 4.0 s, 2.4 GiB
+     - 5.0 s, 1.9 GiB
+   * - 3-D, Q1
+     - 1 000 000
+     - ``MemoryError`` after 24 min
+     - 30 s, 11.7 GiB
+     - 247 s, 11.1 GiB
+
+At 1 000 000 rows in 3-D, SuperLU stopped with ``MemoryError`` after 24
+minutes with 31 GiB in use, of the 128 GiB available (SciPy's SuperLU counts
+the entries of its factors in 32-bit integers). On the curl-curl and div-div
+matrices (plus mass) of TensorMesh's Nédélec and Raviart-Thomas elements, of
+216 372 to 319 560 rows, PARDISO factorizes in 2.2 to 4.7 s with 1.0 to
+1.9 GiB, where SuperLU takes 963 s and 28 GiB (Nédélec, degree 2), 402 s and
+15 GiB (Raviart-Thomas, degree 2), and did not finish in 30 minutes
+(Nédélec, degree 1).
+
+In the backward pass of ``spsolve`` PARDISO solves with the factors it already
+has (0.004 to 0.4 s), where SuperLU factorizes again, for as long as the
+forward pass. The gradients agree with SuperLU's to the conditioning of the
+matrix (2e-13 to 6e-10 relative). SuperLU with a symmetric ordering
+(``permc_spec="MMD_AT_PLUS_A"``) factorizes 1.8 to 8 times faster than with
+its default, but still 1.5 to 3.5 times slower than PARDISO in 2-D, 19 to 71
+times slower in 3-D and 25 to 240 times slower on the TensorMesh matrices. The
+first factorization in a process also loads MKL's
+kernels: up to 2.5 s from a network file system.
+
+References: O. Schenk and K. Gärtner, *Solving unsymmetric sparse systems of
+linear equations with PARDISO*, Future Generation Computer Systems 20(3),
+475-487, 2004; G. Karypis and V. Kumar, *A fast and high quality multilevel
+scheme for partitioning irregular graphs*, SIAM Journal on Scientific
+Computing 20(1), 359-392, 1998.
 
 ----
 
@@ -181,6 +348,14 @@ which OS each one builds on today.
        CUDA boxes get GPU V-cycles. The cycle (l1-Jacobi smoothing, the
        coarsest level inverted once at setup) is a fixed symmetric positive
        definite preconditioner for every symmetric positive definite matrix.
+   * - ``pardiso``
+     - ✔ (x86_64)
+     - ✔
+     - --
+     - Intel oneMKL PARDISO through ``ctypes``; needs ``mkl``
+       (``pip install torch-sla[pardiso]``). Tested on Linux x86_64; Windows
+       has ``mkl`` wheels but is not tested. Intel ships no MKL for Apple
+       silicon.
 
 ----
 
@@ -195,6 +370,8 @@ When ``backend="auto"`` picks what
 * **CPU tensors, small / medium**: prefer ``scipy`` LU.
 * **CPU tensors, large or repeated**: ``pytorch`` CG / BiCGStab keeps the
   memory footprint flat.
+* ``pardiso`` is never picked automatically: ask for it for a symmetric /
+  Hermitian positive definite CPU matrix.
 
 Override via ``backend="..."`` whenever you need exact control (e.g.
 ``backend="cudss"`` to force a direct GPU solve on NVIDIA, or
