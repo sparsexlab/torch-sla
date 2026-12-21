@@ -148,14 +148,16 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
             numbered node by node (``u_x, u_y, u_z`` of node 0, then of node
             1, ...): smoothed aggregation coarsens the nodes, not the single
             unknowns (PyAMG's BSR form). ``n`` must be a multiple of it.
-            Default 1.
+            Default 1. A matrix numbered component by component is taken
+            too, but gives a poor hierarchy: permute it first.
         near_null_space : tensor or array of shape [n, m], optional
             The vectors that ``A`` (nearly) annihilates away from Dirichlet
             boundaries, which the coarse levels must represent: for linear
             elasticity the rigid-body modes (``m = 6`` in 3-D, 3 in 2-D).
             Smoothed aggregation interpolates them exactly on every
             aggregate. Default: the constant vector of every unknown of a
-            node (``m = block_size``). PyAMG calls it ``B``.
+            node (``m = block_size``). PyAMG calls it ``B``. Complex vectors
+            need a complex matrix.
         seed : int or None
             The seed of NumPy's global random state during PyAMG's setup,
             which is restored after. Smoothed aggregation (its spectral
@@ -207,7 +209,8 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
         ``config`` of an unsupported type; a dtype other than float32,
         float64, complex64 and complex128, or for ``backend="amgx"`` other
         than float32 and float64; a complex matrix with
-        ``method="ruge_stuben"``.
+        ``method="ruge_stuben"``; a complex ``near_null_space`` for a real
+        matrix.
     NotImplementedError
         ``block_size`` > 1 or ``near_null_space`` with ``backend="amgx"``.
     ImportError
@@ -459,7 +462,7 @@ def _setup_pyamg(val, row, col, shape, backend, options):
     if "config" in options:
         raise _unexpected(backend, "pyamg", ["config"],
                           "method, strength, max_levels, max_coarse, smoother, omega, "
-                          "sweeps, seed and PyAMG's options")
+                          "sweeps, seed, block_size, near_null_space and PyAMG's options")
     own = [name for name in _PYAMG_CYCLE_OPTIONS if name in options]
     if own:
         raise ValueError(f"PyAMG's options {', '.join(own)} configure PyAMG's own cycle, which "
@@ -483,7 +486,7 @@ def _setup_pyamg(val, row, col, shape, backend, options):
         raise ValueError(f"block_size {block_size} does not divide the size {shape[0]} of "
                          f"the matrix")
     if near_null_space is not None:
-        options["B"] = _near_null_space(near_null_space, shape[0])
+        options["B"] = _near_null_space(near_null_space, shape[0], complex_matrix=val.is_complex())
     strength = options.pop("strength", None)
     if strength is None:
         strength = 0.25 if method == "ruge_stuben" else 0.0
@@ -506,8 +509,9 @@ def _setup_pyamg(val, row, col, shape, backend, options):
         hierarchy = PyAMGHierarchy.from_coo(val, row, col, shape, **setup)
     else:
         import scipy.sparse as sp
-        A = sp.coo_matrix((val.cpu().numpy(), (row.cpu().numpy(), col.cpu().numpy())),
-                          shape=shape).tocsr()
+        # resolve a lazy conjugate or negative view, which .numpy() refuses
+        A = sp.coo_matrix((val.resolve_conj().resolve_neg().cpu().numpy(),
+                           (row.cpu().numpy(), col.cpu().numpy())), shape=shape).tocsr()
         # PyAMG's form of a system: dense block_size x block_size blocks, one per
         # pair of coupled nodes; smoothed aggregation then aggregates nodes.
         hierarchy = PyAMGHierarchy.from_scipy_csr(
@@ -522,15 +526,19 @@ def _setup_pyamg(val, row, col, shape, backend, options):
     return hierarchy, resolved
 
 
-def _near_null_space(B, n: int):
+def _near_null_space(B, n: int, *, complex_matrix: bool):
     """``B`` as a C-contiguous NumPy array ``[n, m]`` of float64 (complex128 for
     complex vectors) for PyAMG, on the CPU."""
     import numpy as np
     if isinstance(B, Tensor):
-        B = B.detach().cpu().resolve_conj().numpy()
+        B = B.detach().cpu().resolve_conj().resolve_neg().numpy()
     B = np.asarray(B)
     if not np.issubdtype(B.dtype, np.number):
         raise TypeError(f"near_null_space must be numeric, got {B.dtype}")
+    if np.iscomplexobj(B) and not complex_matrix:
+        # PyAMG would cast the vectors to the real dtype of the matrix
+        raise TypeError(f"near_null_space is complex ({B.dtype}) but the matrix is real: "
+                        "the imaginary part would be dropped; pass real vectors")
     B = np.ascontiguousarray(B, dtype=np.complex128 if np.iscomplexobj(B) else np.float64)
     if B.ndim == 1:
         B = B[:, None]
@@ -586,8 +594,9 @@ def _setup_amgx(val, row, col, shape, backend, options):
         _positive_int("block_size", options["block_size"])
     if _systems(options):
         raise NotImplementedError(_AMGX_NO_BLOCKS)
-    options.pop("block_size", None)
-    options.pop("near_null_space", None)
+    # what is left of the systems options are their defaults
+    for name in ("block_size", "near_null_space", "B"):
+        options.pop(name, None)
     config = options.pop("config", None)
     if options:
         raise _unexpected(backend, "amgx", options, "config")

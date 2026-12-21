@@ -651,6 +651,21 @@ AmgX takes no near-null space. ``benchmarks/solvers/benchmark_systems_amg.py``
 compares systems AMG with scalar and component-wise AMG on 3-D elasticity
 and on vector Laplacians with coefficient jumps.
 
+.. warning::
+
+   ``block_size`` takes the unknowns numbered node by node (``u_x, u_y,
+   u_z`` of node 0, then of node 1, ...). A matrix numbered component by
+   component (all ``u_x``, then all ``u_y``, ...) is accepted, but its
+   blocks then hold one component of neighbouring nodes and the hierarchy
+   is poor (3-D elasticity, ``n = 8`` and 16: 32 and 50 CG iterations,
+   against 24 and 26 numbered node by node): permute such a matrix to the
+   node-by-node numbering first. On a vector Laplacian in the coupled form
+   ``(alpha curl u, curl v) + (alpha div u, div v)`` with a large jump in
+   ``alpha`` the iterations still grow with refinement (21 to 126 from
+   ``n = 8`` to 48, component-wise AMG 32 to 212): in the high-``alpha``
+   cells every harmonic gradient field has small energy, more fields than a
+   near-null space of a few vectors represents.
+
 ----
 
 Future backends (roadmap)

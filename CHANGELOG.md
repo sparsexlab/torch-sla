@@ -65,7 +65,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NotImplementedError` for these options: torch-amgx uploads every matrix and
   vector with AmgX block size 1 (`block_dimx = block_dimy = 1` in
   `AMGX_matrix_upload_all`, `block_dim = 1` in `AMGX_vector_upload`), and
-  AmgX takes no near-null space.
+  AmgX takes no near-null space; it takes their defaults (`block_size=1`,
+  `near_null_space=None`, `B=None`). A complex near-null space for a real
+  matrix raises `TypeError` (its imaginary part would be dropped). A matrix
+  numbered component by component is accepted but gives a poor hierarchy
+  (3-D elasticity: 32 and 50 iterations against 24 and 26 at 1944 and
+  13 872 unknowns); the documentation says to permute it first.
 
 ### Changed
 

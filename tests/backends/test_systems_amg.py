@@ -148,12 +148,21 @@ def test_systems_arguments_raise_before_any_setup():
         amg(A, block_size=3, near_null_space=B, B=B)
     with pytest.raises(TypeError, match="numeric"):
         amg(A, block_size=3, near_null_space=np.full((n, 1), "x"))
+    # complex vectors for a real matrix would lose their imaginary part
+    for complex_modes in (B * (1 + 1j), torch.from_numpy(B).to(torch.complex128)):
+        with pytest.raises(TypeError, match="complex"):
+            amg(A, block_size=3, near_null_space=complex_modes)
     # AmgX: no block systems through torch-amgx, said before anything else
     for options in ({"block_size": 3}, {"near_null_space": B}):
         with pytest.raises(NotImplementedError, match="block_dimx = block_dimy = 1"):
             amg(A, backend="amgx", **options)
     with pytest.raises(ValueError, match="block_size must be a positive integer"):
         amg(A, backend="amgx", block_size=0)
+    # the defaults of the systems options are taken (the matrix here is not on CUDA)
+    for options in ({}, {"block_size": 1}, {"block_size": None}, {"near_null_space": None},
+                    {"B": None}):
+        with pytest.raises(ValueError, match="CUDA"):
+            amg(A, backend="amgx", **options)
 
 
 def test_auto_takes_pyamg_for_systems(monkeypatch):
@@ -215,14 +224,29 @@ def test_interpolation_reproduces_the_rigid_body_modes():
 @pytest.mark.parametrize("kind", ["elasticity", "curl-div"])
 def test_systems_cycle_is_spd(kind):
     A, xyz = system(3 if kind == "elasticity" else 4, kind)
-    B = rigid_body_modes(xyz) if kind == "elasticity" else None
-    M = amg(A, block_size=3, near_null_space=B)
-    BA = full_basis(M, A.shape[0])
-    assert float((BA - BA.T).abs().max()) <= 1e-12 * float(BA.abs().max())
-    lam = spectrum(A, BA)
+    modes = rigid_body_modes(xyz) if kind == "elasticity" else None
+    M = amg(A, block_size=3, near_null_space=modes)
+    B = full_basis(M, A.shape[0])  # the matrix of the cycle
+    assert float((B - B.T).abs().max()) <= 1e-12 * float(B.abs().max())
+    lam = spectrum(A, B)
     assert lam.min() > 0 and lam.max() <= 1 + 1e-10
     r = torch.randn(A.shape[0], dtype=DT, generator=torch.Generator().manual_seed(2))
     assert torch.equal(M(r), M(r))
+
+
+@needs_pyamg
+def test_lazy_conjugate_values_on_the_block_path():
+    """A lazy conjugate view of the values (``val.conj()``, which ``.numpy()``
+    refuses) gives the cycle of the resolved values."""
+    A, _ = system(2, "elasticity")
+    K = sp.tril(A, -1)
+    H = (A + 0.1j * (K - K.T)).tocsr()  # Hermitian, the pattern of A
+    val, row, col, shape = coo(H)
+    lazy = val.conj()
+    assert lazy.is_conj()
+    r = torch.randn(shape[0], dtype=torch.complex128, generator=torch.Generator().manual_seed(4))
+    M = amg((lazy, row, col, shape), block_size=3)
+    assert torch.equal(M(r), amg((lazy.resolve_conj(), row, col, shape), block_size=3)(r))
 
 
 @needs_pyamg
