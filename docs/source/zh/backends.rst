@@ -169,7 +169,8 @@ MSVC 编译的 PyTorch(纯净环境下求解的相对残差约 1.7e-16);经 CI �
      - setup 阶段经可选依赖 ``pyamg``(``pip install pyamg``)在 CPU 上
        运行;V-cycle 通过 ``torch.sparse`` 分派,因此 cycle 本身会在矩阵
        所在的任意设备上运行。**跨平台 AMG**:macOS 得到 CPU AMG,
-       CUDA 机器得到 GPU V-cycle。
+       CUDA 机器得到 GPU V-cycle。该 cycle(l1-Jacobi 光滑,最粗层在 setup
+       时一次求逆)对任意对称正定矩阵都是固定的对称正定预处理器。
 
 ----
 

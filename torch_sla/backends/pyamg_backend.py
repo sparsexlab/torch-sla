@@ -26,12 +26,22 @@ Two entry points are exposed:
 
 A :class:`PyAMGHierarchy` is also exported for power users who want to
 hold the hierarchy explicitly (e.g. for solver caching).
+
+The V-cycle is a fixed linear map: the coarsest level is inverted once at
+setup, and two applications of the cycle to the same vector give the same
+result -- bitwise on the CPU; on CUDA up to the round-off of cuSPARSE's
+sparse products, which are not bitwise reproducible. With the default
+l1-Jacobi smoother it is symmetric positive definite for every symmetric
+positive definite matrix, so it is a valid preconditioner for conjugate
+gradients (see :class:`PyAMGHierarchy`).
 """
 from __future__ import annotations
 
+import math
+import numbers
 import warnings
 from dataclasses import dataclass, field
-from typing import List, Literal, Optional, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 
 import numpy as np
 import torch
@@ -67,6 +77,19 @@ def is_pyamg_available() -> bool:
         return False
 
 
+#: Smoothers of the V-cycle and their default weights ``omega``. The
+#: l1-Jacobi weight 4/3 lies inside the interval ``(0, 2)`` in which the
+#: smoother converges for every symmetric positive definite matrix, and makes
+#: it coincide with point Jacobi at weight 2/3 on the interior rows of the
+#: usual Laplacian stencils (see :class:`PyAMGHierarchy`).
+SMOOTHERS = {"l1_jacobi": 4.0 / 3.0, "jacobi": 2.0 / 3.0}
+
+#: Coarsest levels with up to this many rows are inverted once as dense
+#: matrices (128 MiB in float64 at the limit); larger ones are factored by
+#: SciPy's SuperLU, which applies them on the CPU.
+DENSE_COARSE_MAX = 4096
+
+
 # ====================================================================== #
 # Hierarchy representation
 # ====================================================================== #
@@ -74,11 +97,15 @@ def is_pyamg_available() -> bool:
 class _Level:
     """One level of the AMG hierarchy as torch.sparse operators."""
     A: Tensor                  # n x n CSR
-    D_inv: Tensor              # n,  -- 1/diag(A) cached for Jacobi smoother
+    D_inv: Tensor              # n, -- inverse diagonal of the smoother:
+                               # 1 / rowsum|A| (l1_jacobi) or 1 / diag(A) (jacobi)
     R: Optional[Tensor] = None # n_coarse x n  (None on the coarsest level)
     P: Optional[Tensor] = None # n x n_coarse  (None on the coarsest level)
-    # Dense LU on the coarsest level so we can solve A_c y = r_c exactly.
+    # Coarsest level: its (pseudo-)inverse, computed once at setup and
+    # applied as a matrix product ...
     A_dense_inv: Optional[Tensor] = None
+    # ... or, above DENSE_COARSE_MAX rows, its SciPy SuperLU factorization.
+    coarse_lu: Optional[Any] = None
 
 
 def _scipy_csr_to_torch_sparse(A_csr, *, dtype: torch.dtype,
@@ -98,6 +125,109 @@ def _scipy_diag(A_csr) -> np.ndarray:
     return np.asarray(A_csr.diagonal())
 
 
+def _check_smoother(smoother: str, omega: Optional[float]) -> None:
+    if smoother not in SMOOTHERS:
+        raise ValueError(f"smoother must be one of {tuple(SMOOTHERS)}, got {smoother!r}")
+    if omega is not None and (isinstance(omega, bool) or not isinstance(omega, numbers.Real)
+                              or not (math.isfinite(omega) and omega > 0)):
+        raise ValueError(f"omega must be a positive number, got {omega!r}")
+
+
+def _smoother_diagonal(A_csr, smoother: str) -> np.ndarray:
+    """The diagonal ``d`` of the smoother ``x <- x + omega d^{-1} (b - A x)``.
+
+    ``"l1_jacobi"``: the row sums of ``|A|``; ``"jacobi"``: the diagonal of
+    ``A``. Zero entries (an empty row) are replaced by 1 so that ``1 / d``
+    stays finite; such a row acts as the identity in the smoother.
+    """
+    if smoother == "l1_jacobi":
+        d = np.asarray(abs(A_csr).sum(axis=1), dtype=np.float64).ravel()
+    else:
+        d = np.real(_scipy_diag(A_csr)).astype(np.float64)
+        # Guard against zero diagonal entries (shouldn't happen for AMG
+        # but defensive: replace zeros with 1 so D_inv stays finite;
+        # those rows act as identity in the smoother, which is fine
+        # because the matrix at that row is structurally null anyway.)
+    return np.where(np.abs(d) > 1e-30, d, 1.0)
+
+
+def _coarse_inverse(dense: Tensor) -> Tensor:
+    """The (pseudo-)inverse of the coarsest matrix, in the precision of ``dense``.
+
+    A Hermitian positive definite matrix is inverted from its Cholesky factor.
+    A Hermitian one that is singular, numerically singular (a ratio of the
+    smallest to the largest pivot below ``n eps``) or indefinite gets the
+    pseudo-inverse from its eigendecomposition, which drops the eigenvalues
+    below ``n eps max|lambda|`` (the coarsest matrix of a problem with a null
+    space, such as pure Neumann conditions). Both are symmetrised. Any other
+    matrix is inverted by LU, or by the SVD-based pseudo-inverse when that
+    fails.
+    """
+    n = dense.shape[0]
+    if n == 0:
+        return dense.clone()
+    scale = float(dense.abs().max())
+    if not math.isfinite(scale):
+        raise ValueError("the coarsest matrix of the AMG hierarchy is not finite")
+    if scale == 0.0:
+        return torch.zeros_like(dense)
+    eps = torch.finfo(dense.real.dtype).eps
+    if float((dense - dense.mH).abs().max()) <= math.sqrt(eps) * scale:
+        dense = (dense + dense.mH) / 2
+        factor, info = torch.linalg.cholesky_ex(dense)
+        pivots = torch.diagonal(factor).real
+        if int(info) == 0 and float(pivots.min() / pivots.max()) ** 2 > n * eps:
+            inverse = torch.cholesky_inverse(factor)
+        else:
+            w, V = torch.linalg.eigh(dense)
+            keep = w.abs() > n * eps * float(w.abs().max())
+            inverse = (V[:, keep] / w[keep]) @ V[:, keep].mH
+        return (inverse + inverse.mH) / 2
+    inverse, info = torch.linalg.inv_ex(dense)
+    if int(info) != 0 or not bool(torch.isfinite(inverse).all()):
+        inverse = torch.linalg.pinv(dense)
+    return inverse
+
+
+def _coarse_operator(A_csr, *, dtype: torch.dtype, device: torch.device
+                     ) -> Tuple[Optional[Tensor], Optional[Any]]:
+    """``(A_dense_inv, coarse_lu)`` of the coarsest level, built once at setup.
+
+    Up to :data:`DENSE_COARSE_MAX` rows the inverse is computed in double
+    precision on the CPU (:func:`_coarse_inverse`) and moved to ``device``;
+    above, SciPy's SuperLU factors the matrix, or, if it is singular, the
+    dense pseudo-inverse is used after all (with a warning on its memory).
+    """
+    work = np.complex128 if np.iscomplexobj(A_csr.data) else np.float64
+    n = A_csr.shape[0]
+    if n > DENSE_COARSE_MAX:
+        from scipy.sparse.linalg import splu
+        try:
+            lu = splu(A_csr.tocsc().astype(work))
+            pivots = np.abs(lu.U.diagonal())
+            # A pivot ratio at the round-off: numerically singular (SuperLU
+            # raises only for an exactly zero pivot).
+            if pivots.size and pivots.min() > n * np.finfo(np.float64).eps * pivots.max():
+                return None, lu
+        except RuntimeError:            # SuperLU: "Factor is exactly singular"
+            pass
+        warnings.warn(
+            f"the coarsest AMG level ({n} rows) is singular; its dense "
+            "pseudo-inverse is used instead of a sparse factorization. Pass a "
+            "larger max_levels or a smaller max_coarse for a smaller coarsest "
+            "level."
+        )
+    dense = torch.from_numpy(np.asarray(A_csr.toarray(), dtype=work))
+    return _coarse_inverse(dense).to(dtype=dtype, device=device), None
+
+
+def _spmv(A: Tensor, x: Tensor) -> Tensor:
+    """``A @ x`` for a sparse ``A`` and a vector ``[n]`` or a block ``[n, k]``."""
+    if x.dim() == 1:
+        return torch.sparse.mm(A, x.unsqueeze(1)).squeeze(1)
+    return torch.sparse.mm(A, x)
+
+
 @dataclass
 class PyAMGHierarchy:
     """Captured PyAMG multigrid hierarchy in torch.sparse form.
@@ -105,10 +235,50 @@ class PyAMGHierarchy:
     The hierarchy is built once on CPU by PyAMG and then materialised as
     a list of :class:`_Level` objects whose ``A`` / ``R`` / ``P``
     operators are :class:`torch.sparse_csr_tensor` instances on
-    :attr:`device`. The coarsest level additionally caches a dense
-    inverse so the coarse solve is a single matvec.
+    :attr:`device`. The coarsest level is inverted once at setup, so the
+    coarse solve of every cycle is a matrix product.
 
     Build via :meth:`from_scipy_csr` or :meth:`from_coo`.
+
+    **The V-cycle.** On every level but the coarsest, ``num_pre_smooth``
+    smoothing sweeps ``x <- x + omega * D^{-1} (b - A x)`` (from ``x = 0``),
+    the coarse-grid correction ``x <- x + P V(R (b - A x))``, and
+    ``num_post_smooth`` sweeps; on the coarsest level the product with the
+    inverse computed at setup. The smoother is chosen by :attr:`smoother`:
+
+    * ``"l1_jacobi"`` (default): ``D = diag(sum_j |a_ij|)``, the row sums of
+      ``|A_l|``, and ``omega = 4/3``. The spectrum of ``D^{-1} A_l`` lies in
+      ``(0, 1]`` for every symmetric positive definite ``A_l``, so every sweep
+      with ``0 < omega < 2`` reduces the error in the energy norm without an
+      eigenvalue estimate (the l1 smoothers of Baker, Falgout, Kolev and Yang,
+      *Multigrid smoothers for ultraparallel computing*, SIAM J. Sci. Comput.
+      33, 2011; the ``JACOBI_L1`` smoother of AmgX and relaxation type 18 of
+      hypre's BoomerAMG). On a row whose off-diagonal entries are
+      non-positive and sum to ``-a_ii`` (an interior row of the usual
+      Laplacian stencils) ``D`` is ``2 a_ii``, and the sweep with the default
+      weight is the point Jacobi sweep with weight 2/3, the classical
+      smoothing weight (Briggs, Henson and McCormick, *A Multigrid Tutorial*,
+      2nd ed., SIAM, 2000).
+    * ``"jacobi"``: point Jacobi, ``D = diag(A_l)``, ``omega = 2/3`` (the
+      smoother of torch-sla 0.4.2 and earlier). It reduces the error only
+      while ``omega * lambda_max(D^{-1} A_l) < 2`` on every level. Matrices
+      whose rows are far from diagonally dominant (high-order finite
+      elements, for instance) violate that: the cycle then diverges as a
+      solver and can be indefinite as a preconditioner.
+
+    The cycle is a fixed linear map ``B``. For a symmetric (Hermitian)
+    matrix it is symmetric to round-off -- the restriction is ``R = P^T``
+    (``P^H``) as PyAMG builds it for symmetric problems, the Jacobi-type
+    smoothers are symmetric, and the default ``num_pre_smooth ==
+    num_post_smooth`` makes the sweeps after the coarse-grid correction the
+    adjoint of those before -- and with smoothers that reduce the error in
+    the energy norm it is positive definite (Xu and Zikatanov, *Algebraic
+    multigrid methods*, Acta Numerica 26, 2017): with ``"l1_jacobi"`` for
+    every symmetric positive definite matrix. Unequal sweep counts give a
+    non-symmetric cycle, which conjugate gradients cannot use.
+
+    ``__call__`` / :meth:`v_cycle` take a vector ``[n]`` or a block of
+    vectors ``[n, k]`` (one cycle per column).
     """
     levels: List[_Level] = field(default_factory=list)
     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
@@ -117,6 +287,10 @@ class PyAMGHierarchy:
     num_pre_smooth: int = 1
     num_post_smooth: int = 1
     cycle: Literal["V"] = "V"
+    smoother: Literal["l1_jacobi", "jacobi"] = "l1_jacobi"
+    #: Smoother weight; ``None`` means the default of :attr:`smoother`
+    #: (4/3 for ``"l1_jacobi"``, 2/3 for ``"jacobi"``).
+    omega: Optional[float] = None
 
     # ------------------------------------------------------------------ #
     # Construction
@@ -132,6 +306,8 @@ class PyAMGHierarchy:
                        max_levels: int = 10,
                        max_coarse: int = 64,
                        strength: float = 0.25,
+                       smoother: Literal["l1_jacobi", "jacobi"] = "l1_jacobi",
+                       omega: Optional[float] = None,
                        **kwargs) -> "PyAMGHierarchy":
         """Build a hierarchy from a scipy CSR matrix.
 
@@ -145,11 +321,26 @@ class PyAMGHierarchy:
             Device and dtype of the resulting :class:`torch.sparse`
             operators. Default: CPU + float64.
         num_pre_smooth, num_post_smooth : int
-            Jacobi smoothing iterations per level.
+            Smoothing sweeps before and after the coarse-grid correction on
+            every level. Keep them equal for a symmetric cycle.
         max_levels, max_coarse, strength :
             Forwarded to PyAMG (level cap, coarse-grid size cap,
             strength-of-connection threshold).
+        smoother : ``"l1_jacobi"`` | ``"jacobi"``
+            The smoother of the V-cycle (see :class:`PyAMGHierarchy`).
+            Default ``"l1_jacobi"``, convergent for every symmetric positive
+            definite matrix; ``"jacobi"`` is the point Jacobi smoother of
+            torch-sla 0.4.2 and earlier.
+        omega : float, optional
+            Smoother weight. Default: 4/3 for ``"l1_jacobi"`` (any value in
+            ``(0, 2)`` keeps it convergent), 2/3 for ``"jacobi"``.
+        **kwargs
+            Forwarded to PyAMG's ``ruge_stuben_solver`` or
+            ``smoothed_aggregation_solver`` (e.g. ``CF``, ``B``). PyAMG's
+            own smoother options (``presmoother``, ``postsmoother``) and
+            coarse solver configure PyAMG's cycle, which is not used here.
         """
+        _check_smoother(smoother, omega)
         pyamg = _load_pyamg()
         if method == "ruge_stuben":
             ml = pyamg.ruge_stuben_solver(
@@ -163,43 +354,50 @@ class PyAMGHierarchy:
             )
         else:
             raise ValueError(f"Unknown method {method!r}")
+        return cls._from_levels(ml.levels, method=method, device=device, dtype=dtype,
+                                num_pre_smooth=num_pre_smooth,
+                                num_post_smooth=num_post_smooth,
+                                smoother=smoother, omega=omega)
 
+    @classmethod
+    def _from_levels(cls, scipy_levels, *, method: str = "ruge_stuben",
+                     device: Optional[torch.device] = None,
+                     dtype: Optional[torch.dtype] = None,
+                     num_pre_smooth: int = 1, num_post_smooth: int = 1,
+                     smoother: str = "l1_jacobi",
+                     omega: Optional[float] = None) -> "PyAMGHierarchy":
+        """The hierarchy of a sequence of levels with SciPy sparse ``A`` and,
+        on every level but the coarsest, ``R`` and ``P`` (PyAMG's
+        ``MultilevelSolver.levels``)."""
+        _check_smoother(smoother, omega)
         device = torch.device(device) if device is not None else torch.device("cpu")
         dtype = dtype if dtype is not None else torch.float64
 
         levels: List[_Level] = []
-        for i, lvl in enumerate(ml.levels):
+        for i, lvl in enumerate(scipy_levels):
             A_t = _scipy_csr_to_torch_sparse(lvl.A, dtype=dtype, device=device)
-            diag = _scipy_diag(lvl.A).astype(np.float64)
-            # Guard against zero diagonal entries (shouldn't happen for AMG
-            # but defensive: replace zeros with 1 so D_inv stays finite;
-            # those rows act as identity in the smoother, which is fine
-            # because the matrix at that row is structurally null anyway.)
-            diag = np.where(np.abs(diag) > 1e-30, diag, 1.0)
-            D_inv = torch.from_numpy(1.0 / diag).to(dtype=dtype, device=device)
+            D_inv = torch.from_numpy(1.0 / _smoother_diagonal(lvl.A, smoother)).to(
+                dtype=dtype, device=device)
 
             R = (_scipy_csr_to_torch_sparse(lvl.R, dtype=dtype, device=device)
                  if (hasattr(lvl, "R") and lvl.R is not None) else None)
             P = (_scipy_csr_to_torch_sparse(lvl.P, dtype=dtype, device=device)
                  if (hasattr(lvl, "P") and lvl.P is not None) else None)
 
-            # Coarsest level: cache the dense matrix for a direct solve on the
-            # fly. We do NOT pre-invert -- ``torch.linalg.inv`` fails on
-            # rank-deficient coarse operators (which smoothed-aggregation
-            # can produce when the near-null-space is non-trivial), whereas
-            # ``torch.linalg.lstsq`` in ``_v_cycle`` handles both cases.
-            A_dense_inv = None
-            if R is None and P is None:
-                A_dense_inv = torch.from_numpy(lvl.A.toarray()).to(
-                    dtype=dtype, device=device
-                )
+            # Coarsest level: inverted (or factored) once here, so that the
+            # coarse solve of every cycle is the same fixed linear map.
+            A_dense_inv, coarse_lu = None, None
+            if i == len(scipy_levels) - 1:
+                A_dense_inv, coarse_lu = _coarse_operator(
+                    lvl.A, dtype=dtype, device=device)
 
             levels.append(_Level(A=A_t, D_inv=D_inv, R=R, P=P,
-                                 A_dense_inv=A_dense_inv))
+                                 A_dense_inv=A_dense_inv, coarse_lu=coarse_lu))
 
         return cls(levels=levels, device=device, dtype=dtype, method=method,
                    num_pre_smooth=num_pre_smooth,
-                   num_post_smooth=num_post_smooth)
+                   num_post_smooth=num_post_smooth,
+                   smoother=smoother, omega=omega)
 
     @classmethod
     def from_coo(cls, val: Tensor, row: Tensor, col: Tensor,
@@ -219,45 +417,60 @@ class PyAMGHierarchy:
     # ------------------------------------------------------------------ #
     # V-cycle
     # ------------------------------------------------------------------ #
-    def _smoother(self, A: Tensor, D_inv: Tensor, x: Tensor, b: Tensor,
-                  num_iters: int) -> Tensor:
-        """Weighted Jacobi smoother. ``num_iters`` sweeps of
-        ``x <- x + omega * D_inv * (b - A x)`` with the canonical
-        ``omega = 2/3`` for classical AMG."""
-        omega = 2.0 / 3.0
+    @property
+    def weight(self) -> float:
+        """The smoother weight in use (:attr:`omega` or its default)."""
+        return float(self.omega) if self.omega is not None else SMOOTHERS[self.smoother]
+
+    def _smoother(self, A: Tensor, D_inv: Tensor, x: Optional[Tensor],
+                  b: Tensor, num_iters: int) -> Tensor:
+        """``num_iters`` sweeps of ``x <- x + omega * D_inv * (b - A x)``.
+
+        ``x=None`` starts from zero (the first sweep is ``omega * D_inv * b``,
+        without a matrix-vector product)."""
+        omega = self.weight
+        if b.dim() == 2:
+            D_inv = D_inv.unsqueeze(1)
         for _ in range(num_iters):
-            r = b - torch.sparse.mm(A, x.unsqueeze(1)).squeeze(1)
-            x = x + omega * D_inv * r
-        return x
+            if x is None:
+                x = omega * D_inv * b
+            else:
+                x = x + omega * D_inv * (b - _spmv(A, x))
+        return torch.zeros_like(b) if x is None else x
+
+    def _coarse_solve(self, L: _Level, b: Tensor) -> Tensor:
+        if L.A_dense_inv is not None:
+            return L.A_dense_inv @ b
+        if L.coarse_lu is not None:
+            z = L.coarse_lu.solve(np.ascontiguousarray(b.detach().cpu().numpy(),
+                                                       dtype=L.coarse_lu.U.dtype))
+            return torch.from_numpy(z).to(device=b.device, dtype=b.dtype)
+        raise RuntimeError("the coarsest level of the hierarchy has no coarse solver")
 
     def _v_cycle(self, b: Tensor, level: int = 0) -> Tensor:
         L = self.levels[level]
-        if L.A_dense_inv is not None:
-            # Coarsest level: direct dense solve. ``lstsq`` over ``solve``
-            # so we degrade gracefully on rank-deficient coarse operators
-            # (which smoothed_aggregation may produce on small problems).
-            return torch.linalg.lstsq(L.A_dense_inv, b.unsqueeze(1)).solution.squeeze(1)
+        if level == len(self.levels) - 1:
+            return self._coarse_solve(L, b)
 
-        x = torch.zeros_like(b)
-        x = self._smoother(L.A, L.D_inv, x, b, self.num_pre_smooth)
+        x = self._smoother(L.A, L.D_inv, None, b, self.num_pre_smooth)
 
         # Restrict the residual to the next coarser level.
-        r = b - torch.sparse.mm(L.A, x.unsqueeze(1)).squeeze(1)
-        rc = torch.sparse.mm(L.R, r.unsqueeze(1)).squeeze(1)
+        rc = _spmv(L.R, b - _spmv(L.A, x))
 
         ec = self._v_cycle(rc, level + 1)
 
         # Prolong correction and update.
-        x = x + torch.sparse.mm(L.P, ec.unsqueeze(1)).squeeze(1)
+        x = x + _spmv(L.P, ec)
         x = self._smoother(L.A, L.D_inv, x, b, self.num_post_smooth)
         return x
 
     def v_cycle(self, b: Tensor) -> Tensor:
-        """Execute one V-cycle on the residual vector ``b``."""
-        if b.dim() != 1:
+        """Execute one V-cycle on ``b``, a vector ``[n]`` or a block ``[n, k]``."""
+        n = self.levels[0].A.shape[0] if self.levels else 0
+        if b.dim() not in (1, 2) or b.shape[0] != n:
             raise ValueError(
-                f"PyAMGHierarchy.v_cycle expects a 1-D vector, got "
-                f"shape {tuple(b.shape)}"
+                f"PyAMGHierarchy.v_cycle expects a vector [{n}] or a block "
+                f"[{n}, k], got shape {tuple(b.shape)}"
             )
         return self._v_cycle(b.to(device=self.device, dtype=self.dtype))
 

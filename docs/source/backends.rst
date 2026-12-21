@@ -178,7 +178,9 @@ which OS each one builds on today.
        (``pip install pyamg``); the V-cycle dispatches through
        ``torch.sparse`` so the cycle itself runs on whatever device
        the matrix lives on. **Cross-platform AMG**: macOS gets CPU AMG,
-       CUDA boxes get GPU V-cycles.
+       CUDA boxes get GPU V-cycles. The cycle (l1-Jacobi smoothing, the
+       coarsest level inverted once at setup) is a fixed symmetric positive
+       definite preconditioner for every symmetric positive definite matrix.
 
 ----
 

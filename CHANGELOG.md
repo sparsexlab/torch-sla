@@ -29,6 +29,46 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `line_search` of the Newton solvers is validated: anything but a `bool`,
   `"backtracking"` or `"bisection"` raises `ValueError` (integers such as `1`
   used to be taken as truthy).
+- **The PyAMG V-cycle smooths with l1-Jacobi of weight 4/3** instead of point
+  Jacobi of weight 2/3: the diagonal is `diag(sum_j |a_ij|)` (Baker, Falgout,
+  Kolev and Yang, SIAM J. Sci. Comput. 33, 2011), the spectrum of
+  `D^{-1} A_l` lies in `(0, 1]` for every symmetric positive definite matrix,
+  and the smoother converges, and the cycle is positive definite, without an
+  eigenvalue estimate (see Fixed). On the interior rows of the usual Laplacian
+  stencils the two sweeps are the same: CG with `preconditioner="amg"` takes
+  the iterations it took before on Poisson 2-D and 3-D, anisotropic diffusion
+  and coefficient jumps of 1e6 in 2-D and 3-D (1 M unknowns each: 8, 11, 22,
+  16 and 33), in 20 to 25 % less time (one product with the level matrix less
+  per level and cycle, no least-squares solve; AMD EPYC 7H12, 16 threads,
+  `benchmarks/solvers/benchmark_pyamg_cycle.py`). On a high-order matrix on
+  which point Jacobi happens to converge, l1-Jacobi can take more iterations
+  (Q4 elements in 2-D, 261 k unknowns: 1470 against 1228). `smoother="jacobi"`
+  of `PyAMGHierarchy.from_scipy_csr` / `from_coo`, `pyamg_solve` and
+  `pyamg_preconditioner` gives the old smoother, `omega=` the weight.
+
+### Fixed
+
+- **The PyAMG V-cycle is a fixed symmetric positive definite preconditioner**
+  (`solve(..., method="cg", preconditioner="amg")`, `backend="pyamg"`,
+  `pyamg_preconditioner`, `PyAMGHierarchy`). Its point Jacobi smoother of
+  weight 2/3 diverges where `2/3 lambda_max(D^{-1} A_l) > 2`, as on the
+  stiffness matrices of high-order elements: the cycle was indefinite there
+  (eigenvalues of `B A` down to -4.3 for Q4 elements in 3-D and -19 for Q6 in
+  2-D) and CG with it stalled (Q4 in 3-D, 59 k unknowns: not converged in 2000
+  iterations; now 216). And it solved the coarsest level by
+  `torch.linalg.lstsq` in every cycle, whose result varies between calls with
+  Intel MKL: two applications of the cycle to the same vector differed, and
+  identical solves returned different solutions. The coarsest level is now
+  inverted once at setup (from its Cholesky factor; for a singular coarsest
+  matrix, such as that of pure Neumann conditions, the pseudo-inverse from its
+  eigendecomposition; above 4096 rows SciPy's SuperLU), so the cycle is a fixed
+  linear map (bitwise repeatable on the CPU; on CUDA up to the round-off of the
+  sparse products), and the smoother is l1-Jacobi (see Changed).
+- The PyAMG V-cycle takes a block of vectors `[n, k]`, so the CG of `solve`
+  with several right-hand sides and `preconditioner="amg"` works (it raised
+  `ValueError`).
+- `pyamg_hierarchy_preconditioner` passes its keyword arguments on to the
+  hierarchy instead of dropping them.
 
 ## [0.4.2] - 2026-12-02
 
