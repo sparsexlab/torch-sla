@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import math
 import numbers
+import threading
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, List, Literal, Optional, Tuple
@@ -105,28 +106,47 @@ class _Level:
     # Coarsest level: its (pseudo-)inverse, computed once at setup and
     # applied as a matrix product ...
     A_dense_inv: Optional[Tensor] = None
-    # ... or, above DENSE_COARSE_MAX rows, its SciPy SuperLU factorization.
+    # ... or, above DENSE_COARSE_MAX rows, its SciPy SuperLU factorization
+    # (a _ScaledLU).
     coarse_lu: Optional[Any] = None
 
 
+#: Serializes the seeded PyAMG setups (see :func:`_seeded_numpy`).
+_SEED_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
-def _seeded_numpy(seed: int = 0):
+def _seeded_numpy(seed: Optional[int] = 0):
     """Seed NumPy's global random state for PyAMG's setup, and restore it after.
 
     PyAMG draws from that state: the initial vectors of the spectral radius
     estimates of smoothed aggregation and the weights of the PMIS and CLJP
     splittings. Seeded, the same matrix and options give the same hierarchy
     (PyAMG's documentation recommends seeding for reproducible setups);
-    restored, the caller's random sequence is as if no setup had run. Other
-    threads drawing from NumPy's global state meanwhile would interleave
-    with the setup.
+    restored, the caller's random sequence is as if no setup had run. The
+    state is one per process: a lock serializes the seeded setups of all
+    threads, so that they neither draw from one another's sequence nor
+    restore one another's state. Threads that draw from NumPy's legacy
+    global state (``np.random.rand`` and the like) outside a setup
+    meanwhile still interleave with it. ``seed=None`` leaves the state
+    alone: the setup draws from the caller's sequence.
     """
-    state = np.random.get_state()
-    np.random.seed(seed)
-    try:
+    if seed is None:
         yield
-    finally:
-        np.random.set_state(state)
+        return
+    with _SEED_LOCK:
+        state = np.random.get_state()
+        np.random.seed(seed)
+        try:
+            yield
+        finally:
+            np.random.set_state(state)
+
+
+def _check_seed(seed) -> None:
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, numbers.Integral)
+                             or not 0 <= seed < 2 ** 32):
+        raise ValueError(f"seed must be None or an integer in [0, 2**32), got {seed!r}")
 
 
 def _scipy_csr_to_torch_sparse(A_csr, *, dtype: torch.dtype,
@@ -159,35 +179,116 @@ def _check_smoother(smoother: str, omega: Optional[float]) -> None:
         raise ValueError(f"omega must be a positive number, got {omega!r}")
 
 
+def _check_sweeps(num_pre_smooth: int, num_post_smooth: int) -> None:
+    for name, value in (("num_pre_smooth", num_pre_smooth),
+                        ("num_post_smooth", num_post_smooth)):
+        if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+
+
 def _smoother_diagonal(A_csr, smoother: str) -> np.ndarray:
     """The diagonal ``d`` of the smoother ``x <- x + omega d^{-1} (b - A x)``.
 
     ``"l1_jacobi"``: the row sums of ``|A|``; ``"jacobi"``: the diagonal of
-    ``A``. Zero entries (an empty row) are replaced by 1 so that ``1 / d``
-    stays finite; such a row acts as the identity in the smoother.
+    ``A``, complex for a complex matrix. Zero entries (an empty row) are
+    replaced by 1 so that ``1 / d`` stays finite; such a row acts as the
+    identity in the smoother.
     """
     if smoother == "l1_jacobi":
         d = np.asarray(abs(A_csr).sum(axis=1), dtype=np.float64).ravel()
     else:
-        d = np.real(_scipy_diag(A_csr)).astype(np.float64)
-        # Guard against zero diagonal entries (shouldn't happen for AMG
-        # but defensive: replace zeros with 1 so D_inv stays finite;
-        # those rows act as identity in the smoother, which is fine
-        # because the matrix at that row is structurally null anyway.)
+        d = _scipy_diag(A_csr)
+        d = d.astype(np.complex128 if np.iscomplexobj(d) else np.float64)
     return np.where(np.abs(d) > 1e-30, d, 1.0)
 
 
-def _coarse_inverse(dense: Tensor) -> Tensor:
+# ---------------------------------------------------------------------- #
+# The coarsest level
+# ---------------------------------------------------------------------- #
+def _scaling(diagonal: np.ndarray, rowmax: np.ndarray) -> np.ndarray:
+    """``s = d^{-1/2}`` of the symmetric diagonal scaling ``S = diag(s) A diag(s)``
+    of the coarsest matrix: ``d_i = |a_ii|``, or the largest ``|a_ij|`` of a
+    row whose diagonal entry is zero, or 1 for a zero row. ``S`` has a unit
+    diagonal, and what is singular in it does not depend on the scaling of
+    the unknowns; for a positive definite matrix this scaling is within a
+    factor ``n`` of the best diagonal one for the condition number (van der
+    Sluis, *Condition numbers and equilibration of matrices*, Numer. Math. 14,
+    1969)."""
+    d = np.abs(np.asarray(diagonal)).astype(np.float64)
+    d = np.where(d > 0, d, np.asarray(rowmax, dtype=np.float64))
+    return 1.0 / np.sqrt(np.where(d > 0, d, 1.0))
+
+
+def _roundoff_floor(A_c, s: np.ndarray, finer=()) -> float:
+    """The round-off floor ``tol = n eps mu`` of the scaled coarsest matrix
+    ``S = diag(s) A_c diag(s)``: a singular value of ``S`` (the modulus of an
+    eigenvalue, for a Hermitian ``S``) at most ``tol`` cannot be told from zero.
+
+    ``A_c = R_c A_0 P_c`` comes from the Galerkin products of the levels
+    ``finer`` (``A_0`` the finest matrix; ``R_c``, ``P_c`` the products of
+    their restrictions and interpolations). Its entries are sums of terms
+    whose moduli add up to the entries of ``M = |R_c| |A_0| |P_c|``, so
+    rounding perturbs ``S`` by a multiple of ``eps diag(s) M diag(s)``, whose
+    2-norm is at most its largest row or column sum ``mu`` (a few products of
+    ``|R_l|``, ``|A_0|``, ``|P_l|`` with a vector). Without a Galerkin product
+    ``M = |A_c|``, and ``tol`` is ``n eps`` relative to a bound of the norm of
+    ``S``, the usual threshold. Where large entries of a finer level cancel in
+    the products -- a coefficient of 10^6 on a region aggregated into one
+    coarse unknown -- ``mu``, and the round-off of ``A_c`` with it, grows by the
+    size of the cancelled entries. ``eps`` is that of the precision of the
+    products (single precision for PyAMG's Ruge-Stuben coarsening of a single
+    precision matrix).
+    """
+    n = A_c.shape[0]
+    restrictions = [lvl.R if getattr(lvl, "R", None) is not None else lvl.P.conj().T
+                    for lvl in finer]
+    interpolations = [lvl.P for lvl in finer]
+    A0 = finer[0].A if len(finer) else A_c
+    eps = max(float(np.finfo(np.result_type(M.dtype, np.float32)).eps)
+              for M in [A_c, *restrictions, *interpolations])
+    # |M| in CSR (PyAMG's smoothed aggregation gives BSR, slow to take apart)
+    absR = [abs(R.tocsr()) for R in restrictions]
+    absP = [abs(P.tocsr()) for P in interpolations]
+    absA = abs(A0.tocsr())
+    v = s                               # row sums of diag(s) M diag(s) ...
+    for M in reversed(absP):
+        v = M @ v
+    v = absA @ v
+    for M in absR:
+        v = M @ v
+    rows = float(np.max(s * v))
+    v = s                               # ... and its column sums
+    for M in reversed(absR):
+        v = M.T @ v
+    v = absA.T @ v
+    for M in absP:
+        v = M.T @ v
+    return n * eps * max(rows, float(np.max(s * v)))
+
+
+def _coarse_inverse(dense: Tensor, tol: Optional[float] = None) -> Tensor:
     """The (pseudo-)inverse of the coarsest matrix, in the precision of ``dense``.
 
-    A Hermitian positive definite matrix is inverted from its Cholesky factor.
-    A Hermitian one that is singular, numerically singular (a ratio of the
-    smallest to the largest pivot below ``n eps``) or indefinite gets the
-    pseudo-inverse from its eigendecomposition, which drops the eigenvalues
-    below ``n eps max|lambda|`` (the coarsest matrix of a problem with a null
-    space, such as pure Neumann conditions). Both are symmetrised. Any other
-    matrix is inverted by LU, or by the SVD-based pseudo-inverse when that
-    fails.
+    The matrix is scaled by its diagonal, ``S = diag(s) A diag(s)``
+    (:func:`_scaling`), so that, say, ``diag(10^15, 1, ..., 1)`` is not taken
+    for singular. A singular value of ``S`` (the modulus of an eigenvalue, for
+    a Hermitian ``S``) at most ``tol`` is round-off: ``tol`` is the round-off
+    floor of :func:`_roundoff_floor`, by default ``n eps`` times the largest
+    row sum of ``|S|``.
+
+    A Hermitian ``S`` whose eigenvalues all exceed ``tol`` (certified by the
+    Frobenius norm of the inverse) is inverted from its Cholesky factor.
+    Otherwise its eigendecomposition gives the pseudo-inverse that drops the
+    eigenvalues of modulus at most ``tol``, whatever their sign: the null
+    space of a positive semidefinite matrix (pure Neumann conditions) comes
+    out of the Galerkin products as eigenvalues of either sign at the
+    round-off, and the inverse of a negative one would make the cycle
+    indefinite. An eigenvalue below ``-tol`` is not round-off: the matrix is
+    indefinite and is inverted, the exact coarse solve of an indefinite
+    problem, with a warning that the cycle is not positive definite. Any
+    other matrix is inverted by LU or, if ``S`` has a singular value at most
+    ``tol``, by the pseudo-inverse from its singular value decomposition. The
+    result is ``diag(s) S^+ diag(s)``, symmetrised for a Hermitian matrix.
     """
     n = dense.shape[0]
     if n == 0:
@@ -198,43 +299,109 @@ def _coarse_inverse(dense: Tensor) -> Tensor:
     if scale == 0.0:
         return torch.zeros_like(dense)
     eps = torch.finfo(dense.real.dtype).eps
-    if float((dense - dense.mH).abs().max()) <= math.sqrt(eps) * scale:
-        dense = (dense + dense.mH) / 2
-        factor, info = torch.linalg.cholesky_ex(dense)
-        pivots = torch.diagonal(factor).real
-        if int(info) == 0 and float(pivots.min() / pivots.max()) ** 2 > n * eps:
-            inverse = torch.cholesky_inverse(factor)
-        else:
-            w, V = torch.linalg.eigh(dense)
-            keep = w.abs() > n * eps * float(w.abs().max())
+    absA = dense.abs()
+    s = torch.from_numpy(_scaling(torch.diagonal(absA).cpu().numpy(),
+                                  absA.amax(dim=1).cpu().numpy())
+                         ).to(dtype=absA.dtype, device=dense.device)
+    S = s[:, None] * dense * s[None, :]
+    if tol is None:
+        tol = n * eps * float((s[:, None] * absA * s[None, :]).sum(dim=1).max())
+
+    def unscaled(inverse: Tensor) -> Tensor:
+        return s[:, None] * inverse * s[None, :]
+
+    if float((S - S.mH).abs().max()) <= max(math.sqrt(eps) * float(S.abs().max()), tol):
+        S = (S + S.mH) / 2
+        factor, info = torch.linalg.cholesky_ex(S)
+        inverse = torch.cholesky_inverse(factor) if int(info) == 0 else None
+        if inverse is None or not float(torch.linalg.matrix_norm(inverse)) * tol < 1:
+            w, V = torch.linalg.eigh(S)
+            if float(w[0]) < -tol:
+                warnings.warn(
+                    "the coarsest matrix of the AMG hierarchy is indefinite (eigenvalue "
+                    f"{float(w[0]):.2e} after scaling by its diagonal, round-off floor "
+                    f"{tol:.1e}). It is inverted, so the V-cycle is not positive "
+                    "definite: a preconditioner for GMRES or BiCGStab, not for "
+                    "conjugate gradients."
+                )
+            keep = w.abs() > tol
             inverse = (V[:, keep] / w[keep]) @ V[:, keep].mH
+        inverse = unscaled(inverse)
         return (inverse + inverse.mH) / 2
-    inverse, info = torch.linalg.inv_ex(dense)
-    if int(info) != 0 or not bool(torch.isfinite(inverse).all()):
-        inverse = torch.linalg.pinv(dense)
-    return inverse
+    inverse, info = torch.linalg.inv_ex(S)
+    if (int(info) != 0 or not bool(torch.isfinite(inverse).all())
+            or not float(torch.linalg.matrix_norm(inverse)) * tol < 1):
+        U, sigma, Vh = torch.linalg.svd(S)
+        keep = sigma > tol
+        inverse = (Vh[keep].mH / sigma[keep]) @ U[:, keep].mH
+    return unscaled(inverse)
 
 
-def _coarse_operator(A_csr, *, dtype: torch.dtype, device: torch.device
+class _ScaledLU:
+    """The SuperLU factorization ``lu`` of ``S = diag(s) A diag(s)``;
+    :meth:`solve` applies ``A^{-1} = diag(s) S^{-1} diag(s)``."""
+
+    def __init__(self, lu, s: np.ndarray):
+        self.lu, self.s = lu, s
+
+    @property
+    def dtype(self):
+        return self.lu.U.dtype
+
+    def solve(self, b: np.ndarray) -> np.ndarray:
+        s = self.s if b.ndim == 1 else self.s[:, None]
+        return s * self.lu.solve(np.ascontiguousarray(s * b, dtype=self.dtype))
+
+
+def _lu_singular(lu, tol: float) -> bool:
+    """Whether ``S``, factored by SuperLU, has a singular value at most ``tol``.
+
+    Three steps of the power method on ``(S^H S)^{-1}`` from a fixed start
+    (NumPy's global random state is not touched): every ``||S^{-1} x||``,
+    ``||S^{-H} y||`` with a unit vector is a lower bound of
+    ``||S^{-1}||_2 = 1 / sigma_min``, and a singular value at the round-off
+    takes it past ``1 / tol`` within a step or two.
+    """
+    x = np.random.default_rng(0).standard_normal(lu.shape[0]).astype(lu.U.dtype)
+    x /= np.linalg.norm(x)
+    for _ in range(3):
+        for trans in ("N", "H"):
+            x = lu.solve(x, trans=trans)
+            norm = float(np.linalg.norm(x))
+            if not math.isfinite(norm) or norm * tol >= 1:
+                return True
+            x /= norm
+    return False
+
+
+def _coarse_operator(A_csr, *, dtype: torch.dtype, device: torch.device, finer=()
                      ) -> Tuple[Optional[Tensor], Optional[Any]]:
     """``(A_dense_inv, coarse_lu)`` of the coarsest level, built once at setup.
 
-    Up to :data:`DENSE_COARSE_MAX` rows the inverse is computed in double
-    precision on the CPU (:func:`_coarse_inverse`) and moved to ``device``;
-    above, SciPy's SuperLU factors the matrix, or, if it is singular, the
-    dense pseudo-inverse is used after all (with a warning on its memory).
+    ``finer`` are the levels whose Galerkin products formed ``A_csr``; they set
+    its round-off floor (:func:`_roundoff_floor`). Up to
+    :data:`DENSE_COARSE_MAX` rows the (pseudo-)inverse is computed in double
+    precision on the CPU (:func:`_coarse_inverse`) and moved to ``device``.
+    Above, SciPy's SuperLU factors the scaled matrix ``S`` of
+    :func:`_coarse_inverse`; if ``S`` has a singular value at most the
+    round-off floor -- the rule of the dense path -- the dense pseudo-inverse
+    is used after all (with a warning on its memory).
     """
     work = np.complex128 if np.iscomplexobj(A_csr.data) else np.float64
     n = A_csr.shape[0]
+    if n == 0:
+        return torch.zeros((0, 0), dtype=dtype, device=device), None
+    if not np.isfinite(A_csr.data).all():
+        raise ValueError("the coarsest matrix of the AMG hierarchy is not finite")
+    s = _scaling(A_csr.diagonal(), abs(A_csr.tocsr()).max(axis=1).toarray().ravel())
+    tol = _roundoff_floor(A_csr, s, finer)
     if n > DENSE_COARSE_MAX:
+        import scipy.sparse as sp
         from scipy.sparse.linalg import splu
         try:
-            lu = splu(A_csr.tocsc().astype(work))
-            pivots = np.abs(lu.U.diagonal())
-            # A pivot ratio at the round-off: numerically singular (SuperLU
-            # raises only for an exactly zero pivot).
-            if pivots.size and pivots.min() > n * np.finfo(np.float64).eps * pivots.max():
-                return None, lu
+            lu = splu(sp.csc_matrix(sp.diags(s) @ A_csr @ sp.diags(s), dtype=work))
+            if not _lu_singular(lu, tol):
+                return None, _ScaledLU(lu, s)
         except RuntimeError:            # SuperLU: "Factor is exactly singular"
             pass
         warnings.warn(
@@ -244,7 +411,7 @@ def _coarse_operator(A_csr, *, dtype: torch.dtype, device: torch.device
             "level."
         )
     dense = torch.from_numpy(np.asarray(A_csr.toarray(), dtype=work))
-    return _coarse_inverse(dense).to(dtype=dtype, device=device), None
+    return _coarse_inverse(dense, tol).to(dtype=dtype, device=device), None
 
 
 def _spmv(A: Tensor, x: Tensor) -> Tensor:
@@ -303,6 +470,25 @@ class PyAMGHierarchy:
     every symmetric positive definite matrix. Unequal sweep counts give a
     non-symmetric cycle, which conjugate gradients cannot use.
 
+    **The coarsest level** is inverted exactly. When it is singular -- the
+    Galerkin products keep the null space of a positive semidefinite matrix,
+    such as the constants under pure Neumann conditions -- its pseudo-inverse
+    drops the eigenvalues at the round-off, of either sign, which keeps the
+    cycle positive definite; the round-off floor accounts for the
+    cancellation of large entries in the products (coefficient jumps). An
+    indefinite coarsest matrix (an indefinite problem) is inverted with a
+    warning: the cycle is then not positive definite (see
+    :func:`_coarse_inverse`).
+
+    **Complex matrices.** Smoothed aggregation and both smoothers take
+    complex matrices; PyAMG's Ruge-Stuben coarsening is real only, and
+    ``method="ruge_stuben"`` raises a ``TypeError`` for a complex matrix. The
+    cycle of a Hermitian positive definite matrix with ``"l1_jacobi"`` is
+    Hermitian positive definite, like that of a real symmetric one. A complex
+    matrix that is not Hermitian (shifted Helmholtz, say) gets a cycle without
+    that guarantee -- ``"jacobi"`` divides by its complex diagonal -- for
+    GMRES or BiCGStab rather than conjugate gradients.
+
     ``__call__`` / :meth:`v_cycle` take a vector ``[n]`` or a block of
     vectors ``[n, k]`` (one cycle per column).
     """
@@ -317,6 +503,10 @@ class PyAMGHierarchy:
     #: Smoother weight; ``None`` means the default of :attr:`smoother`
     #: (4/3 for ``"l1_jacobi"``, 2/3 for ``"jacobi"``).
     omega: Optional[float] = None
+
+    def __post_init__(self):
+        _check_smoother(self.smoother, self.omega)
+        _check_sweeps(self.num_pre_smooth, self.num_post_smooth)
 
     # ------------------------------------------------------------------ #
     # Construction
@@ -334,21 +524,23 @@ class PyAMGHierarchy:
                        strength: Any = 0.25,
                        smoother: Literal["l1_jacobi", "jacobi"] = "l1_jacobi",
                        omega: Optional[float] = None,
+                       seed: Optional[int] = 0,
                        **kwargs) -> "PyAMGHierarchy":
         """Build a hierarchy from a scipy CSR matrix.
 
         Parameters
         ----------
         A_csr : scipy.sparse.csr_matrix
-            The (real, square) matrix to precondition.
+            The square matrix to precondition, real or complex (see
+            :class:`PyAMGHierarchy` for complex matrices).
         method : ``"ruge_stuben"`` | ``"smoothed_aggregation"``
-            Coarsening algorithm.
+            Coarsening algorithm. Ruge-Stuben takes real matrices only.
         device, dtype : optional
             Device and dtype of the resulting :class:`torch.sparse`
             operators. Default: CPU + float64.
         num_pre_smooth, num_post_smooth : int
-            Smoothing sweeps before and after the coarse-grid correction on
-            every level. Keep them equal for a symmetric cycle.
+            Smoothing sweeps (non-negative) before and after the coarse-grid
+            correction on every level. Keep them equal for a symmetric cycle.
         max_levels, max_coarse :
             Forwarded to PyAMG (level cap, coarse-grid size cap).
         strength : float or PyAMG strength option
@@ -363,6 +555,12 @@ class PyAMGHierarchy:
         omega : float, optional
             Smoother weight. Default: 4/3 for ``"l1_jacobi"`` (any value in
             ``(0, 2)`` keeps it convergent), 2/3 for ``"jacobi"``.
+        seed : int or None
+            The seed of NumPy's global random state during PyAMG's setup,
+            which is restored after (:func:`_seeded_numpy`). Default 0: the
+            same matrix and options give the same hierarchy, also if the
+            caller seeded NumPy otherwise. ``None`` draws from the caller's
+            random sequence instead, as torch-sla 0.4.2 did.
         **kwargs
             Forwarded to PyAMG's ``ruge_stuben_solver`` or
             ``smoothed_aggregation_solver`` (e.g. ``CF``, ``B``). PyAMG's
@@ -370,15 +568,20 @@ class PyAMGHierarchy:
             coarse solver configure PyAMG's cycle, which is not used here.
         """
         _check_smoother(smoother, omega)
+        _check_sweeps(num_pre_smooth, num_post_smooth)
+        _check_seed(seed)
         if method not in ("ruge_stuben", "smoothed_aggregation"):
             raise ValueError(f"Unknown method {method!r}")
+        if method == "ruge_stuben" and np.iscomplexobj(A_csr.data):
+            raise TypeError("PyAMG's Ruge-Stuben coarsening takes real matrices only; "
+                            "use method='smoothed_aggregation' for a complex matrix")
         if isinstance(strength, numbers.Real) and not isinstance(strength, bool):
             kind = "classical" if method == "ruge_stuben" else "symmetric"
             strength = (kind, {"theta": float(strength)})
         pyamg = _load_pyamg()
         solver = (pyamg.ruge_stuben_solver if method == "ruge_stuben"
                   else pyamg.smoothed_aggregation_solver)
-        with _seeded_numpy():
+        with _seeded_numpy(seed):
             ml = solver(A_csr, max_levels=max_levels, max_coarse=max_coarse,
                         strength=strength, **kwargs)
         return cls._from_levels(ml.levels, method=method, device=device, dtype=dtype,
@@ -397,6 +600,7 @@ class PyAMGHierarchy:
         on every level but the coarsest, ``R`` and ``P`` (PyAMG's
         ``MultilevelSolver.levels``)."""
         _check_smoother(smoother, omega)
+        _check_sweeps(num_pre_smooth, num_post_smooth)
         device = torch.device(device) if device is not None else torch.device("cpu")
         dtype = dtype if dtype is not None else torch.float64
 
@@ -416,7 +620,7 @@ class PyAMGHierarchy:
             A_dense_inv, coarse_lu = None, None
             if i == len(scipy_levels) - 1:
                 A_dense_inv, coarse_lu = _coarse_operator(
-                    lvl.A, dtype=dtype, device=device)
+                    lvl.A, dtype=dtype, device=device, finer=scipy_levels[:-1])
 
             levels.append(_Level(A=A_t, D_inv=D_inv, R=R, P=P,
                                  A_dense_inv=A_dense_inv, coarse_lu=coarse_lu))
@@ -435,7 +639,7 @@ class PyAMGHierarchy:
         kwargs.setdefault("device", val.device)
         kwargs.setdefault("dtype", val.dtype)
         A_csr = sp.coo_matrix(
-            (val.detach().cpu().numpy(),
+            (val.detach().resolve_conj().resolve_neg().cpu().numpy(),
              (row.detach().cpu().numpy(), col.detach().cpu().numpy())),
             shape=shape,
         ).tocsr()
@@ -469,8 +673,7 @@ class PyAMGHierarchy:
         if L.A_dense_inv is not None:
             return L.A_dense_inv @ b
         if L.coarse_lu is not None:
-            z = L.coarse_lu.solve(np.ascontiguousarray(b.detach().cpu().numpy(),
-                                                       dtype=L.coarse_lu.U.dtype))
+            z = L.coarse_lu.solve(b.detach().cpu().numpy())
             return torch.from_numpy(z).to(device=b.device, dtype=b.dtype)
         raise RuntimeError("the coarsest level of the hierarchy has no coarse solver")
 
@@ -525,7 +728,9 @@ def _build_or_lookup_hierarchy(
       everything and continues with insertions that immediately spill
     """
     from ..solver_cache import SOLVER_CACHE, make_key
-    key = ("pyamg-hierarchy", make_key(val, row, col, shape),
+    # The levels live on the device of ``val``: the key has its index (the
+    # sparsity key leaves it out).
+    key = ("pyamg-hierarchy", make_key(val, row, col, shape), val.device.index,
            method, tuple(sorted(kwargs.items())))
     return SOLVER_CACHE.get_or_build(
         key, lambda: PyAMGHierarchy.from_coo(val, row, col, shape,

@@ -613,7 +613,15 @@ dropping the last reference releases it. With PyAMG the levels are
 ``torch`` tensors on the device of the matrix, and their memory returns to
 PyTorch's allocator. AmgX keeps most of the device memory of a destroyed
 solver in its own pool, which later AmgX setups of the process reuse, until
-the process exits.
+the process exits. The object cannot be pickled or copied: set up another
+one where it is needed.
+
+PyAMG's setup seeds NumPy's global random state (``seed=0``) and restores
+it after, so the same matrix and options give the same hierarchy whatever
+the caller's random state; ``seed=None`` draws from the caller's random
+sequence instead. AmgX sets up on the GPU of the matrix, one GPU per
+process: AmgX 2.5 cannot set up a solver on a second GPU of the same
+process.
 
 Systems of PDEs
 ~~~~~~~~~~~~~~~

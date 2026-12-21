@@ -33,15 +33,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   matrix when torch-amgx is installed, PyAMG otherwise. PyAMG options: `method`
   (`"ruge_stuben"`, `"smoothed_aggregation"`), `strength` (a threshold or a
   PyAMG strength option), `max_levels`, `max_coarse`, `smoother`, `omega`,
-  `sweeps` and PyAMG's own setup options (`CF`, `B`, ...). AmgX: `config`, a
+  `sweeps`, `seed` (see Fixed) and PyAMG's own setup options (`CF`, `B`,
+  ...). AmgX: `config`, a
   dict of entries that update the default solver block
   `torch_sla.multigrid.AMGX_CONFIG` (one cycle of classical AMG with PMIS
   coarsening, distance-two interpolation and l1-Jacobi smoothing, no
   residual-based stopping) or a complete AmgX configuration. `free()`, a `with`
   block or the last reference releases the hierarchy (the object is not kept in
   `SOLVER_CACHE`); `info()` reports the levels, their entries, the operator and
-  grid complexities and the setup time. `solve(..., backend="pytorch",
-  preconditioner="amg")` builds the same object. Motivated by the
+  grid complexities and the setup time. Matrices of dtype float32, float64,
+  complex64 and complex128 (others raise `TypeError` before the setup); the
+  object cannot be pickled or copied (`TypeError`: set up another one).
+  `solve(..., backend="pytorch", preconditioner="amg")` builds the same
+  object. Motivated by the
   auxiliary-space preconditioners (AMS, ADS) of TensorMesh, which apply such
   cycles to their auxiliary matrices.
 - **Systems AMG: `torch_sla.amg(A, block_size=b, near_null_space=B)`** for a
@@ -90,7 +94,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `"jacobi"`) set the hierarchy of the PyTorch backend's AMG preconditioner
   (`PreconditionerConfig.amg_options()`). The default of `amg_smoother` is now
   `None` (the l1-Jacobi smoother) instead of `"gauss_seidel"`, which was never
-  implemented; the default configuration gives the hierarchy it gave before.
+  implemented, and that of `amg_strength` `None` instead of `0.25`: the
+  default of the coarsening, as in `torch_sla.amg` (0.25 for classical, 0 for
+  smoothed aggregation, which took 0.25 when the field was first read). The
+  default configuration gives the hierarchy it gave before. `amg_options()`
+  rejects an `amg_strength` that is not a non-negative number with
+  `ValueError`, also when PyAMG is missing and `solve` falls back to its
+  two-level AMG.
 - **`amgx_backend.amgx_preconditioner` with its defaults applies the fixed cycle
   of `amg(A, backend="amgx")`.** It used torch-amgx's preset, which stops once
   the absolute residual is below `tol=1e-3` (and returns zero for a smaller
@@ -126,6 +136,31 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   eigendecomposition; above 4096 rows SciPy's SuperLU), so the cycle is a fixed
   linear map (bitwise repeatable on the CPU; on CUDA up to the round-off of the
   sparse products), and the smoother is l1-Jacobi (see Changed).
+- **A singular coarsest level no longer makes the PyAMG V-cycle indefinite.**
+  Under pure Neumann conditions with a coefficient jump the Galerkin products
+  cancel large entries, and the zero eigenvalue of the coarsest matrix comes
+  out at their round-off, of either sign (a coefficient of 1e6 on a
+  checkerboard, 144 unknowns: -3.5e-10, against entries of order 10). Its
+  inverse made the cycle indefinite (an eigenvalue of -3e10; the
+  least-squares solve of 0.4.2 kept it too), and PCG stalled at a relative
+  residual of 4e-7 to 1e-6. The coarsest matrix is now scaled by its
+  diagonal, and the eigenvalues of either sign below a round-off floor that
+  accounts for the cancellation (`n eps` times the row and column sums of
+  `|R| |A| |P|` over the levels, a few products with a vector) are dropped:
+  the cycle is positive definite and PCG converges (11 iterations to 1e-8, 13
+  to 1e-10). The same scaled test, on SuperLU's factors above 4096 rows,
+  keeps a nonsingular matrix with a large diagonal contrast from being taken
+  for singular (the inverse zeroed its small rows, and SuperLU was replaced
+  by a dense pseudo-inverse). An indefinite coarsest matrix, that of an
+  indefinite problem for GMRES or BiCGStab, is inverted as before, now with
+  a warning that the cycle is not positive definite.
+- `PyAMGHierarchy` with `smoother="jacobi"` divides by the complex diagonal of
+  a complex matrix (its imaginary part was dropped), and `method="ruge_stuben"`
+  refuses a complex matrix with a `TypeError` up front (PyAMG's Ruge-Stuben
+  coarsening is real only; its C++ code raised). A negative `num_pre_smooth`
+  or `num_post_smooth` raises `ValueError` (it ran no sweep), and
+  `PyAMGHierarchy.from_coo` takes a lazy conjugate view such as `val.conj()`,
+  which `.numpy()` refused.
 - The PyAMG V-cycle takes a block of vectors `[n, k]`, so the CG of `solve`
   with several right-hand sides and `preconditioner="amg"` works (it raised
   `ValueError`).
@@ -139,7 +174,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   splittings), so two setups of the same matrix gave different hierarchies
   (smoothed aggregation: cycles differing by about 5e-4 relative). The setup
   now seeds that state and restores it after, which also leaves the caller's
-  random sequence as it was.
+  random sequence as it was. A lock serializes the seeded setups, so setups in
+  several threads at once give the same hierarchies and leave the caller's
+  state as it was (threads that draw from NumPy's legacy global state outside
+  a setup still interleave with it). `seed=` of `torch_sla.amg` and
+  `PyAMGHierarchy.from_scipy_csr` / `from_coo` sets the seed (default 0);
+  `seed=None` draws from the caller's random sequence, as 0.4.2 did.
+- `SOLVER_CACHE` keeps the PyAMG hierarchies and AmgX solvers of a matrix per
+  CUDA device (`pyamg_preconditioner`, `amgx_preconditioner`, and the
+  `backend="pyamg"` and `backend="amgx"` solves): the same matrix on a second
+  GPU got the setup of the first, which lives on the first GPU.
 
 ## [0.4.2] - 2026-12-02
 
