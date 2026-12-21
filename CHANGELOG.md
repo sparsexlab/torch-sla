@@ -70,6 +70,78 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   entries are sorted by row and column already, without duplicates -- the
   result of a product, or a matrix that comes from CSR -- which one pass over
   its indices tells. The results and gradients are bitwise the same.
+- **The PyAMG V-cycle smooths with l1-Jacobi of weight 4/3** instead of point
+  Jacobi of weight 2/3: the diagonal is `diag(sum_j |a_ij|)` (Baker, Falgout,
+  Kolev and Yang, SIAM J. Sci. Comput. 33, 2011), the spectrum of
+  `D^{-1} A_l` lies in `(0, 1]` for every symmetric positive definite matrix,
+  and the smoother converges, and the cycle is positive definite, without an
+  eigenvalue estimate (see Fixed). On the interior rows of the usual Laplacian
+  stencils the two sweeps are the same: CG with `preconditioner="amg"` takes
+  the iterations it took before on Poisson 2-D and 3-D, anisotropic diffusion
+  and coefficient jumps of 1e6 in 2-D and 3-D (1 M unknowns each: 8, 11, 22,
+  16 and 33), in 20 to 25 % less time (one product with the level matrix less
+  per level and cycle, no least-squares solve; AMD EPYC 7H12, 16 threads,
+  `benchmarks/solvers/benchmark_pyamg_cycle.py`). On a high-order matrix on
+  which point Jacobi happens to converge, l1-Jacobi can take more iterations
+  (Q4 elements in 2-D, 261 k unknowns: 1470 against 1228). `smoother="jacobi"`
+  of `PyAMGHierarchy.from_scipy_csr` / `from_coo`, `pyamg_solve` and
+  `pyamg_preconditioner` gives the old smoother, `omega=` the weight.
+
+### Fixed
+
+- **The PyAMG V-cycle is a fixed symmetric positive definite preconditioner**
+  (`solve(..., method="cg", preconditioner="amg")`, `backend="pyamg"`,
+  `pyamg_preconditioner`, `PyAMGHierarchy`). Its point Jacobi smoother of
+  weight 2/3 diverges where `2/3 lambda_max(D^{-1} A_l) > 2`, as on the
+  stiffness matrices of high-order elements: the cycle was indefinite there
+  (eigenvalues of `B A` down to -4.3 for Q4 elements in 3-D and -19 for Q6 in
+  2-D) and CG with it stalled (Q4 in 3-D, 59 k unknowns: not converged in 2000
+  iterations; now 216). And it solved the coarsest level by
+  `torch.linalg.lstsq` in every cycle, whose result varies between calls with
+  Intel MKL: two applications of the cycle to the same vector differed, and
+  identical solves returned different solutions. The coarsest level is now
+  inverted once at setup (from its Cholesky factor; for a singular coarsest
+  matrix, such as that of pure Neumann conditions, the pseudo-inverse from its
+  eigendecomposition; above 4096 rows SciPy's SuperLU), so the cycle is a fixed
+  linear map (bitwise repeatable on the CPU; on CUDA up to the round-off of the
+  sparse products), and the smoother is l1-Jacobi (see Changed).
+- **A singular coarsest level no longer makes the PyAMG V-cycle indefinite.**
+  Under pure Neumann conditions with a coefficient jump the Galerkin products
+  cancel large entries, and the zero eigenvalue of the coarsest matrix comes
+  out at their round-off, of either sign (a coefficient of 1e6 on a
+  checkerboard, 144 unknowns: -3.5e-10, against entries of order 10). The
+  least-squares solve of 0.4.2 kept it: the cycle was indefinite (an
+  eigenvalue of -3e10), and PCG stalled at a relative residual of 1e-6 to
+  3e-6. The coarsest matrix is now scaled by its
+  diagonal, and an eigenvalue of either sign is dropped when it is below the
+  round-off of its own Galerkin product, which accounts for the cancellation:
+  `n eps (s|v|)^T |R| |A| |P| (s|v|)` for its eigenvector `v` and the scaling
+  `s`, over the levels (a few products with vectors). The cycle is positive
+  definite and PCG converges (11 iterations to 1e-8, 13 to 1e-10). Judged by
+  its own eigenvector, a small genuine eigenvalue is kept, such as those of a
+  region of large coefficients (1e-8 after the scaling, at a contrast of
+  1e8, against a round-off of 1e-12). Above 4096 rows SuperLU factors the
+  scaled matrix, and only a scaled singular value at the round-off sends it
+  to the dense path: a nonsingular matrix with a large diagonal contrast is
+  no longer taken for singular (the inverse zeroed its small rows, and
+  SuperLU was replaced by a dense pseudo-inverse). An indefinite coarsest
+  matrix, that of an indefinite problem for GMRES or BiCGStab, is inverted
+  as before, now with a warning that the cycle is not positive definite.
+- `PyAMGHierarchy` with `smoother="jacobi"` divides by the complex diagonal of
+  a complex matrix (its imaginary part was dropped), and `method="ruge_stuben"`
+  refuses a complex matrix with a `TypeError` up front (PyAMG's Ruge-Stuben
+  coarsening is real only; its C++ code raised).
+  `PyAMGHierarchy.from_scipy_csr` builds the levels of a complex matrix in
+  complex128 by default (they were float64, without the imaginary part) and
+  refuses a real `dtype` for one with `TypeError`. A negative `num_pre_smooth`
+  or `num_post_smooth` raises `ValueError` (it ran no sweep), and
+  `PyAMGHierarchy.from_coo` takes a lazy conjugate view such as `val.conj()`,
+  which `.numpy()` refused.
+- The PyAMG V-cycle takes a block of vectors `[n, k]`, so the CG of `solve`
+  with several right-hand sides and `preconditioner="amg"` works (it raised
+  `ValueError`).
+- `pyamg_hierarchy_preconditioner` passes its keyword arguments on to the
+  hierarchy instead of dropping them.
 
 ## [0.4.2] - 2026-12-02
 

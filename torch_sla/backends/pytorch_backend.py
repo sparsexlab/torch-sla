@@ -744,7 +744,9 @@ def pyamg_hierarchy_preconditioner(
 
     Returns the :class:`PyAMGHierarchy` itself (it's already callable as
     ``M^{-1} r``), so callers can also hold on to it for inspection /
-    caching across solves.
+    caching across solves. Further keyword arguments (``smoother``,
+    ``omega``, ``max_levels``, ``max_coarse``, PyAMG options) are forwarded
+    to :meth:`PyAMGHierarchy.from_scipy_csr`.
 
     Raises ``ImportError`` if pyamg is not installed.
     """
@@ -759,6 +761,7 @@ def pyamg_hierarchy_preconditioner(
         method=method, strength=strength,
         num_pre_smooth=num_pre_smooth,
         num_post_smooth=num_post_smooth,
+        **kwargs,
     )
 
 
