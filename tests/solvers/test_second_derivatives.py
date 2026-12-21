@@ -172,7 +172,10 @@ def test_second_derivatives_pyamg():
     args = tuple(t.clone().requires_grad_(True) for t in inputs)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        assert gradgradcheck(f, args, atol=1e-6, rtol=1e-4)
+        # nondet_tol: two identical PyAMG solves can differ in the last bits on
+        # some platforms (up to 1e-14 seen on Linux x86_64, first derivatives
+        # and plain solves included), which the check of reentrancy would flag
+        assert gradgradcheck(f, args, atol=1e-6, rtol=1e-4, nondet_tol=1e-12)
 
 
 def test_first_derivatives_unchanged_by_create_graph():
