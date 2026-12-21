@@ -77,9 +77,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`PreconditionerConfig.amg_options()`). The default of `amg_smoother` is now
   `None` (the l1-Jacobi smoother) instead of `"gauss_seidel"`, which was never
   implemented, and that of `amg_strength` `None` instead of `0.25`: the
-  default of the coarsening, as in `torch_sla.amg` (0.25 for classical, 0 for
-  smoothed aggregation, which took 0.25 when the field was first read). The
-  default configuration gives the hierarchy it gave before. `amg_options()`
+  default strength of the coarsening, as in `torch_sla.amg` (0.25 for
+  classical, 0 for smoothed aggregation). The default configuration gives
+  the hierarchy it gave before. `amg_options()`
   rejects an `amg_strength` that is not a non-negative number with
   `ValueError`, also when PyAMG is missing and `solve` falls back to its
   two-level AMG.
