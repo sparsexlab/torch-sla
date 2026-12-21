@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import math
 import numbers
+import threading
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, List, Literal, Optional, Tuple
@@ -110,24 +111,42 @@ class _Level:
     coarse_lu: Optional[Any] = None
 
 
+#: Serializes the seeded PyAMG setups (see :func:`_seeded_numpy`).
+_SEED_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
-def _seeded_numpy(seed: int = 0):
+def _seeded_numpy(seed: Optional[int] = 0):
     """Seed NumPy's global random state for PyAMG's setup, and restore it after.
 
     PyAMG draws from that state: the initial vectors of the spectral radius
     estimates of smoothed aggregation and the weights of the PMIS and CLJP
     splittings. Seeded, the same matrix and options give the same hierarchy
     (PyAMG's documentation recommends seeding for reproducible setups);
-    restored, the caller's random sequence is as if no setup had run. Other
-    threads drawing from NumPy's global state meanwhile would interleave
-    with the setup.
+    restored, the caller's random sequence is as if no setup had run. The
+    state is one per process: a lock serializes the seeded setups of all
+    threads, so that they neither draw from one another's sequence nor
+    restore one another's state. Threads that draw from NumPy's legacy
+    global state (``np.random.rand`` and the like) outside a setup
+    meanwhile still interleave with it. ``seed=None`` leaves the state
+    alone: the setup draws from the caller's sequence.
     """
-    state = np.random.get_state()
-    np.random.seed(seed)
-    try:
+    if seed is None:
         yield
-    finally:
-        np.random.set_state(state)
+        return
+    with _SEED_LOCK:
+        state = np.random.get_state()
+        np.random.seed(seed)
+        try:
+            yield
+        finally:
+            np.random.set_state(state)
+
+
+def _check_seed(seed) -> None:
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, numbers.Integral)
+                             or not 0 <= seed < 2 ** 32):
+        raise ValueError(f"seed must be None or an integer in [0, 2**32), got {seed!r}")
 
 
 def _scipy_csr_to_torch_sparse(A_csr, *, dtype: torch.dtype,
@@ -500,6 +519,7 @@ class PyAMGHierarchy:
                        strength: Any = 0.25,
                        smoother: Literal["l1_jacobi", "jacobi"] = "l1_jacobi",
                        omega: Optional[float] = None,
+                       seed: Optional[int] = 0,
                        **kwargs) -> "PyAMGHierarchy":
         """Build a hierarchy from a scipy CSR matrix.
 
@@ -530,6 +550,12 @@ class PyAMGHierarchy:
         omega : float, optional
             Smoother weight. Default: 4/3 for ``"l1_jacobi"`` (any value in
             ``(0, 2)`` keeps it convergent), 2/3 for ``"jacobi"``.
+        seed : int or None
+            The seed of NumPy's global random state during PyAMG's setup,
+            which is restored after (:func:`_seeded_numpy`). Default 0: the
+            same matrix and options give the same hierarchy, also if the
+            caller seeded NumPy otherwise. ``None`` draws from the caller's
+            random sequence instead, as torch-sla 0.4.2 did.
         **kwargs
             Forwarded to PyAMG's ``ruge_stuben_solver`` or
             ``smoothed_aggregation_solver`` (e.g. ``CF``, ``B``). PyAMG's
@@ -538,6 +564,7 @@ class PyAMGHierarchy:
         """
         _check_smoother(smoother, omega)
         _check_sweeps(num_pre_smooth, num_post_smooth)
+        _check_seed(seed)
         if method not in ("ruge_stuben", "smoothed_aggregation"):
             raise ValueError(f"Unknown method {method!r}")
         if method == "ruge_stuben" and np.iscomplexobj(A_csr.data):
@@ -549,7 +576,7 @@ class PyAMGHierarchy:
         pyamg = _load_pyamg()
         solver = (pyamg.ruge_stuben_solver if method == "ruge_stuben"
                   else pyamg.smoothed_aggregation_solver)
-        with _seeded_numpy():
+        with _seeded_numpy(seed):
             ml = solver(A_csr, max_levels=max_levels, max_coarse=max_coarse,
                         strength=strength, **kwargs)
         return cls._from_levels(ml.levels, method=method, device=device, dtype=dtype,
@@ -696,7 +723,9 @@ def _build_or_lookup_hierarchy(
       everything and continues with insertions that immediately spill
     """
     from ..solver_cache import SOLVER_CACHE, make_key
-    key = ("pyamg-hierarchy", make_key(val, row, col, shape),
+    # The levels live on the device of ``val``: the key has its index (the
+    # sparsity key leaves it out).
+    key = ("pyamg-hierarchy", make_key(val, row, col, shape), val.device.index,
            method, tuple(sorted(kwargs.items())))
     return SOLVER_CACHE.get_or_build(
         key, lambda: PyAMGHierarchy.from_coo(val, row, col, shape,

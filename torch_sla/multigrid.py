@@ -63,6 +63,7 @@ _PYAMG_METHODS = ("ruge_stuben", "smoothed_aggregation")
 # PyAMG options that configure PyAMG's own cycle, which is not used here.
 _PYAMG_CYCLE_OPTIONS = ("presmoother", "postsmoother", "coarse_solver", "keep")
 _AMGX_DTYPES = (torch.float32, torch.float64)
+_DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
 
 
 def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
@@ -89,8 +90,10 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
     A : SparseTensor, tuple, scipy.sparse matrix or torch.Tensor
         A square, non-batched matrix: a :class:`~torch_sla.SparseTensor`, a
         ``(val, row, col, shape)`` tuple, a SciPy sparse matrix, or a torch
-        sparse (COO, CSR) or dense tensor. The cycle is symmetric positive
-        definite when ``A`` is.
+        sparse (COO, CSR) or dense tensor, of dtype float32, float64,
+        complex64 or complex128. The cycle is symmetric positive definite
+        when ``A`` is. Complex matrices take ``method="smoothed_aggregation"``
+        (see :class:`~torch_sla.backends.pyamg_backend.PyAMGHierarchy`).
     backend : {"auto", "pyamg", "amgx"}
         ``"auto"`` (default): ``"amgx"`` when ``A`` is on a CUDA device, of
         dtype float32 or float64, and torch-amgx is installed; ``"pyamg"``
@@ -120,6 +123,13 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
         sweeps : int
             Smoothing sweeps before and after the coarse-grid correction on
             every level, default 1 (equal numbers keep the cycle symmetric).
+        seed : int or None
+            The seed of NumPy's global random state during PyAMG's setup,
+            which is restored after. Smoothed aggregation (its spectral
+            radius estimates) and the PMIS and CLJP splittings draw from that
+            state; with the default 0 the same matrix and options give the
+            same hierarchy, whatever the caller's random state. ``None``
+            draws from the caller's random sequence instead.
 
         Other options go to PyAMG's ``ruge_stuben_solver`` or
         ``smoothed_aggregation_solver`` (``CF``, ``interpolation``, ``B``,
@@ -149,13 +159,16 @@ def amg(A, *, backend: str = "auto", **options) -> "AMGPreconditioner":
     ValueError
         ``A`` not square, empty or batched; an unknown ``backend``,
         ``method`` or ``smoother``; a weight that is not positive, a number
-        of sweeps that is not a positive integer; ``backend="amgx"`` for a
+        of sweeps that is not a positive integer, a ``seed`` that is not
+        ``None`` or an integer in ``[0, 2**32)``; ``backend="amgx"`` for a
         matrix that is not on a CUDA device; a configuration string without
         ``config_version``.
     TypeError
         An option that the chosen backend does not take; ``A`` or a
-        ``config`` of an unsupported type; ``backend="amgx"`` for a dtype
-        other than float32 and float64.
+        ``config`` of an unsupported type; a dtype other than float32,
+        float64, complex64 and complex128, or for ``backend="amgx"`` other
+        than float32 and float64; a complex matrix with
+        ``method="ruge_stuben"``.
     ImportError
         The chosen backend's package (PyAMG, torch-amgx) is not installed.
 
@@ -206,8 +219,8 @@ class AMGPreconditioner:
     options : Mapping
         The options of the setup, defaults included (PyAMG: ``method``,
         ``strength``, ``max_levels``, ``max_coarse``, ``smoother``, ``omega``
-        (the weight in use), ``sweeps`` and any PyAMG option given; AmgX:
-        ``config``, the configuration string).
+        (the weight in use), ``sweeps``, ``seed`` and any PyAMG option given;
+        AmgX: ``config``, the configuration string).
     setup_time : float
         Seconds the setup took.
     freed : bool
@@ -227,6 +240,12 @@ class AMGPreconditioner:
     goes through PyTorch and leaves blocks in its cache
     (``benchmarks/solvers/benchmark_amg_preconditioner.py --memory``
     measures all of this).
+
+    **Copies.** The object owns a set-up hierarchy -- sparse tensors on its
+    device, or an AmgX solver -- and cannot be pickled, copied or
+    deep-copied: those raise ``TypeError``. Pass the object itself around,
+    or set up another one, ``torch_sla.amg(A, backend=M.backend,
+    **M.options)``.
     """
 
     def __init__(self, A, *, backend: str = "auto", **options):
@@ -293,6 +312,11 @@ class AMGPreconditioner:
     def __exit__(self, *exc) -> None:
         self.free()
 
+    def __reduce_ex__(self, protocol):
+        raise TypeError("an AMGPreconditioner owns a set-up hierarchy and cannot be pickled "
+                        "or copied; set up another one with "
+                        "torch_sla.amg(A, backend=M.backend, **M.options)")
+
     def info(self) -> Dict[str, Any]:
         """Facts of the setup, available after :meth:`free` too.
 
@@ -350,8 +374,9 @@ def _coo(A) -> Tuple[Tensor, Tensor, Tensor, Tuple[int, int]]:
         raise ValueError(f"algebraic multigrid needs a square matrix, got shape {shape}")
     if shape[0] == 0:
         raise ValueError("algebraic multigrid needs a non-empty matrix")
-    if not (val.is_floating_point() or val.is_complex()):
-        raise TypeError(f"expected a floating-point or complex matrix, got {val.dtype}")
+    if val.dtype not in _DTYPES:
+        raise TypeError(f"algebraic multigrid takes float32, float64, complex64 and "
+                        f"complex128 matrices, got {val.dtype}")
     return val.detach(), row.to(val.device), col.to(val.device), shape
 
 
@@ -377,12 +402,12 @@ def _positive_int(name: str, value) -> int:
 
 
 def _setup_pyamg(val, row, col, shape, backend, options):
-    from .backends.pyamg_backend import SMOOTHERS, PyAMGHierarchy, _check_smoother
+    from .backends.pyamg_backend import SMOOTHERS, PyAMGHierarchy, _check_seed, _check_smoother
     options = dict(options)
     if "config" in options:
         raise _unexpected(backend, "pyamg", ["config"],
                           "method, strength, max_levels, max_coarse, smoother, omega, "
-                          "sweeps and PyAMG's options")
+                          "sweeps, seed and PyAMG's options")
     own = [name for name in _PYAMG_CYCLE_OPTIONS if name in options]
     if own:
         raise ValueError(f"PyAMG's options {', '.join(own)} configure PyAMG's own cycle, which "
@@ -402,16 +427,18 @@ def _setup_pyamg(val, row, col, shape, backend, options):
     smoother = options.pop("smoother", "l1_jacobi")
     omega = options.pop("omega", None)
     sweeps = _positive_int("sweeps", options.pop("sweeps", 1))
+    seed = options.pop("seed", 0)
     _check_smoother(smoother, omega)
+    _check_seed(seed)
     hierarchy = PyAMGHierarchy.from_coo(
         val, row, col, shape, device=val.device, dtype=val.dtype, method=method,
         strength=strength, max_levels=max_levels, max_coarse=max_coarse,
         smoother=smoother, omega=omega, num_pre_smooth=sweeps, num_post_smooth=sweeps,
-        **options)
+        seed=seed, **options)
     resolved = dict(method=method, strength=strength, max_levels=max_levels,
                     max_coarse=max_coarse, smoother=smoother,
                     omega=float(omega) if omega is not None else SMOOTHERS[smoother],
-                    sweeps=sweeps, **options)
+                    sweeps=sweeps, seed=seed, **options)
     return hierarchy, resolved
 
 

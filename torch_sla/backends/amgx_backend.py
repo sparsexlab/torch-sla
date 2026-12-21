@@ -116,6 +116,8 @@ class AmgXSolver:
         # equivalent Config dataclass instances.
         self._config_str = config_str
         # torch-amgx binds the solver to one device (cuda:0 when none is given).
+        # AmgX itself is set up for one GPU per process: solvers on a second
+        # GPU of the same process fail inside AmgX (AmgX 2.5).
         self._solver = tam.Solver(tam.Config(amgx_config_str=config_str), device=device)
         self._is_setup = False
 
@@ -163,9 +165,11 @@ def _build_or_lookup_solver(val: Tensor, row: Tensor, col: Tensor,
                             *, config_str: str) -> AmgXSolver:
     """Consult :data:`SOLVER_CACHE` for an :class:`AmgXSolver` matching
     this matrix + config; build + insert on miss. Transparent like the
-    PyAMG backend's hierarchy reuse."""
+    PyAMG backend's hierarchy reuse. The solver is bound to the device of
+    ``val``, so the key has the device index (the sparsity key leaves it
+    out)."""
     from ..solver_cache import SOLVER_CACHE, make_key
-    key = ("amgx-solver", make_key(val, row, col, shape), config_str)
+    key = ("amgx-solver", make_key(val, row, col, shape), val.device.index, config_str)
     return SOLVER_CACHE.get_or_build(
         key, lambda: AmgXSolver.from_coo(val, row, col, shape,
                                          config_str=config_str)

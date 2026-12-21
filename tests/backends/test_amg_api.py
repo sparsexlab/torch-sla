@@ -10,13 +10,18 @@ CUDA: those tests skip cleanly when they are missing.
 """
 from __future__ import annotations
 
+import copy
 import gc
 import importlib.util
 import json
 import os
+import pickle
 import sys
+import threading
+import time
 import warnings
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -73,8 +78,9 @@ def test_invalid_arguments_raise_before_any_setup():
         amg(sp.random(4, 5, density=0.5, format="csr"))
     with pytest.raises(ValueError, match="batched"):
         amg(SparseTensor(torch.stack([val, val]), row, col, (2,) + shape))
-    with pytest.raises(TypeError, match="floating-point"):
-        amg((torch.ones(3, dtype=torch.int64), torch.arange(3), torch.arange(3), (3, 3)))
+    for dtype in (torch.int64, torch.float16, torch.bfloat16):
+        with pytest.raises(TypeError, match="float32, float64, complex64 and complex128"):
+            amg((torch.ones(3, dtype=dtype), torch.arange(3), torch.arange(3), (3, 3)))
     with pytest.raises(TypeError, match="matrix-free"):
         amg(lambda x: x)
     with pytest.raises(TypeError, match="does not take config"):
@@ -92,6 +98,9 @@ def test_invalid_arguments_raise_before_any_setup():
         amg(A, backend="pyamg", omega=0.0)
     with pytest.raises(ValueError, match="strength"):
         amg(A, backend="pyamg", strength=-0.1)
+    for bad in (-1, 2 ** 32, 1.5, True, "0"):
+        with pytest.raises(ValueError, match="seed"):
+            amg(A, backend="pyamg", seed=bad)
     with pytest.raises(ValueError, match="CUDA"):
         amg(A, backend="amgx")
     with pytest.raises(TypeError, match="does not take sweeps"):
@@ -140,12 +149,18 @@ def test_private_amgx_preconditioner_defaults_to_the_fixed_cycle(monkeypatch):
 
 
 def test_preconditioner_config_amg_options():
-    assert PreconditionerConfig(kind="amg").amg_options() == {"method": "ruge_stuben",
-                                                              "strength": 0.25}
+    # no strength by default: amg() takes the default of the method
+    assert PreconditionerConfig(kind="amg").amg_options() == {"method": "ruge_stuben"}
+    assert PreconditionerConfig(amg_coarsening="smoothed_aggregation").amg_options() == {
+        "method": "smoothed_aggregation"}
     cfg = PreconditionerConfig(kind="amg", amg_strength=0.5, amg_smoother="jacobi",
                                amg_coarsening="smoothed_aggregation")
     assert cfg.amg_options() == {"method": "smoothed_aggregation", "strength": 0.5,
                                  "smoother": "jacobi"}
+    assert PreconditionerConfig(amg_strength=0).amg_options()["strength"] == 0
+    for bad in (-0.5, float("nan"), float("inf"), True, "0.25"):
+        with pytest.raises(ValueError, match="amg_strength"):
+            PreconditionerConfig(kind="amg", amg_strength=bad).amg_options()
     with pytest.warns(FutureWarning, match="gauss_seidel"):
         assert "smoother" not in PreconditionerConfig(amg_smoother="gauss_seidel").amg_options()
     with pytest.raises(ValueError, match="amg_smoother"):
@@ -232,7 +247,7 @@ def test_options_reach_pyamg_and_are_reported():
     info = M.info()
     assert info["options"] == {"method": "smoothed_aggregation", "strength": 0.0,
                                "max_levels": 10, "max_coarse": 10, "smoother": "jacobi",
-                               "omega": 2.0 / 3.0, "sweeps": 2}
+                               "omega": 2.0 / 3.0, "sweeps": 2, "seed": 0}
     assert info["levels"][0] == 256 and info["levels"][-1] <= 10 and len(info["levels"]) >= 3
     assert info["levels"] == [int(L.A.shape[0]) for L in M._impl.levels]
     assert info["operator_complexity"] == sum(info["nnz"]) / info["nnz"][0] > 1
@@ -265,6 +280,65 @@ def test_setups_are_reproducible():
     assert torch.equal(amg(A, CF="PMIS")(r), amg(A, CF="PMIS")(r))
 
 
+def _same_state(a, b):
+    return a[0] == b[0] and np.array_equal(a[1], b[1]) and a[2:] == b[2:]
+
+
+@needs_pyamg
+def test_seed_option():
+    """``seed`` is the seed of NumPy's global random state during the setup;
+    ``None`` draws from the caller's random sequence."""
+    A = lagrange(3, 4, 2)
+    r = torch.randn(A.shape[0], dtype=DT, generator=torch.Generator().manual_seed(9))
+    sa = dict(method="smoothed_aggregation")
+    assert amg(A, **sa).options["seed"] == 0 and amg(A, seed=None).options["seed"] is None
+    for seed in (0, 7):
+        np.random.seed(seed)
+        before = np.random.get_state()
+        caller = amg(A, seed=None, **sa)(r)
+        assert not _same_state(np.random.get_state(), before)  # the setup drew from it
+        np.random.seed(123)
+        assert torch.equal(amg(A, seed=seed, **sa)(r), caller)
+
+
+@needs_pyamg
+def test_seeded_setups_are_thread_safe(monkeypatch):
+    """Setups in several threads at once give the hierarchy of a setup alone,
+    and leave the caller's NumPy random state as it was. A delay inside
+    PyAMG's setup makes the threads overlap."""
+    import pyamg
+    A = lagrange(3, 4, 2)
+    r = torch.randn(A.shape[0], dtype=DT, generator=torch.Generator().manual_seed(9))
+    sa = dict(method="smoothed_aggregation")
+    np.random.seed(5)
+    before = np.random.get_state()
+    expected = amg(A, **sa)(r)
+    setup = pyamg.smoothed_aggregation_solver
+
+    def slow_setup(*args, **kwargs):
+        time.sleep(0.005)
+        return setup(*args, **kwargs)
+
+    monkeypatch.setattr(pyamg, "smoothed_aggregation_solver", slow_setup)
+    cycles, errors = [], []
+
+    def work():
+        try:
+            for _ in range(5):
+                cycles.append(amg(A, **sa)(r))
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(cycles) == 20
+    assert all(torch.equal(z, expected) for z in cycles)
+    assert _same_state(np.random.get_state(), before)
+
+
 @needs_pyamg
 def test_free_releases_the_hierarchy():
     A = poisson(8)
@@ -295,6 +369,38 @@ def test_amg_is_not_kept_in_the_solver_cache():
     before = len(torch_sla.SOLVER_CACHE)
     amg(poisson(8))
     assert len(torch_sla.SOLVER_CACHE) == before
+
+
+@needs_pyamg
+def test_the_object_cannot_be_pickled_or_copied():
+    M = amg(poisson(4))
+    for dump in (pickle.dumps, copy.copy, copy.deepcopy):
+        with pytest.raises(TypeError, match="cannot be pickled or copied"):
+            dump(M)
+    assert torch.isfinite(M(torch.ones(16, dtype=DT))).all()
+
+
+def test_device_bound_setups_are_cached_per_device(monkeypatch):
+    """The cached PyAMG hierarchies and AmgX solvers live on the device of the
+    matrix: the same matrix on another GPU gets its own setup."""
+    from torch_sla import solver_cache
+    from torch_sla.backends import pyamg_backend
+    monkeypatch.setattr(solver_cache, "SOLVER_CACHE", solver_cache.SolverCache())
+    monkeypatch.setattr(solver_cache, "make_key", lambda *args: "the same matrix")
+    monkeypatch.setattr(pyamg_backend.PyAMGHierarchy, "from_coo",
+                        staticmethod(lambda *args, **kwargs: object()))
+    monkeypatch.setattr(amgx_backend.AmgXSolver, "from_coo",
+                        staticmethod(lambda *args, **kwargs: object()))
+    lookups = (
+        lambda val: pyamg_backend._build_or_lookup_hierarchy(
+            val, None, None, (4, 4), method="ruge_stuben", kwargs={}),
+        lambda val: amgx_backend._build_or_lookup_solver(val, None, None, (4, 4),
+                                                         config_str="{}"),
+    )
+    on = [SimpleNamespace(device=torch.device("cuda", i)) for i in (0, 1, 0)]
+    for lookup in lookups:
+        first, second, again = (lookup(val) for val in on)
+        assert second is not first and again is first
 
 
 @needs_pyamg
@@ -355,7 +461,12 @@ def test_preconditioner_config_reaches_the_hierarchy(setups):
     # the default configuration is the "amg" string
     setups.clear()
     solve(S, b, backend="pytorch", method="cg", preconditioner=PreconditionerConfig(kind="amg"))
-    assert setups == [{"backend": "pyamg", "method": "ruge_stuben", "strength": 0.25}]
+    assert setups == [{"backend": "pyamg", "method": "ruge_stuben"}]
+    # without amg_strength, the threshold is the default of the coarsening, as in amg()
+    for coarsening, method in (("classical", "ruge_stuben"),
+                               ("smoothed_aggregation", "smoothed_aggregation")):
+        options = PreconditionerConfig(kind="amg", amg_coarsening=coarsening).amg_options()
+        assert amg(S, **options).options == amg(S, method=method).options
 
 
 @needs_pyamg
@@ -381,6 +492,10 @@ def test_amg_config_without_pyamg_warns_and_falls_back(monkeypatch):
             x = solve(S, b, backend="pytorch", method="cg", preconditioner=preconditioner)
         assert sum("ignores the AMG options" in str(w.message) for w in caught) == expected
         assert ((S @ x - b).norm() / b.norm()).item() < 1e-8
+    # invalid options raise without PyAMG too
+    with pytest.raises(ValueError, match="amg_strength"):
+        solve(S, b, backend="pytorch", method="cg",
+              preconditioner=PreconditionerConfig(kind="amg", amg_strength=-0.5))
 
 
 def test_other_kinds_of_preconditioner_config_still_work():
