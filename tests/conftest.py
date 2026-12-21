@@ -21,10 +21,14 @@ library is air-gapped-CI friendly.
 
 Tests that genuinely want exhaustive coverage can iterate
 ``torch_sla.datasets.iter_benchmarks()`` directly.
+
+Tests that run on a CUDA device when there is one carry the ``cuda`` marker
+(``pytest -m cuda``); the hook at the end of this file adds it.
 """
 from __future__ import annotations
 
 import pytest
+import torch
 
 from torch_sla.benchmark import Benchmark
 from torch_sla.datasets import (
@@ -119,3 +123,35 @@ def benchmark_small_complex() -> Benchmark:
     complex-dtype fast tests like ``autograd.gradcheck`` whose runtime is
     ``O(nnz)`` per finite-difference probe."""
     return _safe_get("suitesparse", "complex_sym")
+
+
+# ---------------------------------------------------------------------- #
+# The ``cuda`` marker
+# ---------------------------------------------------------------------- #
+def _is_cuda_device(value) -> bool:
+    if isinstance(value, torch.device):
+        return value.type == "cuda"
+    return isinstance(value, str) and value.split(":", 1)[0] == "cuda"
+
+
+def pytest_collection_modifyitems(items):
+    """Give every test that runs on a CUDA device the ``cuda`` marker, so that
+    ``pytest -m cuda`` runs them alone (``.github/workflows/gpu-sim.yml`` does,
+    on a simulated GPU).
+
+    A test is marked when one of its ``skipif`` reasons names CUDA (the inline
+    guards, ``needs_cuda``, ``needs_cudss``) or when one of its parameters is
+    a CUDA device (``DEVICES = ["cpu"] + (["cuda"] if ... else [])``). A test
+    that uses CUDA only inside its body (``if torch.cuda.is_available(): ...``)
+    carries ``@pytest.mark.cuda`` itself.
+    """
+    for item in items:
+        if item.get_closest_marker("cuda") is not None:
+            continue
+        guarded = any("cuda" in str(mark.kwargs.get("reason", "")).lower()
+                      for mark in item.iter_markers(name="skipif"))
+        callspec = getattr(item, "callspec", None)
+        on_cuda = callspec is not None and any(
+            _is_cuda_device(value) for value in callspec.params.values())
+        if guarded or on_cuda:
+            item.add_marker(pytest.mark.cuda)
