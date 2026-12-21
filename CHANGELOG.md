@@ -89,7 +89,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `PyAMGHierarchy` with `smoother="jacobi"` divides by the complex diagonal of
   a complex matrix (its imaginary part was dropped), and `method="ruge_stuben"`
   refuses a complex matrix with a `TypeError` up front (PyAMG's Ruge-Stuben
-  coarsening is real only; its C++ code raised). A negative `num_pre_smooth`
+  coarsening is real only; its C++ code raised).
+  `PyAMGHierarchy.from_scipy_csr` builds the levels of a complex matrix in
+  complex128 by default (they were float64, without the imaginary part) and
+  refuses a real `dtype` for one with `TypeError`. A negative `num_pre_smooth`
   or `num_post_smooth` raises `ValueError` (it ran no sweep), and
   `PyAMGHierarchy.from_coo` takes a lazy conjugate view such as `val.conj()`,
   which `.numpy()` refused.
