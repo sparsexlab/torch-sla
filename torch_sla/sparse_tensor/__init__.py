@@ -6,6 +6,7 @@ from .utils import (
     estimate_direct_solver_memory,
     get_available_gpu_memory,
 )
+from .galerkin import galerkin_product
 from .autograd import (
     DetAdjoint,
     EigshAdjoint,
@@ -28,6 +29,7 @@ __all__ = [
     "EigshAdjoint",
     "SparseSolveFunction",
     "SparseSparseMatmulFunction",
+    "galerkin_product",
     "auto_select_method",
     "estimate_direct_solver_memory",
     "get_available_gpu_memory",

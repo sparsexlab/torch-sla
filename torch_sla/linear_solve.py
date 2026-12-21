@@ -52,6 +52,7 @@ from .backends import (
     is_pyamg_available,
     is_amgx_available,
     is_strumpack_available,
+    is_pardiso_available,
     select_backend,
     select_method,
     BACKEND_METHODS,
@@ -520,11 +521,13 @@ def spsolve(
         (:class:`~torch_sla.SolveAccuracyWarning`) and returns the result;
         ``"fallback"`` solves the system again with SciPy's SuperLU on the CPU
         (:class:`~torch_sla.SolverFallbackWarning`, counted in
-        ``CUDSS_CACHE.stats()["fallbacks"]``; its result is checked too and is
-        differentiable through SciPy) -- on the cuDSS backend, also after a
-        :class:`~torch_sla.CudssError`, with or without a check. Any other
-        backend treats ``"fallback"`` as ``"raise"``. An out-of-memory
-        condition always propagates.
+        ``CUDSS_CACHE.stats()["fallbacks"]`` on cuDSS; its result is checked
+        too and is differentiable through SciPy) -- on the cuDSS backend, also
+        after a :class:`~torch_sla.CudssError`, with or without a check; on the
+        PARDISO backend, also after a :class:`~torch_sla.PardisoError` (for
+        instance a matrix that is not positive definite). Any other backend
+        treats ``"fallback"`` as ``"raise"``. An out-of-memory condition always
+        propagates.
     info : dict, optional
         Filled with ``backend`` and ``method`` (those that produced the result:
         ``"scipy"`` / ``"lu"`` after a fallback; for a complex matrix typed
@@ -696,6 +699,47 @@ def spsolve(
         return x
 
     # ========================================================================
+    # PARDISO backend (CPU, optional): Cholesky of an SPD / HPD matrix
+    # ========================================================================
+    if backend == "pardiso":
+        if val.device.type != "cpu" or b.device.type != "cpu":
+            raise ValueError(f"PARDISO backend requires CPU tensors, got them on {val.device}")
+        if not is_pardiso_available():
+            from .backends import pardiso_backend
+            pardiso_backend._require()      # RuntimeError: what is missing, how to install it
+        from .backends.pardiso_backend import PardisoError
+        try:
+            x, fac = _pardiso_solve(val, row, col, shape, b, matrix_type)
+        except PardisoError as exc:         # the factors are released already
+            if on_failure != "fallback":
+                raise
+            return _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
+                                      error=exc, solver="PARDISO")
+        # The factors outlive this call only in the graph of a returned x: on any
+        # other way out they are released here, before SuperLU runs and before a
+        # traceback (which would keep x and its graph) leaves.
+        try:
+            if check_residual is not None:
+                rr = _acc.coo_relative_residual(row, col, val, _acc.as_rows(b), _acc.as_rows(x))
+                report["relative_residual"] = rr
+                if not _acc.passes(rr, check_residual):
+                    if on_failure == "fallback":
+                        del x
+                        fac.free()
+                        return _fallback_to_scipy(val, row, col, shape, b, check_residual, report,
+                                                  info, failed_residual=rr, solver="PARDISO")
+                    _publish(info, report)
+                    if on_failure == "warn":
+                        _acc.warn_accuracy(rr, check_residual, "pardiso")
+                    else:
+                        raise _acc.accuracy_error(rr, check_residual, "pardiso")
+            _publish(info, report)
+        except BaseException:
+            fac.free()
+            raise
+        return x
+
+    # ========================================================================
     # SciPy backend (CPU)
     # ========================================================================
     if backend == "scipy":
@@ -783,7 +827,7 @@ def spsolve(
     else:
         raise ValueError(
             f"Unknown backend: {backend}. "
-            f"Available: scipy, pytorch, cudss, pyamg, amgx, strumpack"
+            f"Available: scipy, pytorch, cudss, pyamg, amgx, strumpack, pardiso"
         )
 
     # The residual check of the other backends ("fallback" is cuDSS's only).
@@ -821,9 +865,33 @@ def _cudss_factorisation(matrix_type, dtype):
     return _CUDSS_FACTORISATIONS[_nvmath._normalise_matrix_type(mt, dtype)]
 
 
+def _pardiso_solve(val, row, col, shape, b, matrix_type):
+    """``x = A^{-1} b`` with a PARDISO Cholesky factorization made for this solve.
+
+    Returns ``x`` and the :class:`~torch_sla.SparseFactorization`. The gradient
+    with respect to ``val`` and ``b`` reuses its factors (one more solve), which
+    are released once neither the result's graph nor anything else refers to
+    them -- at once when ``x`` needs no graph, and before an error of the solve
+    propagates (its traceback would keep them alive).
+    """
+    from .sparse_tensor import SparseTensor
+    from .factorization import SparseFactorization
+    fac = SparseFactorization(SparseTensor(val, row, col, tuple(shape)),
+                              matrix_type="auto" if matrix_type is None else matrix_type,
+                              backend="pardiso")
+    try:
+        x = fac.solve(b)
+    except BaseException:
+        fac.free()
+        raise
+    if not x.requires_grad:
+        fac.free()                     # no graph refers to the factors
+    return x, fac
+
+
 def _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
-                       failed_residual=float("nan"), error=None):
-    """The fallback of a cuDSS solve: strict SuperLU of the same system on the CPU.
+                       failed_residual=float("nan"), error=None, solver="cuDSS"):
+    """The fallback of a cuDSS or PARDISO solve: strict SuperLU of the same system on the CPU.
 
     ``SparseTensor(val.cpu(), row.cpu(), col.cpu(), shape).factorize("general",
     backend="scipy").solve(b.cpu())``, moved back to the device of ``b``: the
@@ -833,8 +901,9 @@ def _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
     exactly singular matrix) propagates, without a warning and without being
     counted; missing SciPy is a ``RuntimeError``. Once SciPy has solved, the
     ``SolverFallbackWarning`` (the failed check's residual, or ``error``) is
-    issued and the fallback counted; then the result is checked when a check
-    was requested (``SolveAccuracyError`` with ``backend="scipy"`` if it fails).
+    issued and the fallback counted (cuDSS only); then the result is checked
+    when a check was requested (``SolveAccuracyError`` with ``backend="scipy"``
+    if it fails).
     """
     from .sparse_tensor import SparseTensor
     from .backends.cudss_cache import CUDSS_CACHE
@@ -847,8 +916,9 @@ def _fallback_to_scipy(val, row, col, shape, b, check_residual, report, info,
         fac.free()                     # no graph refers to the factors
     x = x.to(b.device)
     _acc.warn_fallback(failed_residual, float("nan") if check_residual is None else check_residual,
-                       error=error, stacklevel=4)
-    CUDSS_CACHE._count_fallback()
+                       error=error, stacklevel=4, solver=solver)
+    if solver == "cuDSS":
+        CUDSS_CACHE._count_fallback()
     report.update(backend="scipy", method="lu", fallback=True, npivots=None,
                   relative_residual=float("nan"))
     if check_residual is not None:

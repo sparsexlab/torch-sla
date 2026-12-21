@@ -40,6 +40,9 @@ run CPU solvers out of the box. GPU users can pick the backend(s) they need:
     # CPU users (all platforms, including macOS):
     pip install torch-sla[pyamg]    # + PyAMG (CPU AMG setup + on-device V-cycle)
 
+    # CPU, symmetric / Hermitian positive definite systems (Linux x86_64; Windows untested):
+    pip install torch-sla[pardiso]  # + Intel oneMKL PARDISO Cholesky (backend="pardiso")
+
     # STRUMPACK direct solver (CPU/CUDA/ROCm) and AmgX (NVIDIA GPU AMG/Krylov)
     # are NOT pip extras — they are prebuilt wheels on GitHub Releases (see below):
     #   https://github.com/sparsexlab/torch-strumpack/releases
@@ -167,6 +170,14 @@ Backend Requirements
      - ``pip install pyamg``
      - CPU AMG setup + cross-device V-cycle. Works on **all** platforms
        (including macOS); GPU V-cycle uses ``torch.sparse``.
+   * - ``pardiso``
+     - ``pip install mkl`` (or ``pip install torch-sla[pardiso]``)
+     - Sparse **Cholesky** of symmetric / Hermitian positive definite CPU
+       matrices with Intel oneMKL PARDISO, called through ``ctypes`` (nothing
+       compiled). Linux x86_64 and Windows, where Intel publishes ``mkl``
+       wheels (Windows is not tested); not macOS on Apple silicon. Never
+       chosen automatically --
+       see :ref:`pardiso-backend`.
 
 Recommended Setup by Environment
 --------------------------------
@@ -216,7 +227,9 @@ The full reference table (also a no-JavaScript fallback):
    * - **Linux / Windows CPU-only**
      - ``pip install torch-sla[pyamg]``
      - PyAMG for AMG, SciPy for direct + Krylov, ``backend="pytorch"`` for
-       autograd-friendly CG / BiCGStab.
+       autograd-friendly CG / BiCGStab. ``pip install torch-sla[pardiso]``
+       adds PARDISO's Cholesky for symmetric / Hermitian positive definite
+       systems (``backend="pardiso"``, x86_64).
    * - **macOS (Intel / Apple Silicon)**
      - ``pip install torch-sla[pyamg]``
      - CUDA is unavailable on macOS — ``amgx`` and ``cudss`` won't

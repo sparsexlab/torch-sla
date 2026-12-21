@@ -7,7 +7,8 @@ same pattern through :meth:`~SparseFactorization.refactor`, and is
 differentiable with respect to the right-hand side and the matrix values. On a
 CUDA matrix the factors are cuDSS's (they stay on the GPU); on a CPU matrix
 they are SciPy's SuperLU factors, so code written against it runs unchanged on
-both devices.
+both devices. ``backend="pardiso"`` factorises a symmetric / Hermitian positive
+definite CPU matrix with Intel oneMKL PARDISO's Cholesky instead (optional).
 """
 
 import weakref
@@ -17,7 +18,7 @@ import torch
 from torch.autograd.function import Function
 
 from . import accuracy as _acc
-from .backends import is_cudss_available, is_scipy_available
+from .backends import is_cudss_available, is_pardiso_available, is_scipy_available
 from .backends import nvmath_backend as _nvb
 from .backends.cudss_options import check_options
 
@@ -312,6 +313,87 @@ class _ScipyCore(_Core):
         self._row_np = self._col_np = None
 
 
+class _PardisoCore(_Core):
+    """Cholesky factors from oneMKL PARDISO of the upper triangle of a symmetric /
+    Hermitian positive definite matrix (duplicates summed; the matrix is checked
+    to be symmetric / Hermitian to round-off). The full matrix is kept for the
+    residual checks. ``A^H = A``: the adjoint solve is the same solve."""
+
+    backend = "pardiso"
+
+    def __init__(self, values, row, col, n, matrix_type):
+        super().__init__(row, col, n, values.dtype, values.device, matrix_type)
+        from .backends import pardiso_backend as _pd
+        self._pd = _pd
+        self._row_np = self.row.numpy()
+        self._col_np = self.col.numpy()
+        self.factor = None
+        self.A = None
+        A, upper = self._upper(values)
+        self.factor = _pd.PardisoCholesky(*upper, n)
+        self.A = A                      # the matrix of the residual checks
+        self.generation = 1
+
+    def _upper(self, values):
+        v = values.detach().resolve_conj().resolve_neg().cpu().numpy()
+        return self._pd.upper_triangle(v, self._row_np, self._col_np, self.n)
+
+    def solve(self, B, adjoint, generation):
+        self.check(generation)
+        factor = self.factor            # a local reference: free() may run concurrently
+        if factor is None:
+            raise RuntimeError(_FREED)
+        Xn = factor.solve(B.detach().resolve_conj().resolve_neg().cpu().numpy())
+        return torch.from_numpy(Xn).to(device=self.device, dtype=self.dtype)
+
+    def residual(self, B, X, adjoint, generation):
+        """``max_j rho_j`` of a solve of generation ``generation`` against the kept
+        CSR matrix (on the CPU); the stale ``RuntimeError`` if the values moved on."""
+        self.check(generation)
+        A = self.A
+        if A is None:
+            raise RuntimeError(_FREED)
+        rr = _csc_relative_residual(A, self.dtype, B, X, adjoint)
+        self.check(generation)
+        return rr
+
+    def refactor(self, values):
+        self.check(self.generation)
+        try:
+            A, (indptr, indices, data) = self._upper(values)
+            factor = self.factor
+            if (factor is None or not np.array_equal(indptr, factor.indptr)
+                    or not np.array_equal(indices, factor.indices)):
+                raise RuntimeError("the pattern of the upper triangle changed")
+            factor.refactor(data)       # the numerical factorization only
+            self.A = A
+        except BaseException:
+            self.free()
+            raise
+        self.generation += 1
+
+    def info(self):
+        factor, A = self.factor, self.A
+        alive = factor is not None and not factor.freed
+        return {
+            "matrix_type": self.matrix_type,
+            "n": self.n,
+            "nnz": int(A.nnz) if A is not None else None,
+            "factor_nnz": factor.factor_nnz if alive else None,
+            "memory_bytes": factor.memory_bytes if alive else 0,
+            "generation": self.generation,
+        }
+
+    def free(self):
+        self._freed = True
+        factor, self.factor = self.factor, None
+        if factor is not None:
+            factor.free()
+        self.A = None
+        self.row = self.col = None
+        self._row_np = self._col_np = None
+
+
 class _FallbackCore:
     """SuperLU of a cuDSS core's own CSR copy of the matrix: what a
     :class:`SparseFactorization` on cuDSS falls back to after a failed residual
@@ -443,9 +525,12 @@ class _FactorizationSolve(Function):
 # SparseFactorization
 # ============================================================================
 
+_BACKENDS = "'auto', 'cudss', 'scipy' or 'pardiso'"
+
+
 def _resolve_backend(backend, device, device_checks=True):
     if not isinstance(backend, str):
-        raise ValueError(f"backend must be 'auto', 'cudss' or 'scipy', got {backend!r}")
+        raise ValueError(f"backend must be {_BACKENDS}, got {backend!r}")
     bk = backend.lower()
     if bk == "auto":
         bk = "cudss" if device.type == "cuda" else "scipy"
@@ -468,8 +553,18 @@ def _resolve_backend(backend, device, device_checks=True):
                 "or 'auto' for a CUDA matrix")
         if not is_scipy_available():
             raise RuntimeError("SciPy is not available. Install with: pip install scipy")
+    elif bk == "pardiso":
+        if device.type != "cpu":
+            raise ValueError(
+                f"backend='pardiso' needs a CPU matrix, got one on {device}; use backend='cudss' "
+                "or 'auto' for a CUDA matrix")
+        if not is_scipy_available():
+            raise RuntimeError("SciPy is not available. Install with: pip install scipy")
+        if not is_pardiso_available():
+            from .backends import pardiso_backend
+            pardiso_backend._require()          # RuntimeError: what is missing, how to install it
     else:
-        raise ValueError(f"backend must be 'auto', 'cudss' or 'scipy', got {backend!r}")
+        raise ValueError(f"backend must be {_BACKENDS}, got {backend!r}")
     return bk
 
 
@@ -489,13 +584,32 @@ def _resolve_matrix_type(matrix_type, A):
     return mt
 
 
+def _pardiso_matrix_type(matrix_type, A):
+    """The type of a matrix factorised by PARDISO: ``"auto"`` is ``"spd"`` (real)
+    / ``"hpd"`` (complex); a type that is not positive definite is refused."""
+    if not isinstance(matrix_type, str):
+        raise ValueError(f"matrix_type must be a string, got {matrix_type!r}")
+    mt = matrix_type.lower()
+    if mt == "auto":
+        return "hpd" if A.dtype.is_complex else "spd"
+    mt = _resolve_matrix_type(mt, A)
+    if mt not in ("spd", "hpd"):
+        raise ValueError(
+            f"backend='pardiso' runs a Cholesky factorization, for symmetric / Hermitian positive "
+            f"definite matrices only ('spd' / 'hpd'), got matrix_type={matrix_type!r}; use "
+            "backend='scipy' for other matrices")
+    return mt
+
+
 class SparseFactorization:
     r"""Factors of a sparse matrix, kept for repeated, differentiable solves.
 
     Created by :meth:`SparseTensor.factorize` (or ``SparseFactorization(A)``).
     On a CUDA matrix the factors are cuDSS's and stay on the GPU; on a CPU
-    matrix they are SciPy's SuperLU factors. The interface, the shapes, the
-    dtype rules and the gradients are the same on both.
+    matrix they are SciPy's SuperLU factors, or, with ``backend="pardiso"``,
+    the Cholesky factors of Intel oneMKL PARDISO for a symmetric / Hermitian
+    positive definite matrix. The interface, the shapes, the dtype rules and
+    the gradients are the same on all.
 
     .. code-block:: python
 
@@ -517,10 +631,15 @@ class SparseFactorization:
         The caller's word is trusted (no check). cuDSS uses LU, LDLᵀ, Cholesky,
         LDLᴴ or Cholesky accordingly and reads only the lower triangle of the
         symmetric and Hermitian types. The SciPy backend records the type and
-        always uses sparse LU.
+        always uses sparse LU. The PARDISO backend takes ``"auto"`` (meaning
+        ``"spd"`` / ``"hpd"``), ``"spd"`` or ``"hpd"``, reads the upper
+        triangle, and checks first that the matrix is symmetric / Hermitian up
+        to round-off.
     backend : str, optional
         ``"auto"`` (default: ``"cudss"`` for a CUDA matrix, ``"scipy"`` for a
-        CPU matrix), ``"cudss"`` or ``"scipy"``.
+        CPU matrix), ``"cudss"``, ``"scipy"`` or ``"pardiso"`` (CPU, optional:
+        Intel oneMKL's runtime ``mkl_rt``, ``pip install mkl``; never chosen
+        by ``"auto"``).
     options : CudssOptions, optional
         Named cuDSS settings of the factorization and of every solve with it
         (e.g. ``CudssOptions(ir_n_steps=1)``); the SciPy backend ignores them.
@@ -537,7 +656,7 @@ class SparseFactorization:
         The type as given or detected (``info()["matrix_type"]`` on cuDSS is the
         engine's normalised type: a real ``"hermitian"`` shows ``"symmetric"``).
     backend : str
-        ``"cudss"`` or ``"scipy"``.
+        ``"cudss"``, ``"scipy"`` or ``"pardiso"``.
     generation : int
         1 after construction, +1 per :meth:`refactor`.
     freed : bool
@@ -551,6 +670,9 @@ class SparseFactorization:
         that are not one-dimensional, of unequal length or on different
         devices, an empty pattern, indices out of range; an unknown
         ``matrix_type``, or ``"spd"`` for a complex matrix (use ``"hpd"``).
+        With ``backend="pardiso"``: a type other than ``"spd"`` / ``"hpd"``,
+        a matrix that is not symmetric / Hermitian, values that are not
+        finite.
     NotImplementedError
         ``A`` is batched or block-sparse.
     TypeError
@@ -558,10 +680,13 @@ class SparseFactorization:
         index tensors that are not integer tensors, or ``options`` that is not a
         :class:`~torch_sla.CudssOptions`.
     RuntimeError
-        ``backend="cudss"`` and cuDSS (nvmath-python) is not installed, or the
-        factorization failed (:class:`~torch_sla.CudssFactorizationError` when
-        cuDSS reports it, e.g. ``spd`` for a matrix that is not positive
-        definite; SciPy's ``RuntimeError`` for an exactly singular matrix).
+        ``backend="cudss"`` and cuDSS (nvmath-python) is not installed, or
+        ``backend="pardiso"`` and MKL is not; or the factorization failed
+        (:class:`~torch_sla.CudssFactorizationError` when cuDSS reports it,
+        e.g. ``spd`` for a matrix that is not positive definite;
+        :class:`~torch_sla.PardisoError` for a matrix that is not positive
+        definite on PARDISO; SciPy's ``RuntimeError`` for an exactly singular
+        matrix).
 
     Notes
     -----
@@ -660,9 +785,14 @@ class SparseFactorization:
         # threading layer) before anything is built; other backends ignore it.
         config = options.to_config() if (bk == "cudss" and options is not None) else None
         _check_pattern(values, A.row_indices, A.col_indices, n)
-        mtype = _resolve_matrix_type(matrix_type, A)
+        if bk == "pardiso":
+            mtype = _pardiso_matrix_type(matrix_type, A)
+        else:
+            mtype = _resolve_matrix_type(matrix_type, A)
         if bk == "cudss":
             core = _CudssCore(values, A.row_indices, A.col_indices, n, mtype, config)
+        elif bk == "pardiso":
+            core = _PardisoCore(values, A.row_indices, A.col_indices, n, mtype)
         else:
             core = _ScipyCore(values, A.row_indices, A.col_indices, n, mtype)
         self._core = core
@@ -701,7 +831,10 @@ class SparseFactorization:
             ``factorization_seconds``, ``has_twin``.
             SciPy: ``matrix_type`` (as given or detected), ``n``, ``nnz``,
             ``factor_nnz``, ``generation``.
-            Both: ``relative_residual`` (``max_j rho_j`` of the last solve with
+            PARDISO: ``matrix_type``, ``n``, ``nnz``, ``factor_nnz`` (of ``L``),
+            ``memory_bytes`` (PARDISO's own peak for the analysis, the
+            factorization and the solves), ``generation``.
+            All: ``relative_residual`` (``max_j rho_j`` of the last solve with
             ``check_residual``, also one that raised -- after a fallback that of
             the fallback's result; NaN before any checked solve and after
             :meth:`refactor`) and ``fallbacks`` (solves redone by SciPy over the
@@ -743,7 +876,7 @@ class SparseFactorization:
             (:class:`~torch_sla.SolveAccuracyWarning`) and return the result,
             or -- on cuDSS -- solve again with SciPy's SuperLU
             (:class:`~torch_sla.SolverFallbackWarning`; the result is checked
-            too). On the SciPy backend ``"fallback"`` raises.
+            too). On the SciPy and PARDISO backends ``"fallback"`` raises.
 
         Returns
         -------

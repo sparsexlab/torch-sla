@@ -40,6 +40,9 @@
     # CPU 用户（所有平台，包括 macOS）：
     pip install torch-sla[pyamg]    # + PyAMG（CPU 端 AMG setup + 设备端 V-cycle）
 
+    # CPU 上的对称 / Hermite 正定系统（Linux x86_64；Windows 未经测试）：
+    pip install torch-sla[pardiso]  # + Intel oneMKL PARDISO Cholesky（backend="pardiso"）
+
     # STRUMPACK 直接求解器（CPU/CUDA/ROCm）和 AmgX（NVIDIA GPU AMG/Krylov）
     # 不是 pip extras —— 它们是 GitHub Releases 上的预编译 wheel（见下方）：
     #   https://github.com/sparsexlab/torch-strumpack/releases
@@ -163,6 +166,13 @@
      - ``pip install pyamg``
      - CPU 端 AMG setup + 跨设备 V-cycle。在**所有**平台（包括 macOS）上可用；
        GPU V-cycle 使用 ``torch.sparse``。
+   * - ``pardiso``
+     - ``pip install mkl``\ （或 ``pip install torch-sla[pardiso]``）
+     - 用 Intel oneMKL PARDISO 对 CPU 上的对称 / Hermite 正定矩阵做稀疏
+       **Cholesky** 分解，经 ``ctypes`` 调用（无需编译）。适用于 Intel 发布
+       ``mkl`` wheel 的 Linux x86_64 与 Windows（Windows 未经测试）；Apple Silicon
+       的 macOS 不可用。
+       从不被自动选择 —— 见 :ref:`pardiso-backend-zh`。
 
 按环境推荐配置
 --------------
@@ -210,7 +220,9 @@
    * - **Linux / Windows 纯 CPU**
      - ``pip install torch-sla[pyamg]``
      - PyAMG 用于 AMG，SciPy 用于直接法 + Krylov，``backend="pytorch"`` 用于
-       autograd 友好的 CG / BiCGStab。
+       autograd 友好的 CG / BiCGStab。``pip install torch-sla[pardiso]`` 为
+       对称 / Hermite 正定系统加上 PARDISO 的 Cholesky 分解
+       （``backend="pardiso"``，x86_64）。
    * - **macOS（Intel / Apple Silicon）**
      - ``pip install torch-sla[pyamg]``
      - macOS 上没有 CUDA —— ``amgx`` 和 ``cudss`` 无法安装。PyAMG 混合方案
