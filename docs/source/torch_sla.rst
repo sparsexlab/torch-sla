@@ -77,6 +77,16 @@ Dataclass representing a single partition/subdomain for distributed computing.
 
 ----
 
+Sparse Products
+---------------
+
+galerkin_product
+~~~~~~~~~~~~~~~~
+
+.. autofunction:: torch_sla.galerkin_product
+
+----
+
 Linear Solve Functions
 ----------------------
 
