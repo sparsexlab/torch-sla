@@ -59,8 +59,9 @@ def neumann(n):
     return (sp.kron(Id, T) + sp.kron(T, Id)).tocsr()
 
 
-def jump(n, contrast=1e6):
-    """-div(k grad u), 5-point cell-centred, k = contrast on a 4 x 4 checkerboard."""
+def jump(n, contrast=1e6, neumann=False):
+    """-div(k grad u), 5-point cell-centred, k = contrast on a 4 x 4 checkerboard,
+    with Dirichlet conditions or pure Neumann ones (singular: the constants)."""
     i, j = np.indices((n, n))
     k = np.where(((4 * i // n) + (4 * j // n)) % 2 == 1, contrast, 1.0).ravel()
     lin = np.arange(n * n).reshape(n, n)
@@ -73,7 +74,7 @@ def jump(n, contrast=1e6):
         vals += [-t, -t]
         np.add.at(diag, lo, t)
         np.add.at(diag, hi, t)
-    for b in (lin[0, :], lin[-1, :], lin[:, 0], lin[:, -1]):
+    for b in () if neumann else (lin[0, :], lin[-1, :], lin[:, 0], lin[:, -1]):
         np.add.at(diag, b, 2 * k[b])
     rows.append(np.arange(n * n))
     cols.append(np.arange(n * n))
@@ -137,13 +138,13 @@ def hierarchy(A, **kw):
     return PyAMGHierarchy.from_coo(*coo(A), **kw)
 
 
-def two_level(A, size=4, **kw):
+def two_level(A, size=4, aggregates=None, **kw):
     """A two-level hierarchy without PyAMG: piecewise constant interpolation
-    ``P`` on aggregates of ``size`` consecutive unknowns, ``R = P^T``,
-    ``A_c = P^T A P``."""
+    ``P`` on aggregates of ``size`` consecutive unknowns (or the aggregate of
+    every unknown given), ``R = P^T``, ``A_c = P^T A P``."""
     n = A.shape[0]
-    P = sp.csr_matrix((np.ones(n), (np.arange(n), np.arange(n) // size)),
-                      shape=(n, (n + size - 1) // size))
+    agg = np.arange(n) // size if aggregates is None else np.asarray(aggregates)
+    P = sp.csr_matrix((np.ones(n), (np.arange(n), agg)), shape=(n, int(agg.max()) + 1))
     levels = [SimpleNamespace(A=A.tocsr(), R=P.T.tocsr(), P=P),
               SimpleNamespace(A=(P.T @ A @ P).tocsr())]
     return PyAMGHierarchy._from_levels(levels, **kw)
@@ -161,6 +162,17 @@ def spectrum_of_BA(A, B):
     """Eigenvalues of ``B A`` (similar to ``L^T B L`` with ``A = L L^T``), ``B`` symmetrised."""
     L = torch.linalg.cholesky(torch.from_numpy(A.toarray()))
     return torch.linalg.eigvalsh(L.T @ ((B + B.T) / 2) @ L)
+
+
+def spectrum_on_range(A, B):
+    """The nonzero eigenvalues of ``B A`` for ``A`` with the constants as its
+    kernel: those of ``L^T Q^T B Q L``, ``Q`` an orthonormal basis of the
+    complement of the constants and ``Q^T A Q = L L^T``."""
+    n = A.shape[0]
+    Q = torch.linalg.qr(torch.cat([torch.ones(n, 1, dtype=DT), torch.eye(n, dtype=DT)[:, :-1]],
+                                  dim=1))[0][:, 1:]
+    L = torch.linalg.cholesky(Q.T @ torch.from_numpy(A.toarray()) @ Q)
+    return torch.linalg.eigvalsh(L.T @ (Q.T @ ((B + B.T) / 2) @ Q) @ L)
 
 
 # ---------------------------------------------------------------------- #
@@ -256,18 +268,31 @@ def test_smoother_diagonals_and_weights():
 
 
 @pytest.mark.parametrize("bad", [{"smoother": "gauss_seidel"}, {"omega": 0.0}, {"omega": -1.0},
-                                 {"omega": float("nan")}, {"omega": "1"}, {"omega": True}])
+                                 {"omega": float("nan")}, {"omega": "1"}, {"omega": True},
+                                 {"num_pre_smooth": -1}, {"num_post_smooth": -1},
+                                 {"num_pre_smooth": 1.5}, {"num_post_smooth": True}])
 def test_invalid_smoother_options_raise(bad):
+    """Also on the hierarchy itself: a negative sweep count ran no sweep."""
     with pytest.raises(ValueError):
         two_level(poisson(8), **bad)
+    with pytest.raises(ValueError):
+        PyAMGHierarchy(**bad)
+
+
+def test_zero_sweeps_are_allowed():
+    H = two_level(poisson(8), num_pre_smooth=0, num_post_smooth=0)
+    b = torch.ones(64, dtype=DT)
+    coarse = H.levels[0].P @ (H.levels[1].A_dense_inv @ (H.levels[0].R @ b))
+    assert torch.allclose(H(b), coarse, rtol=1e-14, atol=0)
 
 
 @needs_pyamg
-def test_invalid_smoother_options_raise_before_the_pyamg_setup(monkeypatch):
+@pytest.mark.parametrize("bad", [{"smoother": "gauss_seidel"}, {"num_pre_smooth": -1}])
+def test_invalid_smoother_options_raise_before_the_pyamg_setup(monkeypatch, bad):
     import pyamg
     monkeypatch.setattr(pyamg, "ruge_stuben_solver", None)    # not reached
-    with pytest.raises(ValueError, match="smoother"):
-        hierarchy(poisson(8), smoother="gauss_seidel")
+    with pytest.raises(ValueError, match="smoother|non-negative"):
+        hierarchy(poisson(8), **bad)
 
 
 # ---------------------------------------------------------------------- #
@@ -388,9 +413,115 @@ def test_large_singular_coarsest_level_falls_back_to_the_pseudo_inverse(monkeypa
     assert float((B - B.T).abs().max()) <= 1e-12 * float(B.abs().max())
 
 
+def tiles(n, t):
+    """The aggregate of every cell of an ``n x n`` grid: ``t x t`` tiles."""
+    i, j = np.indices((n, n))
+    return ((i // t) * (n // t) + j // t).ravel()
+
+
+NEUMANN_JUMP = {"two-level": lambda A: two_level(A, aggregates=tiles(12, 3)),
+                "pyamg": pytest.param(hierarchy, marks=needs_pyamg)}
+
+
+@pytest.mark.parametrize("build", list(NEUMANN_JUMP.values()), ids=list(NEUMANN_JUMP))
+def test_round_off_kernel_of_the_coarsest_level_is_dropped_whatever_its_sign(build):
+    """Pure Neumann conditions and a coefficient 10^6 on a checkerboard: the
+    Galerkin products cancel entries of 10^6 into a coarsest matrix with
+    entries of order 1, whose zero eigenvalue (the constants) comes out at the
+    round-off of the cancelled entries -- negative here, -8e-11 on the tiles
+    and -3.5e-10 with PyAMG's Ruge-Stuben hierarchy, far above ``n eps`` of
+    the coarsest matrix itself. Its inverse made the cycle indefinite (an
+    eigenvalue of about -1e11) and PCG stalled. The round-off floor of the
+    Galerkin products drops it: the cycle is positive definite, the spectrum
+    of ``B A`` on the range of ``A`` lies in ``(0, 1]``, and PCG converges."""
+    A = jump(12, neumann=True)
+    H = build(A)
+    w = torch.linalg.eigvalsh(H.levels[-1].A.to_dense())
+    assert abs(float(w[0])) <= 1e-8 * float(w[-1])               # numerically singular
+    if build is NEUMANN_JUMP["two-level"]:
+        assert float(w[0]) < -len(w) * torch.finfo(DT).eps * float(w.abs().max())
+    B = full_basis(H, A.shape[0])
+    assert float((B - B.T).abs().max()) <= 1e-12 * float(B.abs().max())
+    assert float(torch.linalg.eigvalsh((B + B.T) / 2).min()) > 0
+    ev = spectrum_on_range(A, B)
+    assert float(ev.min()) > 0 and float(ev.max()) <= 1 + 1e-8
+    val, row, col, shape = coo(A)
+    b = torch.randn(shape[0], dtype=DT, generator=torch.Generator().manual_seed(11))
+    b -= b.mean()
+    r = pcg_solve_optimized(CachedSparseMatrix(val, row, col, shape), b, atol=0.0, rtol=1e-8,
+                            maxiter=200, preconditioner=H)
+    assert r.converged
+
+
+def test_indefinite_coarsest_level_is_inverted_with_a_warning():
+    """An indefinite problem (the Laplacian shifted past its three smallest
+    eigenvalues) has an indefinite coarsest matrix. It is inverted -- the exact
+    coarse solve, with which GMRES and BiCGStab converge as with torch-sla
+    0.4.2 -- not raised on, with a warning that the cycle is not positive
+    definite."""
+    L = poisson(16)
+    ev = np.linalg.eigvalsh(L.toarray())
+    A = (L - (ev[2] + ev[3]) / 2 * sp.eye(L.shape[0])).tocsr()
+    with pytest.warns(UserWarning, match="indefinite"):
+        H = two_level(A)
+    Ac = H.levels[-1].A.to_dense()
+    assert float(torch.linalg.eigvalsh(Ac)[0]) < 0
+    assert torch.allclose(H.levels[-1].A_dense_inv @ Ac, torch.eye(Ac.shape[0], dtype=DT),
+                          rtol=0, atol=1e-12)
+
+
+@needs_pyamg
+def test_gmres_with_amg_preconditioner_on_an_indefinite_matrix():
+    L = poisson(32)
+    ev = np.linalg.eigvalsh(L.toarray())
+    A = SparseTensor(*coo((L - (ev[2] + ev[3]) / 2 * sp.eye(L.shape[0])).tocsr()))
+    b = torch.randn(A.shape[0], dtype=DT, generator=torch.Generator().manual_seed(12))
+    with pytest.warns(UserWarning, match="indefinite"):
+        x = solve(A, b, backend="pytorch", method="gmres", preconditioner="amg", atol=0.0,
+                  rtol=1e-8, maxiter=500)
+    assert float((b - A @ x).norm() / b.norm()) < 1e-7
+
+
+def test_diagonal_contrast_is_not_singularity(monkeypatch):
+    """The singularity tests compared unscaled pivots or eigenvalues with
+    ``n eps``: ``diag(10^15, 1, ..., 1)`` was taken for singular, the rows of
+    the 1s zeroed in the inverse, and above DENSE_COARSE_MAX rows SuperLU's
+    factorization replaced by a dense pseudo-inverse. The test is made on the
+    matrix scaled by its diagonal."""
+    d = np.r_[1e15, np.ones(49)]
+    inverse = pyamg_backend._coarse_inverse(torch.diag(torch.from_numpy(d)))
+    assert torch.allclose(torch.diagonal(inverse), torch.from_numpy(1 / d), rtol=1e-14, atol=0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        H = two_level(sp.diags(d).tocsr(), size=1)
+        monkeypatch.setattr(pyamg_backend, "DENSE_COARSE_MAX", 10)
+        dense_inv, lu = pyamg_backend._coarse_operator(sp.diags(d).tocsr(), dtype=DT,
+                                                       device=torch.device("cpu"))
+    assert not [w for w in caught if "singular" in str(w.message)]
+    assert torch.allclose(torch.diagonal(H.levels[-1].A_dense_inv), torch.from_numpy(1 / d),
+                          rtol=1e-14, atol=0)
+    assert dense_inv is None and lu is not None
+    assert np.allclose(lu.solve(np.ones(50)), 1 / d, rtol=1e-14, atol=0)
+    # A two-level cycle of the Laplacian scaled by 10^7 on half of the unknowns:
+    # the coarsest matrix has diagonal entries from 10 to 10^15.
+    s = np.where(np.arange(256) < 128, 1e7, 1.0)
+    A = (sp.diags(s) @ poisson(16) @ sp.diags(s)).tocsr()
+    monkeypatch.setattr(pyamg_backend, "DENSE_COARSE_MAX", 4096)
+    H = two_level(A)
+    Ac, Ai = H.levels[-1].A.to_dense(), H.levels[-1].A_dense_inv
+    r = torch.diagonal(Ac).sqrt()
+    # D^{1/2} (A_c^{-1} A_c) D^{-1/2} = S^{-1} S: the identity to round-off
+    assert torch.allclose(r[:, None] * (Ai @ Ac) / r[None, :], torch.eye(64, dtype=DT),
+                          rtol=0, atol=1e-12)
+    B = full_basis(H, 256)
+    assert float((B - B.T).abs().max()) <= 1e-12 * float(B.abs().max())
+    assert float(spectrum_of_BA(A, B).min()) > 0
+
+
 def test_coarse_inverse():
-    """Cholesky for a symmetric positive definite matrix, the pseudo-inverse
-    for a singular symmetric one, LU for a nonsymmetric one; a fixed map."""
+    """Cholesky for a symmetric positive definite matrix, a symmetric
+    generalized inverse for a singular symmetric one, LU for a nonsymmetric
+    one; a fixed map."""
     G = torch.randn(6, 6, dtype=DT, generator=torch.Generator().manual_seed(10))
     S = G @ G.T + 6 * torch.eye(6, dtype=DT)
     Si = pyamg_backend._coarse_inverse(S)
@@ -400,12 +531,79 @@ def test_coarse_inverse():
     M = torch.tensor([[4.0, 1.0, 0.0], [0.0, 3.0, 1.0], [1.0, 0.0, 2.0]], dtype=DT)
     assert torch.allclose(pyamg_backend._coarse_inverse(M) @ M, torch.eye(3, dtype=DT),
                           atol=1e-14)
-    Z = torch.tensor([[1.0, 2.0], [2.0, 4.0]], dtype=DT)          # singular, symmetric
-    assert torch.allclose(pyamg_backend._coarse_inverse(Z), torch.linalg.pinv(Z), atol=1e-14)
+    # Singular: the inverse of the scaled matrix on the complement of its
+    # kernel, a symmetric reflexive generalized inverse G (Z G Z = Z, G Z G =
+    # G), which makes the coarse-grid correction the same projection as the
+    # Moore-Penrose pseudo-inverse would.
+    Z = torch.tensor([[1.0, 2.0], [2.0, 4.0]], dtype=DT)
+    Zi = pyamg_backend._coarse_inverse(Z)
+    assert torch.equal(Zi, Zi.T)
+    assert torch.allclose(Z @ Zi @ Z, Z, atol=1e-14)
+    assert torch.allclose(Zi @ Z @ Zi, Zi, atol=1e-14)
+    N = torch.tensor([[1.0, 2.0], [0.5, 1.0]], dtype=DT)          # singular, nonsymmetric
+    Ni = pyamg_backend._coarse_inverse(N)
+    assert torch.allclose(N @ Ni @ N, N, atol=1e-14)
+    assert torch.allclose(Ni @ N @ Ni, Ni, atol=1e-14)
     assert torch.equal(pyamg_backend._coarse_inverse(torch.zeros(3, 3, dtype=DT)),
                        torch.zeros(3, 3, dtype=DT))
     with pytest.raises(ValueError, match="not finite"):
         pyamg_backend._coarse_inverse(torch.full((2, 2), float("nan"), dtype=DT))
+    with pytest.warns(UserWarning, match="indefinite"):
+        Ii = pyamg_backend._coarse_inverse(torch.tensor([[2.0, 1.0], [1.0, -3.0]], dtype=DT))
+    assert torch.allclose(Ii @ torch.tensor([[2.0, 1.0], [1.0, -3.0]], dtype=DT),
+                          torch.eye(2, dtype=DT), atol=1e-15)
+
+
+# ---------------------------------------------------------------------- #
+# Complex matrices
+# ---------------------------------------------------------------------- #
+CT = torch.complex128
+
+
+def test_point_jacobi_keeps_the_complex_diagonal():
+    """A complex matrix that is not Hermitian (a shifted Laplacian): point
+    Jacobi divides by its complex diagonal; the imaginary part was dropped."""
+    A = (poisson(8) + 1j * sp.eye(64)).tocsr()
+    H = two_level(A, smoother="jacobi", dtype=CT)
+    assert H.levels[0].D_inv.dtype == CT
+    assert torch.allclose(H.levels[0].D_inv, torch.full((64,), 1 / (4 + 1j), dtype=CT),
+                          rtol=1e-15, atol=0)
+
+
+def test_ruge_stuben_refuses_complex_matrices():
+    """PyAMG's Ruge-Stuben coarsening is real only (it failed inside PyAMG's
+    C++ code); the refusal comes first, with or without PyAMG."""
+    A = (poisson(8) + 1j * sp.eye(64)).tocsr()
+    with pytest.raises(TypeError, match="real matrices only"):
+        PyAMGHierarchy.from_scipy_csr(A, method="ruge_stuben")
+
+
+def hermitian(n):
+    """A Hermitian positive definite matrix: the Laplacian plus an imaginary
+    antisymmetric part."""
+    K = sp.diags([np.ones(n * n - 1)], [1])
+    return (poisson(n) + 0.5j * (K - K.T)).tocsr()
+
+
+@needs_pyamg
+def test_hermitian_positive_definite_complex_matrix():
+    """Smoothed aggregation with l1-Jacobi: a Hermitian positive definite cycle."""
+    A = hermitian(8)
+    c = A.tocoo()
+    val = torch.from_numpy(c.data.astype(np.complex128))
+    row, col = torch.from_numpy(c.row.astype(np.int64)), torch.from_numpy(c.col.astype(np.int64))
+    H = PyAMGHierarchy.from_coo(val, row, col, A.shape, method="smoothed_aggregation")
+    B = H(torch.eye(64, dtype=CT))
+    assert float((B - B.mH).abs().max()) <= 1e-12 * float(B.abs().max())
+    L = torch.linalg.cholesky(torch.from_numpy(A.toarray()))
+    ev = torch.linalg.eigvalsh(L.mH @ ((B + B.mH) / 2) @ L)
+    assert float(ev.min()) > 0 and float(ev.max()) <= 1 + 1e-8
+    # a lazy conjugate view (the values of A^H) is resolved, not refused by .numpy()
+    Hc = PyAMGHierarchy.from_coo(val.conj(), row, col, A.shape, method="smoothed_aggregation")
+    Hr = PyAMGHierarchy.from_coo(val.conj().resolve_conj(), row, col, A.shape,
+                                 method="smoothed_aggregation")
+    b = torch.randn(64, dtype=CT, generator=torch.Generator().manual_seed(13))
+    assert torch.equal(Hc(b), Hr(b))
 
 
 # ---------------------------------------------------------------------- #
