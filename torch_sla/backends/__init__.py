@@ -8,11 +8,12 @@ Backends:
 - 'pytorch': PyTorch-native (CPU & CUDA) - Iterative solvers with Jacobi preconditioning
 - 'strumpack': STRUMPACK direct solver (CPU / CUDA / ROCm) via torch-strumpack
 - 'cudss': NVIDIA cuDSS via nvmath-python (CUDA only) - Direct solvers (LU, Cholesky, LDLT)
+- 'pardiso': Intel oneMKL PARDISO (CPU only, optional) - Cholesky of SPD / HPD matrices
 
 Methods (solver algorithms):
 - 'lu': LU factorization (scipy, cudss)
 - 'umfpack': UMFPACK direct solver (scipy only, requires scikit-umfpack)
-- 'cholesky': Cholesky decomposition (direct, SPD matrices, cudss)
+- 'cholesky': Cholesky decomposition (direct, SPD matrices, cudss, pardiso)
 - 'ldlt': LDLT decomposition (direct, symmetric matrices, cudss)
 - 'cg': Conjugate Gradient (iterative, for SPD matrices)
 - 'bicgstab': BiCGStab (iterative, general matrices)
@@ -50,7 +51,7 @@ import torch
 
 # Type aliases
 BackendType = Literal['scipy', 'pytorch', 'cudss', 'pyamg',
-                      'amgx', 'strumpack', 'auto']
+                      'amgx', 'strumpack', 'pardiso', 'auto']
 MethodType = Literal[
     'auto',
     # Direct methods
@@ -69,6 +70,7 @@ BACKEND_METHODS: Dict[str, List[str]] = {
     'pyamg': ['amg', 'ruge_stuben', 'smoothed_aggregation', 'sa'],
     'amgx': ['amg', 'cg', 'pcg', 'bicgstab', 'pbicgstab', 'gmres', 'fgmres'],
     'strumpack': ['lu'],  # multifrontal sparse direct (CPU / CUDA / ROCm)
+    'pardiso': ['cholesky'],  # Intel oneMKL PARDISO, SPD / HPD only (CPU; optional)
 }
 
 # Default methods for each backend (based on benchmarks)
@@ -79,6 +81,7 @@ DEFAULT_METHODS: Dict[str, str] = {
     'pyamg': 'ruge_stuben',   # Classical AMG; works for most PDE / SPD problems
     'amgx':  'pbicgstab',     # AmgX's most robust default; AMG-preconditioned
     'strumpack': 'lu',        # multifrontal direct
+    'pardiso': 'cholesky',    # supernodal Cholesky (never chosen automatically)
 }
 
 # Threshold for switching from direct to iterative on CUDA (DOF)
@@ -209,6 +212,24 @@ def is_strumpack_available() -> bool:
     return _strumpack_available
 
 
+def is_pardiso_available() -> bool:
+    """Check if the PARDISO backend is available (CPU sparse Cholesky).
+
+    Requires Intel oneMKL's runtime library ``mkl_rt``, e.g. from the ``mkl``
+    package (wheels for Linux x86_64 and Windows)::
+
+        pip install torch-sla[pardiso]        # or: pip install mkl
+
+    The backend is never selected automatically: ask for it with
+    ``backend="pardiso"`` for a symmetric / Hermitian positive definite matrix.
+    """
+    try:
+        from .pardiso_backend import is_pardiso_available as _probe
+        return bool(_probe())
+    except Exception:
+        return False
+
+
 # Per-backend status descriptors used by get_available_backends() and
 # show_backends(). The order here defines the canonical display order and is
 # the single source of truth for which backends exist -- keep it in sync with
@@ -221,6 +242,7 @@ _BACKEND_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
     'pyamg':     {'device': 'CPU',            'install': 'pip install torch-sla[pyamg]'},
     'amgx':      {'device': 'CUDA',           'install': 'pip install torch-sla[amgx]'},
     'strumpack': {'device': 'CPU/CUDA/ROCm',  'install': 'pip install torch-strumpack'},
+    'pardiso':   {'device': 'CPU',            'install': 'pip install torch-sla[pardiso]'},
 }
 
 
@@ -234,6 +256,7 @@ def _backend_availability() -> "List[tuple]":
         'pyamg':     is_pyamg_available,
         'amgx':      is_amgx_available,
         'strumpack': is_strumpack_available,
+        'pardiso':   is_pardiso_available,
     }
     return [(name, probes[name]()) for name in _BACKEND_DESCRIPTIONS]
 
@@ -261,6 +284,7 @@ def show_backends() -> None:
       pyamg      [CPU]           available
       amgx       [CUDA]          not available — pip install torch-sla[amgx]
       strumpack  [CPU/CUDA/ROCm] not available — pip install torch-strumpack
+      pardiso    [CPU]           not available — pip install torch-sla[pardiso]
     """
     checks = _backend_availability()
     cuda_status = 'available' if _check_cuda() else 'not available'
