@@ -471,6 +471,48 @@ SciPy 的稀疏 LU 重新求解,结果移回原设备;SciPy 求解完成后, :cl
 
 ----
 
+.. _amg-preconditioner-zh:
+
+作为预处理器对象的代数多重网格
+------------------------------
+
+:func:`torch_sla.amg` 一次性建立代数多重网格层次,返回
+:class:`~torch_sla.AMGPreconditioner`;每次调用 ``z = M(r)`` 都在矩阵所在
+的设备上、以矩阵的 dtype 对向量 ``[n]`` 或向量块 ``[n, k]`` 施加一个
+V-cycle::
+
+    import torch_sla
+
+    M = torch_sla.amg(A)        # backend="auto": AmgX for a CUDA matrix when
+                                # torch-amgx is installed, PyAMG otherwise
+    z = M(r)                    # one V-cycle, z ~ A^{-1} r
+    M.info()["levels"]          # rows per level (PyAMG backend)
+    M.free()                    # or: with torch_sla.amg(A) as M: ...
+
+    # PyAMG: coarsening, strength, smoother, sweeps and PyAMG's own options
+    M = torch_sla.amg(A, backend="pyamg", method="smoothed_aggregation", sweeps=2)
+    # AmgX: entries of the solver block, or a complete AmgX configuration
+    M = torch_sla.amg(A_cuda, backend="amgx", config={"presweeps": 2, "postsweeps": 2})
+
+两个后端在默认选项下的 cycle 都是固定的线性映射,对任意对称正定矩阵都对称
+正定:粗网格校正前后各做同样次数的 l1-Jacobi 光滑,限制算子取插值算子的
+转置,最粗层精确求解;AmgX 使用配置 :data:`~torch_sla.multigrid.AMGX_CONFIG`,
+即一次经典 AMG cycle(PMIS 粗化、距离二插值),不按残差提前停止。因此它
+可作为共轭梯度法的预处理器,同一个对象可用于同一矩阵的任意多次求解。
+``solve(..., backend="pytorch", preconditioner="amg")`` 构建的就是这个对象
+(PyAMG 后端),:class:`~torch_sla.PreconditionerConfig` 的 AMG 字段
+(``amg_coarsening``、``amg_strength``、``amg_smoother``)设定它的选项。
+请指定 ``backend="pytorch"``:其他后端不使用预处理器,而 ``backend="auto"``
+对 CPU 上的矩阵会选择 SciPy。
+
+该对象拥有自己的层次,不放入 :data:`~torch_sla.SOLVER_CACHE`。调用
+``free()``、离开 ``with`` 块或丢弃最后一个引用都会释放它。PyAMG 后端的各层
+是矩阵所在设备上的 ``torch`` 张量,其内存归还给 PyTorch 的分配器。AmgX 会把
+已销毁求解器的大部分显存留在自己的内存池中,供本进程中之后的 AmgX setup
+复用,直到进程退出。
+
+----
+
 未来后端(路线图)
 ------------------
 
@@ -488,8 +530,8 @@ SciPy 的稀疏 LU 重新求解,结果移回原设备;SciPy 求解完成后, :cl
      - **已可用**\ (本次发布)
      - CPU AMG setup + 跨设备 V-cycle
      - 已经在用。见上文。独立求解器 +
-       :class:`~torch_sla.backends.pyamg_backend.PyAMGHierarchy` 用于
-       复用预处理器。
+       :func:`torch_sla.amg` 用于复用预处理器
+       (:ref:`amg-preconditioner-zh`)。
    * - ``amgx``
      - **已可用**\ (本次发布)
      - CUDA AMG + Krylov(Nvidia AmgX)

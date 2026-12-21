@@ -110,12 +110,13 @@ class AmgXSolver:
     Build via :meth:`from_coo` (the path the torch-sla dispatcher takes).
     """
 
-    def __init__(self, *, config_str: str):
+    def __init__(self, *, config_str: str, device=None):
         tam = _load_torch_amgx()
         # Keep ``config_str`` around so the cache key is stable across
         # equivalent Config dataclass instances.
         self._config_str = config_str
-        self._solver = tam.Solver(tam.Config(amgx_config_str=config_str))
+        # torch-amgx binds the solver to one device (cuda:0 when none is given).
+        self._solver = tam.Solver(tam.Config(amgx_config_str=config_str), device=device)
         self._is_setup = False
 
     # ------------------------------------------------------------------ #
@@ -124,9 +125,10 @@ class AmgXSolver:
     @classmethod
     def from_coo(cls, val: Tensor, row: Tensor, col: Tensor,
                  shape: Tuple[int, int], *, config_str: str) -> "AmgXSolver":
-        """Build a solver from a torch COO triple. CSR assembly happens
-        on-device -- no GPU<->CPU round-trip for the matrix."""
-        s = cls(config_str=config_str)
+        """Build a solver from a torch COO triple on the device of ``val``.
+        CSR assembly happens on-device -- no GPU<->CPU round-trip for the
+        matrix."""
+        s = cls(config_str=config_str, device=val.device)
         s._solver.setup_coo(val, row, col, shape)
         s._is_setup = True
         return s
@@ -259,22 +261,39 @@ def amgx_solve(val: Tensor, row: Tensor, col: Tensor,
 def amgx_preconditioner(val: Tensor, row: Tensor, col: Tensor,
                         shape: Tuple[int, int],
                         *,
-                        tol: float = 1e-3,
-                        maxiter: int = 1,
+                        tol: Optional[float] = None,
+                        maxiter: Optional[int] = None,
                         method: str = "amg",
                         preconditioner: str = "amg",
                         **kwargs) -> AmgXSolver:
     """Build an AmgX solver and return it as a callable usable as
     ``M^{-1}`` inside any outer iterative solver.
 
-    Defaults to a single-V-cycle classical AMG configuration -- the
-    standard "AMG as preconditioner for CG/BiCGStab" pattern. Pass
-    ``preconditioner=`` to compose AmgX's other preconditioners
-    (jacobi_l1, block_jacobi, multicolor_dilu, chebyshev, ...) inside
-    the requested outer ``method``.
+    With the defaults it applies the fixed V-cycle of
+    :func:`torch_sla.amg` (``backend="amgx"``, configuration
+    :data:`~torch_sla.multigrid.AMGX_CONFIG`): one cycle of classical AMG
+    with l1-Jacobi smoothing and no residual-based stopping, a symmetric
+    positive definite preconditioner for conjugate gradients. A literal
+    AmgX configuration string as ``method`` is used as it is. Otherwise
+    ``method``, ``preconditioner``, ``tol`` (default ``1e-3``, an absolute
+    tolerance) and ``maxiter`` (default 1) build torch-amgx's preset, as in
+    torch-sla 0.4.2; its cycle stops early once the residual is below
+    ``tol`` (and returns zero for a right-hand side smaller than ``tol``),
+    so it is not a fixed linear map.
+
+    The solver is kept in :data:`~torch_sla.SOLVER_CACHE` (keyed on the
+    matrix and the configuration) until it is evicted or the cache is
+    cleared; :func:`torch_sla.amg` returns an object that owns its solver
+    instead.
     """
-    cfg = _build_config(method, tol=tol, maxiter=maxiter,
-                        preconditioner=preconditioner)
-    config_str = cfg.build_config_str()
+    if (method == "amg" and preconditioner == "amg" and tol is None
+            and maxiter is None):
+        from ..multigrid import _amgx_config_string
+        config_str = _amgx_config_string(None)
+    else:
+        cfg = _build_config(method, tol=1e-3 if tol is None else tol,
+                            maxiter=1 if maxiter is None else maxiter,
+                            preconditioner=preconditioner)
+        config_str = cfg.build_config_str()
     return _build_or_lookup_solver(val, row, col, shape,
                                    config_str=config_str)

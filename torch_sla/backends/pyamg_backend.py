@@ -37,6 +37,7 @@ gradients (see :class:`PyAMGHierarchy`).
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import numbers
 import warnings
@@ -106,6 +107,26 @@ class _Level:
     A_dense_inv: Optional[Tensor] = None
     # ... or, above DENSE_COARSE_MAX rows, its SciPy SuperLU factorization.
     coarse_lu: Optional[Any] = None
+
+
+@contextlib.contextmanager
+def _seeded_numpy(seed: int = 0):
+    """Seed NumPy's global random state for PyAMG's setup, and restore it after.
+
+    PyAMG draws from that state: the initial vectors of the spectral radius
+    estimates of smoothed aggregation and the weights of the PMIS and CLJP
+    splittings. Seeded, the same matrix and options give the same hierarchy
+    (PyAMG's documentation recommends seeding for reproducible setups);
+    restored, the caller's random sequence is as if no setup had run. Other
+    threads drawing from NumPy's global state meanwhile would interleave
+    with the setup.
+    """
+    state = np.random.get_state()
+    np.random.seed(seed)
+    try:
+        yield
+    finally:
+        np.random.set_state(state)
 
 
 def _scipy_csr_to_torch_sparse(A_csr, *, dtype: torch.dtype,
@@ -305,7 +326,7 @@ class PyAMGHierarchy:
                        num_post_smooth: int = 1,
                        max_levels: int = 10,
                        max_coarse: int = 64,
-                       strength: float = 0.25,
+                       strength: Any = 0.25,
                        smoother: Literal["l1_jacobi", "jacobi"] = "l1_jacobi",
                        omega: Optional[float] = None,
                        **kwargs) -> "PyAMGHierarchy":
@@ -323,9 +344,12 @@ class PyAMGHierarchy:
         num_pre_smooth, num_post_smooth : int
             Smoothing sweeps before and after the coarse-grid correction on
             every level. Keep them equal for a symmetric cycle.
-        max_levels, max_coarse, strength :
-            Forwarded to PyAMG (level cap, coarse-grid size cap,
-            strength-of-connection threshold).
+        max_levels, max_coarse :
+            Forwarded to PyAMG (level cap, coarse-grid size cap).
+        strength : float or PyAMG strength option
+            The threshold of the classical (Ruge-Stuben) or symmetric
+            (smoothed aggregation) strength of connection; anything but a
+            number (e.g. ``("evolution", {...})``) goes to PyAMG as is.
         smoother : ``"l1_jacobi"`` | ``"jacobi"``
             The smoother of the V-cycle (see :class:`PyAMGHierarchy`).
             Default ``"l1_jacobi"``, convergent for every symmetric positive
@@ -341,19 +365,17 @@ class PyAMGHierarchy:
             coarse solver configure PyAMG's cycle, which is not used here.
         """
         _check_smoother(smoother, omega)
-        pyamg = _load_pyamg()
-        if method == "ruge_stuben":
-            ml = pyamg.ruge_stuben_solver(
-                A_csr, max_levels=max_levels, max_coarse=max_coarse,
-                strength=("classical", {"theta": strength}), **kwargs,
-            )
-        elif method == "smoothed_aggregation":
-            ml = pyamg.smoothed_aggregation_solver(
-                A_csr, max_levels=max_levels, max_coarse=max_coarse,
-                strength=("symmetric", {"theta": strength}), **kwargs,
-            )
-        else:
+        if method not in ("ruge_stuben", "smoothed_aggregation"):
             raise ValueError(f"Unknown method {method!r}")
+        if isinstance(strength, numbers.Real) and not isinstance(strength, bool):
+            kind = "classical" if method == "ruge_stuben" else "symmetric"
+            strength = (kind, {"theta": float(strength)})
+        pyamg = _load_pyamg()
+        solver = (pyamg.ruge_stuben_solver if method == "ruge_stuben"
+                  else pyamg.smoothed_aggregation_solver)
+        with _seeded_numpy():
+            ml = solver(A_csr, max_levels=max_levels, max_coarse=max_coarse,
+                        strength=strength, **kwargs)
         return cls._from_levels(ml.levels, method=method, device=device, dtype=dtype,
                                 num_pre_smooth=num_pre_smooth,
                                 num_post_smooth=num_post_smooth,

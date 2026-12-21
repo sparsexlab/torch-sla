@@ -23,6 +23,27 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `RuntimeError` in `vi_solve`, a warning and the last iterate elsewhere).
 - `vi_solve`'s info dict has `line_search_max_iter_hits`, the number of Newton
   iterations whose bisection ran out of `max_iter`.
+- **`torch_sla.amg(A, backend="auto" | "pyamg" | "amgx", **options)`**: algebraic
+  multigrid set up once and returned as a preconditioner object,
+  `AMGPreconditioner`, whose call `z = M(r)` applies one fixed V-cycle to a
+  vector or a block of vectors on the device and in the dtype of `A`. With the
+  defaults of both backends the cycle is symmetric positive definite for every
+  symmetric positive definite matrix, a preconditioner for conjugate gradients
+  that serves any number of solves. `backend="auto"` takes AmgX for a CUDA
+  matrix when torch-amgx is installed, PyAMG otherwise. PyAMG options: `method`
+  (`"ruge_stuben"`, `"smoothed_aggregation"`), `strength` (a threshold or a
+  PyAMG strength option), `max_levels`, `max_coarse`, `smoother`, `omega`,
+  `sweeps` and PyAMG's own setup options (`CF`, `B`, ...). AmgX: `config`, a
+  dict of entries that update the default solver block
+  `torch_sla.multigrid.AMGX_CONFIG` (one cycle of classical AMG with PMIS
+  coarsening, distance-two interpolation and l1-Jacobi smoothing, no
+  residual-based stopping) or a complete AmgX configuration. `free()`, a `with`
+  block or the last reference releases the hierarchy (the object is not kept in
+  `SOLVER_CACHE`); `info()` reports the levels, their entries, the operator and
+  grid complexities and the setup time. `solve(..., backend="pytorch",
+  preconditioner="amg")` builds the same object. Motivated by the
+  auxiliary-space preconditioners (AMS, ADS) of TensorMesh, which apply such
+  cycles to their auxiliary matrices.
 
 ### Changed
 
@@ -45,6 +66,29 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (Q4 elements in 2-D, 261 k unknowns: 1470 against 1228). `smoother="jacobi"`
   of `PyAMGHierarchy.from_scipy_csr` / `from_coo`, `pyamg_solve` and
   `pyamg_preconditioner` gives the old smoother, `omega=` the weight.
+- **The AMG fields of `PreconditionerConfig` are honoured** (they were silently
+  ignored): with `kind="amg"`, `amg_coarsening` (`"classical"`,
+  `"smoothed_aggregation"`), `amg_strength` and `amg_smoother` (`"l1_jacobi"`,
+  `"jacobi"`) set the hierarchy of the PyTorch backend's AMG preconditioner
+  (`PreconditionerConfig.amg_options()`). The default of `amg_smoother` is now
+  `None` (the l1-Jacobi smoother) instead of `"gauss_seidel"`, which was never
+  implemented; the default configuration gives the hierarchy it gave before.
+- **`amgx_backend.amgx_preconditioner` with its defaults applies the fixed cycle
+  of `amg(A, backend="amgx")`.** It used torch-amgx's preset, which stops once
+  the absolute residual is below `tol=1e-3` (and returns zero for a smaller
+  right-hand side) with AmgX's default smoother: not a linear map, and
+  indefinite on high-order matrices (eigenvalues of `B A` down to -3.7 for Q4
+  elements in 3-D, 1331 unknowns). CG with it to a relative residual of 1e-8 did
+  not converge in 1000 iterations on Poisson 3-D (10^6 unknowns) and Q4 elements
+  in 3-D (29 791 and 1331 unknowns); now 13, 34 and 28 iterations (RTX 4090,
+  float64). Explicit `method`, `tol`, `maxiter` or `preconditioner` arguments
+  and configuration strings give what they gave before.
+
+### Deprecated
+
+- `PreconditionerConfig(amg_smoother="gauss_seidel")` is ignored with a
+  `FutureWarning` (the V-cycle smooths with l1-Jacobi) and will be rejected in a
+  future release.
 
 ### Fixed
 
@@ -69,6 +113,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `ValueError`).
 - `pyamg_hierarchy_preconditioner` passes its keyword arguments on to the
   hierarchy instead of dropping them.
+- AmgX solvers are set up on the device of the matrix; torch-sla's AmgX backend
+  bound them to `cuda:0` whatever the device.
+- PyAMG setups are reproducible (`PyAMGHierarchy`, `backend="pyamg"`,
+  `torch_sla.amg`): PyAMG draws random vectors from NumPy's global random state
+  (the spectral radius estimates of smoothed aggregation, the PMIS and CLJP
+  splittings), so two setups of the same matrix gave different hierarchies
+  (smoothed aggregation: cycles differing by about 5e-4 relative). The setup
+  now seeds that state and restores it after, which also leaves the caller's
+  random sequence as it was.
 
 ## [0.4.2] - 2026-12-02
 
