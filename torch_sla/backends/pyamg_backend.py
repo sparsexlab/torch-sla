@@ -219,76 +219,110 @@ def _scaling(diagonal: np.ndarray, rowmax: np.ndarray) -> np.ndarray:
     return 1.0 / np.sqrt(np.where(d > 0, d, 1.0))
 
 
-def _roundoff_floor(A_c, s: np.ndarray, finer=()) -> float:
-    """The round-off floor ``tol = n eps mu`` of the scaled coarsest matrix
-    ``S = diag(s) A_c diag(s)``: a singular value of ``S`` (the modulus of an
-    eigenvalue, for a Hermitian ``S``) at most ``tol`` cannot be told from zero.
+def _abs_matrix(M):
+    """``|M|``, in CSR for a SciPy sparse matrix (PyAMG's smoothed aggregation
+    gives BSR, slow to take apart)."""
+    return abs(M.tocsr()) if hasattr(M, "tocsr") else np.abs(np.asarray(M))
+
+
+class _RoundoffFloor:
+    """What of the scaled coarsest matrix ``S = diag(s) A_c diag(s)`` cannot be
+    told from zero.
 
     ``A_c = R_c A_0 P_c`` comes from the Galerkin products of the levels
     ``finer`` (``A_0`` the finest matrix; ``R_c``, ``P_c`` the products of
     their restrictions and interpolations). Its entries are sums of terms
     whose moduli add up to the entries of ``M = |R_c| |A_0| |P_c|``, so
-    rounding perturbs ``S`` by a multiple of ``eps diag(s) M diag(s)``, whose
-    2-norm is at most its largest row or column sum ``mu`` (a few products of
-    ``|R_l|``, ``|A_0|``, ``|P_l|`` with a vector). Without a Galerkin product
-    ``M = |A_c|``, and ``tol`` is ``n eps`` relative to a bound of the norm of
-    ``S``, the usual threshold. Where large entries of a finer level cancel in
-    the products -- a coefficient of 10^6 on a region aggregated into one
-    coarse unknown -- ``mu``, and the round-off of ``A_c`` with it, grows by the
-    size of the cancelled entries. ``eps`` is that of the precision of the
-    products (single precision for PyAMG's Ruge-Stuben coarsening of a single
+    rounding perturbs ``S`` by ``E`` with ``|E|`` at most a multiple of
+    ``eps diag(s) M diag(s)``. Without a Galerkin product ``M = |A_c|``.
+    Where large entries of a finer level cancel in the products -- a
+    coefficient of 10^6 on a region aggregated into one coarse unknown --
+    ``M``, and the round-off of ``A_c`` with it, grows by the size of the
+    cancelled entries. ``eps`` is that of the precision of the products
+    (single precision for PyAMG's Ruge-Stuben coarsening of a single
     precision matrix).
+
+    * :attr:`bound` is ``n eps mu``, ``mu`` the largest row or column sum of
+      ``diag(s) M diag(s)``, a bound of ``||E||_2``: a matrix whose singular
+      values all exceed it is nonsingular to working accuracy. Without a
+      Galerkin product it is ``n eps`` relative to a bound of the norm of
+      ``S``, the usual threshold.
+    * :meth:`of` is the round-off of one eigenvalue or singular value
+      ``u^H S v`` (``u``, ``v`` its unit singular vectors), ``n eps (s|u|)^T M
+      (s|v|)``, at least ``n eps``: a value at most this is round-off. It is
+      far below :attr:`bound` for a vector away from the entries that cancel,
+      such as the modes of a region of large coefficients, whose genuine
+      eigenvalues are small after the scaling; and close to it for a vector
+      over all of them, such as the null vector of pure Neumann conditions.
+
+    Both take a few products of ``|R_l|``, ``|A_0|``, ``|P_l|`` with vectors.
     """
-    n = A_c.shape[0]
-    restrictions = [lvl.R if getattr(lvl, "R", None) is not None else lvl.P.conj().T
-                    for lvl in finer]
-    interpolations = [lvl.P for lvl in finer]
-    A0 = finer[0].A if len(finer) else A_c
-    eps = max(float(np.finfo(np.result_type(M.dtype, np.float32)).eps)
-              for M in [A_c, *restrictions, *interpolations])
-    # |M| in CSR (PyAMG's smoothed aggregation gives BSR, slow to take apart)
-    absR = [abs(R.tocsr()) for R in restrictions]
-    absP = [abs(P.tocsr()) for P in interpolations]
-    absA = abs(A0.tocsr())
-    v = s                               # row sums of diag(s) M diag(s) ...
-    for M in reversed(absP):
-        v = M @ v
-    v = absA @ v
-    for M in absR:
-        v = M @ v
-    rows = float(np.max(s * v))
-    v = s                               # ... and its column sums
-    for M in reversed(absR):
-        v = M.T @ v
-    v = absA.T @ v
-    for M in absP:
-        v = M.T @ v
-    return n * eps * max(rows, float(np.max(s * v)))
+
+    def __init__(self, A_c, s: np.ndarray, finer=()):
+        n = A_c.shape[0]
+        restrictions = [lvl.R if getattr(lvl, "R", None) is not None else lvl.P.conj().T
+                        for lvl in finer]
+        interpolations = [lvl.P for lvl in finer]
+        A0 = finer[0].A if len(finer) else A_c
+        eps = max(float(np.finfo(np.result_type(M.dtype, np.float32)).eps)
+                  for M in [A_c, *restrictions, *interpolations])
+        self._absR = [_abs_matrix(R) for R in restrictions]
+        self._absP = [_abs_matrix(P) for P in interpolations]
+        self._absA = _abs_matrix(A0)
+        self._s = np.asarray(s, dtype=np.float64)
+        self._scale = n * eps
+        rows = np.max(self._s * self._coarse(self._absA @ self._fine(self._s)))
+        cols = np.max(self._s * self._coarse(self._absA.T @ self._fine(self._s, transpose=True),
+                                             transpose=True))
+        self.bound = self._scale * float(max(rows, cols))
+
+    def _fine(self, x: np.ndarray, transpose: bool = False) -> np.ndarray:
+        """``|P_c| x``, or ``|R_c|^T x`` with ``transpose``: from the coarsest
+        level to the finest."""
+        for M in reversed(self._absR if transpose else self._absP):
+            x = (M.T if transpose else M) @ x
+        return np.asarray(x)
+
+    def _coarse(self, y: np.ndarray, transpose: bool = False) -> np.ndarray:
+        """``|R_c| y``, or ``|P_c|^T y`` with ``transpose``: from the finest
+        level to the coarsest."""
+        for M in (self._absP if transpose else self._absR):
+            y = (M.T if transpose else M) @ y
+        return np.asarray(y)
+
+    def of(self, U: np.ndarray, V: Optional[np.ndarray] = None) -> np.ndarray:
+        """``n eps max((s|u_k|)^T M (s|v_k|), 1)`` for the columns ``u_k``,
+        ``v_k`` of ``U``, ``V`` (``V = U`` by default)."""
+        x = self._fine(self._s[:, None] * np.abs(U if V is None else V))
+        y = self._fine(self._s[:, None] * np.abs(U), transpose=True)
+        q = np.einsum("ij,ij->j", y, np.asarray(self._absA @ x))
+        return self._scale * np.maximum(q, 1.0)
 
 
-def _coarse_inverse(dense: Tensor, tol: Optional[float] = None) -> Tensor:
+def _coarse_inverse(dense: Tensor, floor: Optional[_RoundoffFloor] = None) -> Tensor:
     """The (pseudo-)inverse of the coarsest matrix, in the precision of ``dense``.
 
     The matrix is scaled by its diagonal, ``S = diag(s) A diag(s)``
     (:func:`_scaling`), so that, say, ``diag(10^15, 1, ..., 1)`` is not taken
-    for singular. A singular value of ``S`` (the modulus of an eigenvalue, for
-    a Hermitian ``S``) at most ``tol`` is round-off: ``tol`` is the round-off
-    floor of :func:`_roundoff_floor`, by default ``n eps`` times the largest
-    row sum of ``|S|``.
+    for singular. ``floor`` (:class:`_RoundoffFloor`, by default that of
+    ``dense`` without Galerkin products) says what of ``S`` is round-off: an
+    eigenvalue (a singular value, for a non-Hermitian ``S``) at most the
+    round-off of its own eigenvector, :meth:`_RoundoffFloor.of`.
 
-    A Hermitian ``S`` whose eigenvalues all exceed ``tol`` (certified by the
-    Frobenius norm of the inverse) is inverted from its Cholesky factor.
-    Otherwise its eigendecomposition gives the pseudo-inverse that drops the
-    eigenvalues of modulus at most ``tol``, whatever their sign: the null
-    space of a positive semidefinite matrix (pure Neumann conditions) comes
-    out of the Galerkin products as eigenvalues of either sign at the
-    round-off, and the inverse of a negative one would make the cycle
-    indefinite. An eigenvalue below ``-tol`` is not round-off: the matrix is
-    indefinite and is inverted, the exact coarse solve of an indefinite
-    problem, with a warning that the cycle is not positive definite. Any
-    other matrix is inverted by LU or, if ``S`` has a singular value at most
-    ``tol``, by the pseudo-inverse from its singular value decomposition. The
-    result is ``diag(s) S^+ diag(s)``, symmetrised for a Hermitian matrix.
+    A Hermitian ``S`` whose eigenvalues all exceed :attr:`_RoundoffFloor.bound`
+    (certified by the Frobenius norm of the inverse) is inverted from its
+    Cholesky factor. Otherwise its eigendecomposition gives the
+    pseudo-inverse that drops the round-off eigenvalues, whatever their sign:
+    the null space of a positive semidefinite matrix (pure Neumann
+    conditions) comes out of the Galerkin products as eigenvalues of either
+    sign at the round-off, and the inverse of a negative one would make the
+    cycle indefinite. A negative eigenvalue beyond the round-off means an
+    indefinite matrix, which is inverted, the exact coarse solve of an
+    indefinite problem, with a warning that the cycle is not positive
+    definite. Any other matrix is inverted by LU or, if ``S`` may have a
+    singular value at the round-off, by the pseudo-inverse from its singular
+    value decomposition that drops those. The result is
+    ``diag(s) S^+ diag(s)``, symmetrised for a Hermitian matrix.
     """
     n = dense.shape[0]
     if n == 0:
@@ -300,15 +334,24 @@ def _coarse_inverse(dense: Tensor, tol: Optional[float] = None) -> Tensor:
         return torch.zeros_like(dense)
     eps = torch.finfo(dense.real.dtype).eps
     absA = dense.abs()
-    s = torch.from_numpy(_scaling(torch.diagonal(absA).cpu().numpy(),
-                                  absA.amax(dim=1).cpu().numpy())
-                         ).to(dtype=absA.dtype, device=dense.device)
+    s_np = _scaling(torch.diagonal(absA).cpu().numpy(), absA.amax(dim=1).cpu().numpy())
+    s = torch.from_numpy(s_np).to(dtype=absA.dtype, device=dense.device)
     S = s[:, None] * dense * s[None, :]
-    if tol is None:
-        tol = n * eps * float((s[:, None] * absA * s[None, :]).sum(dim=1).max())
+    if floor is None:
+        floor = _RoundoffFloor(dense.cpu().numpy(), s_np)
+    tol = floor.bound
 
     def unscaled(inverse: Tensor) -> Tensor:
         return s[:, None] * inverse * s[None, :]
+
+    def floors(candidates: Tensor, U: Tensor, V: Optional[Tensor] = None) -> Tensor:
+        """The round-off of the candidates (zero for the others)."""
+        f = torch.zeros(candidates.shape, dtype=absA.dtype, device=dense.device)
+        if bool(candidates.any()):
+            of = floor.of(U[:, candidates].cpu().numpy(),
+                          None if V is None else V[:, candidates].cpu().numpy())
+            f[candidates] = torch.from_numpy(of).to(dtype=f.dtype, device=f.device)
+        return f
 
     if float((S - S.mH).abs().max()) <= max(math.sqrt(eps) * float(S.abs().max()), tol):
         S = (S + S.mH) / 2
@@ -316,15 +359,18 @@ def _coarse_inverse(dense: Tensor, tol: Optional[float] = None) -> Tensor:
         inverse = torch.cholesky_inverse(factor) if int(info) == 0 else None
         if inverse is None or not float(torch.linalg.matrix_norm(inverse)) * tol < 1:
             w, V = torch.linalg.eigh(S)
-            if float(w[0]) < -tol:
+            f = floors(w.abs() <= tol, V)
+            keep = w.abs() > f
+            negative = keep & (w < 0)
+            if bool(negative.any()):
+                k = int(torch.argmin(torch.where(negative, w, torch.zeros_like(w))))
                 warnings.warn(
                     "the coarsest matrix of the AMG hierarchy is indefinite (eigenvalue "
-                    f"{float(w[0]):.2e} after scaling by its diagonal, round-off floor "
-                    f"{tol:.1e}). It is inverted, so the V-cycle is not positive "
-                    "definite: a preconditioner for GMRES or BiCGStab, not for "
-                    "conjugate gradients."
+                    f"{float(w[k]):.2e} after scaling by its diagonal, beyond its round-off "
+                    f"{float(f[k]) if float(f[k]) > 0 else tol:.1e}). It is inverted, so the "
+                    "V-cycle is not positive definite: a preconditioner for GMRES or "
+                    "BiCGStab, not for conjugate gradients."
                 )
-            keep = w.abs() > tol
             inverse = (V[:, keep] / w[keep]) @ V[:, keep].mH
         inverse = unscaled(inverse)
         return (inverse + inverse.mH) / 2
@@ -332,7 +378,7 @@ def _coarse_inverse(dense: Tensor, tol: Optional[float] = None) -> Tensor:
     if (int(info) != 0 or not bool(torch.isfinite(inverse).all())
             or not float(torch.linalg.matrix_norm(inverse)) * tol < 1):
         U, sigma, Vh = torch.linalg.svd(S)
-        keep = sigma > tol
+        keep = sigma > floors(sigma <= tol, U, Vh.mH)
         inverse = (Vh[keep].mH / sigma[keep]) @ U[:, keep].mH
     return unscaled(inverse)
 
@@ -379,13 +425,13 @@ def _coarse_operator(A_csr, *, dtype: torch.dtype, device: torch.device, finer=(
     """``(A_dense_inv, coarse_lu)`` of the coarsest level, built once at setup.
 
     ``finer`` are the levels whose Galerkin products formed ``A_csr``; they set
-    its round-off floor (:func:`_roundoff_floor`). Up to
-    :data:`DENSE_COARSE_MAX` rows the (pseudo-)inverse is computed in double
-    precision on the CPU (:func:`_coarse_inverse`) and moved to ``device``.
-    Above, SciPy's SuperLU factors the scaled matrix ``S`` of
-    :func:`_coarse_inverse`; if ``S`` has a singular value at most the
-    round-off floor -- the rule of the dense path -- the dense pseudo-inverse
-    is used after all (with a warning on its memory).
+    its round-off (:class:`_RoundoffFloor`). Up to :data:`DENSE_COARSE_MAX`
+    rows the (pseudo-)inverse is computed in double precision on the CPU
+    (:func:`_coarse_inverse`) and moved to ``device``. Above, SciPy's SuperLU
+    factors the scaled matrix ``S`` of :func:`_coarse_inverse`; if ``S`` may
+    have a singular value at the round-off (one at most
+    :attr:`_RoundoffFloor.bound`), the dense path decides after all, with a
+    warning on its memory.
     """
     work = np.complex128 if np.iscomplexobj(A_csr.data) else np.float64
     n = A_csr.shape[0]
@@ -394,24 +440,24 @@ def _coarse_operator(A_csr, *, dtype: torch.dtype, device: torch.device, finer=(
     if not np.isfinite(A_csr.data).all():
         raise ValueError("the coarsest matrix of the AMG hierarchy is not finite")
     s = _scaling(A_csr.diagonal(), abs(A_csr.tocsr()).max(axis=1).toarray().ravel())
-    tol = _roundoff_floor(A_csr, s, finer)
+    floor = _RoundoffFloor(A_csr, s, finer)
     if n > DENSE_COARSE_MAX:
         import scipy.sparse as sp
         from scipy.sparse.linalg import splu
         try:
             lu = splu(sp.csc_matrix(sp.diags(s) @ A_csr @ sp.diags(s), dtype=work))
-            if not _lu_singular(lu, tol):
+            if not _lu_singular(lu, floor.bound):
                 return None, _ScaledLU(lu, s)
         except RuntimeError:            # SuperLU: "Factor is exactly singular"
             pass
         warnings.warn(
-            f"the coarsest AMG level ({n} rows) is singular; its dense "
-            "pseudo-inverse is used instead of a sparse factorization. Pass a "
+            f"the coarsest AMG level ({n} rows) is singular or nearly so; its dense "
+            "(pseudo-)inverse is used instead of a sparse factorization. Pass a "
             "larger max_levels or a smaller max_coarse for a smaller coarsest "
             "level."
         )
     dense = torch.from_numpy(np.asarray(A_csr.toarray(), dtype=work))
-    return _coarse_inverse(dense, tol).to(dtype=dtype, device=device), None
+    return _coarse_inverse(dense, floor).to(dtype=dtype, device=device), None
 
 
 def _spmv(A: Tensor, x: Tensor) -> Tensor:

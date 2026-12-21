@@ -149,16 +149,20 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inverse made the cycle indefinite (an eigenvalue of -3e10; the
   least-squares solve of 0.4.2 kept it too), and PCG stalled at a relative
   residual of 4e-7 to 1e-6. The coarsest matrix is now scaled by its
-  diagonal, and the eigenvalues of either sign below a round-off floor that
-  accounts for the cancellation (`n eps` times the row and column sums of
-  `|R| |A| |P|` over the levels, a few products with a vector) are dropped:
-  the cycle is positive definite and PCG converges (11 iterations to 1e-8, 13
-  to 1e-10). The same scaled test, on SuperLU's factors above 4096 rows,
-  keeps a nonsingular matrix with a large diagonal contrast from being taken
-  for singular (the inverse zeroed its small rows, and SuperLU was replaced
-  by a dense pseudo-inverse). An indefinite coarsest matrix, that of an
-  indefinite problem for GMRES or BiCGStab, is inverted as before, now with
-  a warning that the cycle is not positive definite.
+  diagonal, and an eigenvalue of either sign is dropped when it is below the
+  round-off of its own Galerkin product, which accounts for the cancellation:
+  `n eps (s|v|)^T |R| |A| |P| (s|v|)` for its eigenvector `v` and the scaling
+  `s`, over the levels (a few products with vectors). The cycle is positive
+  definite and PCG converges (11 iterations to 1e-8, 13 to 1e-10). Judged by
+  its own eigenvector, a small genuine eigenvalue is kept, such as those of a
+  region of large coefficients (1e-8 after the scaling, at a contrast of
+  1e8, against a round-off of 1e-12). Above 4096 rows SuperLU factors the
+  scaled matrix, and only a scaled singular value at the round-off sends it
+  to the dense path: a nonsingular matrix with a large diagonal contrast is
+  no longer taken for singular (the inverse zeroed its small rows, and
+  SuperLU was replaced by a dense pseudo-inverse). An indefinite coarsest
+  matrix, that of an indefinite problem for GMRES or BiCGStab, is inverted
+  as before, now with a warning that the cycle is not positive definite.
 - `PyAMGHierarchy` with `smoother="jacobi"` divides by the complex diagonal of
   a complex matrix (its imaginary part was dropped), and `method="ruge_stuben"`
   refuses a complex matrix with a `TypeError` up front (PyAMG's Ruge-Stuben
