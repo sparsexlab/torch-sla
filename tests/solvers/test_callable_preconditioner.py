@@ -536,16 +536,18 @@ def test_negative_definite_matrix_with_named_preconditioner_still_converges():
     assert info.residual < 1e-9 * float(b.norm())
 
 
-def test_nan_in_matrix_reports_instead_of_nan_solution():
-    A = _diffusion().tolil()
+@pytest.mark.parametrize("complex_", [False, True])
+def test_nan_in_matrix_reports_instead_of_nan_solution(complex_):
+    A = _diffusion(phase=complex_).tolil()
     A[3, 4] = np.nan
     A = A.tocsr()
-    b = _rhs(A.shape[0])
+    b = _rhs(A.shape[0], complex_=complex_, dtype=torch.complex128 if complex_ else torch.float64)
     x, info, _ = _solve_report(SparseTensor(*_torch_coo(A)), b, backend="pytorch", method="cg",
                                preconditioner="jacobi")
     assert not info.converged and info.breakdown is not None
     assert "p^H A p = nan in iteration 1" in info.breakdown
-    assert torch.isfinite(x).all()
+    # the step that broke down is not applied: x is the initial iterate
+    assert info.iter_count == 0 and not x.any()
 
 
 def test_breakdown_that_leaves_the_residual_as_it_was():
