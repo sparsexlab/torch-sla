@@ -40,6 +40,52 @@ class SolveResult(NamedTuple):
     converged: bool
 
 
+# ============================================================================
+# Preconditioners given as callables
+# ============================================================================
+
+#: The Krylov methods of this backend that take a preconditioner given as a
+#: callable ``r -> z``: CG and MINRES (the map must be self-adjoint positive
+#: definite), BiCGStab and GMRES (right preconditioning, any nonsingular map).
+CALLABLE_PRECONDITIONER_METHODS = ("cg", "minres", "bicgstab", "gmres")
+
+
+class UserPreconditioner:
+    """A preconditioner given by the caller as a callable ``r -> z``.
+
+    Every application runs under ``torch.no_grad()`` (the map is not
+    differentiated through) on a contiguous vector ``r`` of the system's
+    dtype and device, and its result must be a tensor of the shape, dtype and
+    device of ``r``: a map that returns anything else raises instead of being
+    broadcast or cast.
+    """
+
+    def __init__(self, fn: Callable[[Tensor], Tensor]):
+        self.fn = fn
+
+    def __call__(self, r: Tensor) -> Tensor:
+        r = r.contiguous()
+        with torch.no_grad():
+            z = self.fn(r)
+        if not isinstance(z, Tensor):
+            raise TypeError(
+                f"the preconditioner must return a torch.Tensor, got {type(z).__name__}")
+        if z.shape != r.shape or z.dtype != r.dtype or z.device != r.device:
+            raise ValueError(
+                f"the preconditioner must return a tensor of the shape, dtype and device of its "
+                f"argument ({tuple(r.shape)}, {r.dtype}, {r.device}), got "
+                f"({tuple(z.shape)}, {z.dtype}, {z.device})")
+        return z.detach()
+
+    def __repr__(self) -> str:
+        return f"UserPreconditioner({self.fn!r})"
+
+
+def is_callable_preconditioner(preconditioner) -> bool:
+    """Whether ``preconditioner`` is a map ``r -> z`` rather than a name."""
+    return callable(preconditioner) and not isinstance(preconditioner, str)
+
+
 def compute_rcm_ordering(row: Tensor, col: Tensor, n: int) -> Tensor:
     """
     Compute Reverse Cuthill-McKee (RCM) ordering for bandwidth reduction.
@@ -869,18 +915,27 @@ def get_preconditioner(A: CachedSparseMatrix, name: str = 'jacobi',
     - 'ssor': Symmetric SOR (omega=1.5)
     - 'jacobi': Diagonal Jacobi
     - 'none': No preconditioning
-    
+
+    A callable ``r -> z`` instead of a name is used as it is (applied by a
+    :class:`UserPreconditioner`).
+
     Parameters
     ----------
     A : CachedSparseMatrix
         Sparse matrix
-    name : str
+    name : str or callable
         Preconditioner name. Use 'auto' for automatic selection.
     mixed_precision : bool
         If True, compute preconditioner in float32 for speed (input/output stay in original dtype)
     method : str
         Solver method ('cg' or 'bicgstab'), used for 'auto' selection.
     """
+    if is_callable_preconditioner(name):
+        if mixed_precision:
+            raise ValueError("a preconditioner given as a callable cannot be combined with "
+                             "mixed_precision=True")
+        return name if isinstance(name, UserPreconditioner) else UserPreconditioner(name)
+
     # Automatic selection
     if name == 'auto':
         name = select_preconditioner(A, method=method)
@@ -1268,9 +1323,16 @@ def pcg_solve_optimized(
     maxiter: int = 10000,
     preconditioner: Callable[[Tensor], Tensor] = None,
     check_interval: int = 50,
+    *,
+    definite: bool = False,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> SolveResult:
     """
     Optimized Preconditioned Conjugate Gradient solver.
+
+    Stops when ``||r||_2 < max(atol, rtol * ||b||_2)`` (the recursively updated
+    residual). ``b = 0`` gives ``x = 0`` at once (whatever ``x0``).
 
     Optimizations:
     - Cached CSR matrix (no repeated COO->CSR conversion)
@@ -1280,8 +1342,21 @@ def pcg_solve_optimized(
       residual ``z`` is reused via ``z.copy_(preconditioner(r))``.
     - Sync-free ``alpha`` / ``beta`` as 0-d GPU tensors fed to
       ``addcmul_``/``mul_`` (avoids the ``.item()`` -> Python scalar host
-      sync per iter).
-    - Only checks convergence every ``check_interval`` iterations.
+      sync per iter); one transfer to the host per iteration carries
+      ``||r||^2``, ``p^H A p`` and ``r^H z`` together.
+
+    Breakdown: the iteration stops, without taking the failing step (``x`` is
+    the last iterate), when the residual is not finite or when ``p^H A p`` or
+    ``r^H z`` is zero or not finite (the step would make ``x`` infinite or
+    NaN). With ``definite=True`` -- the contract of a preconditioner given as a
+    callable: ``A`` and the map Hermitian positive definite -- it also stops
+    when the real part of either is ``<= 0``. A breakdown warns (``warn``) and
+    is reported as not converged.
+
+    ``report``, a dict or ``None``, receives ``iter_count`` (steps taken),
+    ``converged``, ``residual`` (the final ``||r||_2``) and ``breakdown`` (why
+    the iteration stopped early, or ``None``). ``check_interval`` is not used
+    (the residual is checked at every iteration).
     """
     device = A.device
     dtype = A.dtype
@@ -1289,6 +1364,22 @@ def pcg_solve_optimized(
 
     if preconditioner is None:
         preconditioner = jacobi_preconditioner(A)
+
+    b_norm = torch.norm(b).item()                       # one .item() at start
+    tol_sq = (max(atol, rtol * b_norm)) ** 2
+
+    def finish(x, iters, residual, converged, breakdown=None):
+        if breakdown is not None and warn:
+            warnings.warn(f"PCG broke down after {iters} iterations: {breakdown}")
+        if report is not None:
+            report.update(iter_count=iters, converged=converged, residual=residual,
+                          breakdown=breakdown)
+        return SolveResult(x, iters, residual, converged)
+
+    if b_norm == 0.0:
+        # A x = 0: x = 0 for a nonsingular A, without an iteration (which would
+        # divide 0 by 0 when atol = 0).
+        return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
 
     # Initial residual
     if x0 is None:
@@ -1304,9 +1395,6 @@ def pcg_solve_optimized(
     p = z.clone()
     rz_old = torch.vdot(r, z)
 
-    b_norm = torch.norm(b)
-    tol_sq = (max(atol, rtol * b_norm.item())) ** 2  # one .item() at start
-
     # Pre-allocate a scratch for ``-alpha`` so the per-iter residual update
     # stays sync-free: addcmul_(value=...) only accepts a Python scalar, but
     # broadcasting a 0-d tensor through addcmul_(scratch, Ap) keeps alpha on
@@ -1315,24 +1403,36 @@ def pcg_solve_optimized(
     neg_alpha = torch.empty((), dtype=dtype, device=device)
 
     for i in range(maxiter):
-        # PR #6 (dev) fix: check convergence at the START of every iteration.
-        # CG converges in at most n steps, so small / well-conditioned systems
-        # reach r -> 0 before a periodic check would fire. Once r -> 0,
-        # rz_old and pAp collapse to 0 and alpha = rz_old / pAp = 0/0 = NaN,
-        # which poisons x on subsequent updates. Checking here both reports
-        # convergence and breaks out cleanly. The single scalar sync per
-        # iteration (~10-30 us) is dwarfed by the SpMV cost.
-        # ``.real`` keeps it real-scalar for complex r.
-        residual_sq = torch.vdot(r, r).real
-        if residual_sq.item() < tol_sq:
-            return SolveResult(x, i, residual_sq.sqrt().item(), True)
-
         # Matrix-vector product (allocates Ap; PyTorch sparse mv has no out=).
         Ap = A.matvec(p)
 
         # vdot = sesquilinear inner product (correct for complex dtype; same
         # as dot for real). Required for the complex CG/Wirtinger adjoint.
         pAp = torch.vdot(p, Ap)
+
+        # Convergence is checked at the START of every iteration (PR #6 on
+        # dev): CG converges in at most n steps, so small / well-conditioned
+        # systems reach r -> 0 before a periodic check would fire, and then
+        # rz_old and pAp collapse to 0 and alpha = 0/0 = NaN. The single
+        # transfer per iteration (~10-30 us) is dwarfed by the SpMV cost; it
+        # carries the two scalars of the step as well, so that a step that
+        # would fail is not taken. ``.real`` keeps them real for complex r.
+        residual_sq, pap, rz = torch.stack(
+            [torch.vdot(r, r).real, pAp.real, rz_old.real]).tolist()
+        if not math.isfinite(residual_sq):
+            return finish(x, i, residual_sq, False, "the residual is not finite")
+        if residual_sq < tol_sq or residual_sq == 0.0:
+            return finish(x, i, math.sqrt(residual_sq), True)
+        if not math.isfinite(rz) or rz == 0.0 or (definite and rz < 0.0):
+            where = "of the initial residual" if i == 0 else f"after iteration {i}"
+            return finish(x, i, math.sqrt(residual_sq), False,
+                          f"r^H z = {rz:.3e} {where}: the preconditioner is not "
+                          "positive definite")
+        if not math.isfinite(pap) or pap == 0.0 or (definite and pap < 0.0):
+            return finish(x, i, math.sqrt(residual_sq), False,
+                          f"p^H A p = {pap:.3e} in iteration {i + 1}: A is not positive "
+                          "definite (or the iteration reached the round-off of A)")
+
         alpha = rz_old / pAp  # 0-d tensor, stays on GPU
         torch.neg(alpha, out=neg_alpha)
 
@@ -1356,10 +1456,13 @@ def pcg_solve_optimized(
     # Final residual
     residual = torch.norm(r).item()
     if residual < tol_sq ** 0.5:
-        return SolveResult(x, maxiter, residual, True)
-    
-    warnings.warn(f"PCG did not converge in {maxiter} iterations (residual={residual:.2e})")
-    return SolveResult(x, maxiter, residual, False)
+        return finish(x, maxiter, residual, True)
+    if not math.isfinite(residual):
+        return finish(x, maxiter, residual, False, "the residual is not finite")
+
+    if warn:
+        warnings.warn(f"PCG did not converge in {maxiter} iterations (residual={residual:.2e})")
+    return finish(x, maxiter, residual, False)
 
 
 def pipelined_pcg_solve(
@@ -1474,6 +1577,9 @@ def pcg_solve_fused(
     rtol: float = 1e-6,
     maxiter: int = 10000,
     preconditioner: str = 'auto',
+    *,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> SolveResult:
     """
     Fused PCG solver with all optimizations.
@@ -1482,7 +1588,7 @@ def pcg_solve_fused(
     
     Parameters
     ----------
-    preconditioner : str
+    preconditioner : str or callable
         Preconditioner to use. Options:
         - 'auto': Automatically select based on matrix conditioning (RECOMMENDED)
         - 'jacobi': Diagonal preconditioner (fast but basic)
@@ -1491,6 +1597,14 @@ def pcg_solve_fused(
         - 'ic0': Incomplete Cholesky (best for ill-conditioned SPD)
         - 'amg': Algebraic Multigrid (best for very ill-conditioned)
         - 'none': No preconditioning
+        - a callable ``r -> z``: a symmetric (Hermitian) positive definite
+          linear map, applied by a :class:`UserPreconditioner`; the iteration
+          then also stops on ``r^H z <= 0`` and ``p^H A p <= 0`` (see
+          :func:`pcg_solve_optimized`).
+    report : dict, optional
+        Receives ``iter_count``, ``converged``, ``residual`` and ``breakdown``.
+    warn : bool
+        Warn when the iteration does not converge or breaks down.
     """
     # Build cached sparse matrix
     A = CachedSparseMatrix(val, row, col, shape)
@@ -1498,7 +1612,9 @@ def pcg_solve_fused(
     # Get preconditioner (pass method='cg' for auto selection)
     M = get_preconditioner(A, preconditioner, method='cg')
     
-    return pcg_solve_optimized(A, b, x0=x0, atol=atol, rtol=rtol, maxiter=maxiter, preconditioner=M)
+    return pcg_solve_optimized(A, b, x0=x0, atol=atol, rtol=rtol, maxiter=maxiter, preconditioner=M,
+                               definite=isinstance(M, UserPreconditioner), report=report,
+                               warn=warn)
 
 
 # ============================================================================
@@ -1516,14 +1632,45 @@ def pbicgstab_solve(
     rtol: float = 1e-6,
     maxiter: int = 10000,
     preconditioner: str = 'auto',
+    *,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> Tuple[Tensor, int, float]:
-    """Preconditioned BiCGStab solver with automatic preconditioner selection."""
+    """Preconditioned BiCGStab solver with automatic preconditioner selection.
+
+    Right preconditioning (``x = M y``), so the monitored residual is that of
+    ``A x = b``; ``preconditioner`` may be a callable ``r -> z`` (any
+    nonsingular linear map). ``b = 0`` gives ``x = 0`` at once. The iteration
+    stops early on a breakdown (``rho`` or ``t^H t`` vanishing, ``omega``
+    vanishing, a residual that is not finite; a step with a residual that is
+    not finite is not taken). ``report``, a dict or ``None``, receives
+    ``iter_count``, ``converged``, ``residual`` and ``breakdown``; ``warn``
+    controls the warnings of a solve that does not converge.
+    """
     A = CachedSparseMatrix(val, row, col, shape)
     M = get_preconditioner(A, preconditioner, method='bicgstab')
     
     device = A.device
     dtype = A.dtype
     n = A.n
+
+    def finish(x, iters, residual, converged, breakdown=None):
+        if not converged and warn:
+            if breakdown is None:
+                warnings.warn(f"PBiCGStab did not converge in {iters} iterations "
+                              f"(residual={residual:.2e})")
+            else:
+                warnings.warn(f"PBiCGStab broke down after {iters} iterations "
+                              f"(residual={residual:.2e}): {breakdown}")
+        if report is not None:
+            report.update(iter_count=iters, converged=converged, residual=residual,
+                          breakdown=breakdown)
+        return x, iters, residual
+
+    b_norm = torch.norm(b)
+    if b_norm == 0:
+        # A x = 0: x = 0 for a nonsingular A (the iteration would stop on rho = 0).
+        return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
     
     if x0 is None:
         x = torch.zeros(n, dtype=dtype, device=device)
@@ -1541,9 +1688,6 @@ def pbicgstab_solve(
     v = torch.zeros(n, dtype=dtype, device=device)
     p = torch.zeros(n, dtype=dtype, device=device)
     
-    b_norm = torch.norm(b)
-    if b_norm == 0:
-        b_norm = 1.0
     tol = max(atol, rtol * b_norm)
     residual = torch.norm(r).item()
     
@@ -1551,8 +1695,7 @@ def pbicgstab_solve(
         rho_new = torch.vdot(r0_hat, r)
         
         if abs(rho_new.item()) < 1e-30:
-            warnings.warn("PBiCGStab: rho became too small")
-            break
+            return finish(x, i, residual, False, "rho = r0^H r became too small (< 1e-30)")
         
         beta = (rho_new / rho_old) * (alpha / omega)
         p = r + beta * (p - omega * v)
@@ -1564,9 +1707,11 @@ def pbicgstab_solve(
         s = r - alpha * v
         
         s_norm = torch.norm(s).item()
+        if not math.isfinite(s_norm):
+            return finish(x, i, residual, False, f"the residual is not finite in iteration {i + 1}")
         if s_norm < tol:
             x = x + alpha * p_hat
-            return x, i + 1, s_norm
+            return finish(x, i + 1, s_norm, True)
         
         s_hat = M(s)
         t = A.matvec(s_hat)
@@ -1576,24 +1721,26 @@ def pbicgstab_solve(
         t_dot_t = torch.vdot(t, t).real
         if t_dot_t < 1e-30:
             x = x + alpha * p_hat
-            break
+            return finish(x, i + 1, s_norm, False, "t = A M s vanished (t^H t < 1e-30)")
         
         omega = torch.vdot(t, s) / t_dot_t
-        x = x + alpha * p_hat + omega * s_hat
+        x_next = x + alpha * p_hat + omega * s_hat
         r = s - omega * t
         
-        residual = torch.norm(r).item()
+        residual_next = torch.norm(r).item()
+        if not math.isfinite(residual_next):
+            return finish(x, i, residual, False, f"the residual is not finite in iteration {i + 1}")
+        x, residual = x_next, residual_next
         
         if residual < tol:
-            return x, i + 1, residual
+            return finish(x, i + 1, residual, True)
         
         if abs(omega.item()) < 1e-30:
-            break
+            return finish(x, i + 1, residual, False, "omega became too small (< 1e-30)")
         
         rho_old = rho_new
     
-    warnings.warn(f"PBiCGStab did not converge in {maxiter} iterations (residual={residual:.2e})")
-    return x, maxiter, residual
+    return finish(x, maxiter, residual, False)
 
 
 # ============================================================================
@@ -1642,20 +1789,42 @@ def pgmres_solve(
     maxiter: int = 10000,
     preconditioner: str = 'auto',
     restart: int = 30,
+    *,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> Tuple[Tensor, int, float]:
     """Right-preconditioned restarted GMRES(``restart``).
 
     Solves ``A x = b`` for a general (non-symmetric, possibly complex) sparse
     ``A`` on CPU or CUDA. Right preconditioning keeps the monitored quantity the
     *true* residual ``b - A x`` (not the preconditioned residual), so the
-    convergence test is honest regardless of ``M``.
+    convergence test is honest regardless of ``M``; ``preconditioner`` may be a
+    callable ``r -> z`` (any nonsingular linear map).
 
     ``maxiter`` bounds the total number of inner Arnoldi steps across restarts.
+    The iteration stops early on a breakdown: a singular projected system
+    (``A M`` singular) or a residual that is not finite (that cycle's update is
+    then not taken). ``report``, a dict or ``None``, receives ``iter_count``
+    (inner steps), ``converged``, ``residual`` and ``breakdown``; ``warn``
+    controls the warnings of a solve that does not converge.
     """
     A = CachedSparseMatrix(val, row, col, shape)
     M = get_preconditioner(A, preconditioner, method='gmres')
     device, dtype, n = A.device, A.dtype, A.n
     is_complex = torch.is_complex(b)
+
+    def finish(x, iters, residual, converged, breakdown=None):
+        if not converged and warn:
+            if breakdown is None:
+                warnings.warn(f"GMRES did not converge in {iters} iterations "
+                              f"(residual={residual:.2e})")
+            else:
+                warnings.warn(f"GMRES broke down after {iters} iterations "
+                              f"(residual={residual:.2e}): {breakdown}")
+        if report is not None:
+            report.update(iter_count=iters, converged=converged, residual=residual,
+                          breakdown=breakdown)
+        return x, iters, residual
 
     if x0 is None:
         x = torch.zeros(n, dtype=dtype, device=device)
@@ -1671,7 +1840,9 @@ def pgmres_solve(
 
     r_norm = torch.norm(r).item()
     if r_norm <= tol:
-        return x, 0, r_norm
+        return finish(x, 0, r_norm, True)
+    if not math.isfinite(r_norm):
+        return finish(x, 0, r_norm, False, "the initial residual is not finite")
 
     m = min(int(restart), n)
     zero = 0j if is_complex else 0.0
@@ -1716,20 +1887,26 @@ def pgmres_solve(
                 break
         # back-substitution: H[:k,:k] y = g[:k]
         y = [zero] * k
-        for i in range(k - 1, -1, -1):
-            acc = g[i]
-            for jj in range(i + 1, k):
-                acc -= H[i][jj] * y[jj]
-            y[i] = acc / H[i][i]
+        try:
+            for i in range(k - 1, -1, -1):
+                acc = g[i]
+                for jj in range(i + 1, k):
+                    acc -= H[i][jj] * y[jj]
+                y[i] = acc / H[i][i]
+        except ZeroDivisionError:
+            return finish(x, total, r_norm, False,
+                          "the projected system is singular (A M is singular)")
         yv = torch.tensor(y, dtype=dtype, device=device)
-        x = x + M(V[:, :k] @ yv)                  # undo right preconditioner
-        r = b - A.matvec(x)
-        r_norm = torch.norm(r).item()
+        x_next = x + M(V[:, :k] @ yv)             # undo right preconditioner
+        r = b - A.matvec(x_next)
+        r_norm_next = torch.norm(r).item()
+        if not math.isfinite(r_norm_next):
+            return finish(x, total, r_norm, False, "the residual is not finite")
+        x, r_norm = x_next, r_norm_next
         if r_norm <= tol:
-            return x, total, r_norm
+            return finish(x, total, r_norm, True)
 
-    warnings.warn(f"GMRES did not converge in {total} iterations (residual={r_norm:.2e})")
-    return x, total, r_norm
+    return finish(x, total, r_norm, False)
 
 
 # ============================================================================
@@ -1747,17 +1924,35 @@ def minres_solve(
     rtol: float = 1e-6,
     maxiter: int = 10000,
     preconditioner: str = 'auto',
+    *,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> Tuple[Tensor, int, float]:
     """Preconditioned MINRES for symmetric/Hermitian (possibly indefinite) ``A``.
 
     Follows the Paige-Saunders formulation (Stanford SOL ``minres``). Requires an
-    **SPD preconditioner** ``M``; for a Hermitian system the Lanczos tridiagonal
-    is real, so all recurrence scalars stay real even though the vectors may be
-    complex. Short 3-term recurrence -> constant memory (unlike GMRES).
+    **SPD preconditioner** ``M`` (``ValueError`` when ``<r, M r> < 0`` shows it
+    is not); ``preconditioner`` may be a callable ``r -> z``. For a Hermitian
+    system the Lanczos tridiagonal is real, so all recurrence scalars stay real
+    even though the vectors may be complex. Short 3-term recurrence -> constant
+    memory (unlike GMRES).
+
+    ``report``, a dict or ``None``, receives ``iter_count``, ``converged``,
+    ``residual`` (the preconditioned residual estimate) and ``breakdown`` (why
+    the iteration stopped early without converging: an estimate of ``cond(A)``
+    beyond ``0.1 / eps``, or a recurrence scalar that is not finite, in which
+    case that step is not taken); ``warn`` controls the warnings of a solve that
+    does not converge.
     """
     A = CachedSparseMatrix(val, row, col, shape)
     M = get_preconditioner(A, preconditioner, method='minres')
     device, dtype, n = A.device, A.dtype, A.n
+
+    def finish(x, iters, residual, converged, breakdown=None):
+        if report is not None:
+            report.update(iter_count=iters, converged=converged, residual=residual,
+                          breakdown=breakdown)
+        return x, iters, residual
 
     if x0 is None:
         x = torch.zeros(n, dtype=dtype, device=device)
@@ -1775,10 +1970,14 @@ def minres_solve(
     b_norm = torch.norm(b).item()
     if b_norm == 0:
         # b == 0  =>  x == 0 is the exact solution
-        return torch.zeros(n, dtype=dtype, device=device), 0, 0.0
+        return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
     beta1 = beta
     if beta == 0:
-        return x, 0, 0.0
+        return finish(x, 0, 0.0, True)
+    if not math.isfinite(beta):
+        if warn:
+            warnings.warn("MINRES: the initial residual is not finite")
+        return finish(x, 0, beta, False, "the initial residual is not finite")
 
     # Machine epsilon for the (real) working precision. For complex dtypes use
     # the precision of the underlying real scalars, which is what the recurrence
@@ -1825,6 +2024,12 @@ def minres_solve(
         beta_sq = torch.vdot(r2, y).real.item()
         if beta_sq < 0:
             raise ValueError("MINRES requires an SPD preconditioner (got <r,M r> < 0)")
+        if not (math.isfinite(alfa) and math.isfinite(beta_sq)):
+            if warn:
+                warnings.warn(f"MINRES broke down after {itn - 1} iterations: a recurrence "
+                              "scalar is not finite")
+            return finish(x, itn - 1, rnorm, False,
+                          f"a recurrence scalar is not finite in iteration {itn}")
         beta = math.sqrt(beta_sq)
         tnorm2 += alfa * alfa + oldb * oldb + beta * beta
 
@@ -1899,15 +2104,17 @@ def minres_solve(
 
         if istop != 0:
             converged = istop in (1, 2, 3)
-            if not converged and istop == 6:
+            if not converged and istop == 6 and warn:
                 warnings.warn(
                     f"MINRES did not converge in {maxiter} iterations "
                     f"(residual={rnorm:.2e})"
                 )
-            return x, itn, rnorm
+            breakdown = ("the estimate of cond(A) exceeds 0.1 / eps" if istop == 4 else None)
+            return finish(x, itn, rnorm, converged, breakdown)
 
-    warnings.warn(f"MINRES did not converge in {maxiter} iterations (residual={rnorm:.2e})")
-    return x, maxiter, rnorm
+    if warn:
+        warnings.warn(f"MINRES did not converge in {maxiter} iterations (residual={rnorm:.2e})")
+    return finish(x, maxiter, rnorm, False)
 
 
 # ============================================================================
@@ -2221,6 +2428,20 @@ def bicgstab_solve(
                            maxiter=maxiter, preconditioner='auto')
 
 
+def _merge_column_reports(reports):
+    """One report for the columns of a multi-RHS solve: the largest iteration
+    count, converged only if every column converged, the largest residual and
+    the first breakdown (with its column)."""
+    out = {"iter_count": max(int(r.get("iter_count", 0)) for r in reports)}
+    if all("converged" in r for r in reports):
+        out["converged"] = all(bool(r["converged"]) for r in reports)
+        out["residual"] = max(float(r.get("residual", float("nan"))) for r in reports)
+        out["breakdown"] = next(
+            (f"right-hand side {k}: {r['breakdown']}" for k, r in enumerate(reports)
+             if r.get("breakdown")), None)
+    return out
+
+
 def pytorch_solve(
     val: Tensor,
     row: Tensor,
@@ -2234,6 +2455,9 @@ def pytorch_solve(
     x0: Optional[Tensor] = None,
     preconditioner: str = 'jacobi',
     mixed_precision: bool = False,
+    *,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> Tensor:
     """
     Solve sparse linear system using PyTorch-native iterative methods.
@@ -2245,9 +2469,9 @@ def pytorch_solve(
     shape : Tuple[int, int]
         Matrix shape
     b : Tensor
-        Right-hand side
+        Right-hand side, ``[n]`` or ``[n, K]``
     method : str
-        'cg', 'bicgstab', 'gmres', or 'minres'
+        'cg', 'bicgstab', 'gmres', 'minres', 'lsqr' or 'lsmr'
     atol : float
         Absolute tolerance
     rtol : float
@@ -2255,18 +2479,53 @@ def pytorch_solve(
     maxiter : int
         Maximum iterations
     x0 : Tensor, optional
-        Initial guess
-    preconditioner : str
-        'jacobi', 'ssor', 'block_jacobi', 'polynomial', 'ic0', 'amg', or 'none'
+        Initial guess, of the shape of ``b``
+    preconditioner : str or callable
+        'jacobi', 'ssor', 'block_jacobi', 'polynomial', 'ic0', 'amg', or 'none';
+        or, for 'cg', 'minres', 'bicgstab' and 'gmres', a callable ``r -> z``
+        on vectors of ``b``'s dtype and device (self-adjoint positive definite
+        for 'cg' and 'minres'), applied without a graph to one ``[n]`` vector at
+        a time (the columns of a ``[n, K]`` right-hand side are solved one after
+        another).
     mixed_precision : bool
         If True, use float32 for matvec and float64 for accumulation.
         This gives ~2x speedup with high precision solution.
+    report : dict, optional
+        Receives ``iter_count`` from the loop (for ``[n, K]``, the largest over
+        the columns) and, except for 'lsqr' / 'lsmr', ``converged`` (every
+        column), ``residual`` and ``breakdown`` (why the iteration stopped
+        early, or ``None``).
+    warn : bool
+        Warn when the iteration does not converge or breaks down (default).
         
     Returns
     -------
     Tensor
         Solution vector
     """
+    user = is_callable_preconditioner(preconditioner)
+    if user:
+        if method not in CALLABLE_PRECONDITIONER_METHODS:
+            raise ValueError(
+                f"a preconditioner given as a callable needs one of the methods "
+                f"{', '.join(CALLABLE_PRECONDITIONER_METHODS)}; got method={method!r}")
+        if mixed_precision:
+            raise ValueError("a preconditioner given as a callable cannot be combined with "
+                             "mixed_precision=True")
+        if not isinstance(preconditioner, UserPreconditioner):
+            preconditioner = UserPreconditioner(preconditioner)
+        if b.dim() == 2:
+            # The map takes vectors: one solve per column.
+            reports = [{} for _ in range(b.shape[1])]
+            cols = [pytorch_solve(val, row, col, shape, b[:, k], method=method, atol=atol,
+                                  rtol=rtol, maxiter=maxiter,
+                                  x0=None if x0 is None else x0[:, k],
+                                  preconditioner=preconditioner, report=reports[k], warn=warn)
+                    for k in range(b.shape[1])]
+            if report is not None:
+                report.update(_merge_column_reports(reports))
+            return torch.stack(cols, dim=1)
+
     if method == 'cg':
         if b.dim() == 2:
             # Multiple RHS: use batched PCG solver with SpMM
@@ -2274,6 +2533,10 @@ def pytorch_solve(
             M = get_preconditioner(A_mat, preconditioner)
             result = batched_pcg_solve(A_mat, b, X0=x0, atol=atol, rtol=rtol,
                                        maxiter=maxiter, preconditioner=M)
+            if report is not None:
+                report.update(iter_count=int(result.num_iters.max()),
+                              converged=bool(result.converged.all()),
+                              residual=float(result.residuals.max()), breakdown=None)
             return result.X
         elif mixed_precision and val.dtype == torch.float32:
             A = CachedSparseMatrix(val, row, col, shape)
@@ -2283,55 +2546,46 @@ def pytorch_solve(
                 return M(r.to(torch.float32)).to(torch.float64)
             result = pcg_solve_mixed_precision(A, b, x0=x0, atol=atol, rtol=rtol,
                                                maxiter=maxiter, preconditioner=M_f64)
+            if report is not None:
+                report.update(iter_count=result.num_iters, converged=result.converged,
+                              residual=result.residual, breakdown=None)
         else:
             result = pcg_solve_fused(val, row, col, shape, b, x0=x0, atol=atol, rtol=rtol,
-                                     maxiter=maxiter, preconditioner=preconditioner)
+                                     maxiter=maxiter, preconditioner=preconditioner,
+                                     report=report, warn=warn)
         return result.x
-    elif method == 'bicgstab':
+
+    solvers = {'bicgstab': pbicgstab_solve, 'gmres': pgmres_solve, 'minres': minres_solve}
+    if method in solvers:
+        fn = solvers[method]
         if b.dim() == 2:
-            # No batched bicgstab; column-loop
+            # No batched bicgstab / gmres / minres; column-loop
+            reports = [{} for _ in range(b.shape[1])]
             cols = []
             for k in range(b.shape[1]):
-                x_k, _, _ = pbicgstab_solve(val, row, col, shape, b[:, k], x0=None,
-                                            atol=atol, rtol=rtol, maxiter=maxiter,
-                                            preconditioner=preconditioner)
+                x_k, _, _ = fn(val, row, col, shape, b[:, k],
+                               x0=None if x0 is None else x0[:, k],
+                               atol=atol, rtol=rtol, maxiter=maxiter,
+                               preconditioner=preconditioner, report=reports[k], warn=warn)
                 cols.append(x_k)
+            if report is not None:
+                report.update(_merge_column_reports(reports))
             return torch.stack(cols, dim=1)
-        x, _, _ = pbicgstab_solve(val, row, col, shape, b, x0=x0, atol=atol, rtol=rtol,
-                                  maxiter=maxiter, preconditioner=preconditioner)
-        return x
-    elif method == 'gmres':
-        if b.dim() == 2:
-            cols = []
-            for k in range(b.shape[1]):
-                x_k, _, _ = pgmres_solve(val, row, col, shape, b[:, k], x0=None,
-                                         atol=atol, rtol=rtol, maxiter=maxiter,
-                                         preconditioner=preconditioner)
-                cols.append(x_k)
-            return torch.stack(cols, dim=1)
-        x, _, _ = pgmres_solve(val, row, col, shape, b, x0=x0, atol=atol, rtol=rtol,
-                               maxiter=maxiter, preconditioner=preconditioner)
-        return x
-    elif method == 'minres':
-        if b.dim() == 2:
-            cols = []
-            for k in range(b.shape[1]):
-                x_k, _, _ = minres_solve(val, row, col, shape, b[:, k], x0=None,
-                                         atol=atol, rtol=rtol, maxiter=maxiter,
-                                         preconditioner=preconditioner)
-                cols.append(x_k)
-            return torch.stack(cols, dim=1)
-        x, _, _ = minres_solve(val, row, col, shape, b, x0=x0, atol=atol, rtol=rtol,
-                               maxiter=maxiter, preconditioner=preconditioner)
+        x, _, _ = fn(val, row, col, shape, b, x0=x0, atol=atol, rtol=rtol,
+                     maxiter=maxiter, preconditioner=preconditioner, report=report, warn=warn)
         return x
     elif method in ('lsqr', 'lsmr'):
         # least-squares (Golub-Kahan); no preconditioner. btol from rtol.
         fn = lsqr_solve if method == 'lsqr' else lsmr_solve
         if b.dim() == 2:
-            cols = [fn(val, row, col, shape, b[:, k], atol=atol, btol=rtol,
-                       maxiter=maxiter)[0] for k in range(b.shape[1])]
-            return torch.stack(cols, dim=1)
-        x, _, _ = fn(val, row, col, shape, b, x0=x0, atol=atol, btol=rtol, maxiter=maxiter)
+            outs = [fn(val, row, col, shape, b[:, k], atol=atol, btol=rtol,
+                       maxiter=maxiter) for k in range(b.shape[1])]
+            if report is not None:
+                report.update(iter_count=max(int(o[1]) for o in outs))
+            return torch.stack([o[0] for o in outs], dim=1)
+        x, iters, _ = fn(val, row, col, shape, b, x0=x0, atol=atol, btol=rtol, maxiter=maxiter)
+        if report is not None:
+            report.update(iter_count=int(iters))
         return x
     else:
         raise ValueError(f"Unknown method: {method}. Available: cg, bicgstab, gmres, minres, lsqr, lsmr")

@@ -23,12 +23,55 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `RuntimeError` in `vi_solve`, a warning and the last iterate elsewhere).
 - `vi_solve`'s info dict has `line_search_max_iter_hits`, the number of Newton
   iterations whose bisection ran out of `max_iter`.
+- **A preconditioner given as a callable** `r -> z` in `solve` and `spsolve`
+  (an AMG cycle, an auxiliary-space preconditioner, ...) for the PyTorch
+  backend's `"cg"` and `"minres"` (a symmetric / Hermitian positive definite
+  map) and `"bicgstab"` and `"gmres"` (any nonsingular map, applied as a right
+  preconditioner); `backend="auto"` then means the PyTorch backend. The map is
+  applied to one `[n]` vector at a time without a graph (it is not
+  differentiated through), and the adjoint solve of the backward pass uses the
+  same map (BiCGStab and GMRES apply it as it is, not its adjoint). Another
+  backend or method raises `ValueError`.
+- **Iteration counts from the loop**: `SolveInfo.iter_count` (always `0`
+  before) and `converged` are those of the loops of the PyTorch backend's
+  methods, of PyAMG and of SciPy's Krylov methods. New `SolveInfo` fields:
+  `breakdown` (why an iteration stopped early) and `adjoint_iter_count`,
+  `adjoint_converged`, `adjoint_breakdown`, filled in by the backward pass. The
+  `info` dict of `spsolve` gets the same keys.
+- `spsolve` takes `rtol` and `x0` (the PyTorch backend's iterative methods).
 
 ### Changed
 
 - `line_search` of the Newton solvers is validated: anything but a `bool`,
   `"backtracking"` or `"bisection"` raises `ValueError` (integers such as `1`
   used to be taken as truthy).
+- `solve(..., rtol=...)` and `SolverConfig(rtol=...)` are used by the PyTorch
+  backend (they were replaced by `1e-10`, which stays the default), and
+  `solve(..., x0=...)` by its iterative methods (it was ignored; it must have
+  the shape of `b`).
+- The PyTorch backend's iterations stop instead of returning NaN: PCG stops
+  before a step that would divide by zero or by a non-finite number (`p^H A p`,
+  `r^H z`) or once the residual is not finite, BiCGStab, GMRES and MINRES
+  likewise, with the last iterate, a warning and `SolveInfo.breakdown`. A
+  callable preconditioner of CG must keep `r^H z > 0` and `p^H A p > 0` (a map
+  or a matrix that is not positive definite stops it). `b = 0` gives `x = 0`
+  without iterating (PCG returned NaN for `atol=0`; BiCGStab warned twice).
+- `SolveInfo.converged` of SciPy's Krylov methods is their own verdict (they
+  stop at SciPy's default relative tolerance, `1e-5`); it compared the final
+  residual with `1e-6 * ||b||` and could report a converged solve as not
+  converged.
+- An adjoint solve that does not converge warns as such ("the adjoint solve of
+  the backward pass ... did not converge"), on the PyTorch backend, PyAMG
+  (which did not warn at all) and SciPy's Krylov methods; PyAMG warns as well
+  when its forward solve does not converge.
+
+### Fixed
+
+- `spsolve(..., backend="pyamg")` with a `[n, K]` right-hand side (it raised).
+- The PyTorch backend no longer warns that float64 is recommended for a
+  complex128 matrix.
+- The documented preconditioned solve in the operations guide
+  (`SparseTensor.solve` has no `preconditioner`; `torch_sla.solve` does).
 
 ## [0.4.2] - 2026-12-02
 

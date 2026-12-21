@@ -109,13 +109,35 @@ class SolveInfo:
     Attributes
     ----------
     iter_count : int
-        Iteration count for iterative methods (``0`` for direct solvers).
+        Iteration count of the iterative methods, from their loop (``0`` for
+        direct solvers and AmgX): the steps of the PyTorch backend's CG,
+        BiCGStab, MINRES (inner steps of GMRES, steps of LSQR / LSMR), the
+        PyAMG cycles and the iterations of SciPy's Krylov methods (inner
+        iterations of GMRES); for ``[n, K]`` right-hand sides the largest over
+        the columns (the PyTorch backend's batched CG, used for a named
+        preconditioner, checks every 50 iterations: a multiple of 50).
     residual : float
-        Final ``||r||_2 = ||b - A x||_2`` reported by the backend, or
-        ``nan`` if the backend does not expose one.
+        Final ``||r||_2 = ||b - A x||_2`` (the true residual, computed after
+        the solve; for ``[n, K]`` that of all columns together), or ``nan`` if
+        it could not be computed.
     converged : bool
         Whether the solver reported convergence within the requested
-        tolerance / maxiter.
+        tolerance / maxiter. The iterative methods of the PyTorch backend
+        (except LSQR / LSMR), PyAMG and SciPy report it from their loop (every
+        column for ``[n, K]``; SciPy's stop at its default relative tolerance,
+        ``1e-5``, or ``atol``); otherwise
+        ``residual < max(atol, rtol * ||b||_2)``.
+    breakdown : str or None
+        Why the PyTorch backend's iteration stopped early without converging
+        (a residual that is not finite, a step that would divide by zero,
+        ``r^H z <= 0`` or ``p^H A p <= 0`` with a callable preconditioner, ...),
+        ``None`` otherwise.
+    adjoint_iter_count, adjoint_converged, adjoint_breakdown : int, bool, str or None
+        The same for the adjoint solve of the backward pass (the iterative
+        methods of the PyTorch backend, PyAMG and SciPy; the breakdown for the
+        PyTorch backend): ``None`` until a backward pass through ``x`` has run, then
+        filled in by it (the last backward pass wins). An adjoint solve that
+        does not converge also warns.
     method : str
         Method actually used (after ``method='auto'`` resolution: on cuDSS,
         ``"ldlh"`` / ``"cholesky"`` for a complex matrix typed ``"hermitian"``
@@ -140,6 +162,36 @@ class SolveInfo:
     fallback: bool = False
     relative_residual: float = float("nan")
     npivots: Optional[int] = None
+    breakdown: Optional[str] = None
+    adjoint_iter_count: Optional[int] = None
+    adjoint_converged: Optional[bool] = None
+    adjoint_breakdown: Optional[str] = None
+
+
+#: The entries of the report of a solve that its backward pass writes after
+#: :func:`solve` has returned; :class:`_Report` mirrors them onto the SolveInfo.
+_ADJOINT_FIELDS = ("adjoint_iter_count", "adjoint_converged", "adjoint_breakdown")
+
+
+class _Report(dict):
+    """The ``info`` dict :func:`solve` hands to :func:`~torch_sla.spsolve`.
+
+    The adjoint entries arrive with the backward pass, after ``solve`` returned
+    its :class:`SolveInfo`; this dict copies them onto it.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.target = None
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if self.target is not None and key in _ADJOINT_FIELDS:
+            setattr(self.target, key, value)
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
 
 
 # ====================================================================== #
@@ -227,7 +279,7 @@ class SolverConfig:
 
     method: Optional[str] = None
     backend: Optional[str] = None
-    preconditioner: Union[str, "PreconditionerConfig", None, type(_UNSET)] = _UNSET
+    preconditioner: Union[str, "PreconditionerConfig", Callable, None, type(_UNSET)] = _UNSET
     atol: Optional[float] = None
     rtol: Optional[float] = None
     maxiter: Optional[int] = None
@@ -430,17 +482,43 @@ def solve(
     backend : str, default ``"auto"``
         Backend to dispatch to. ``"auto"`` picks based on device and
         availability.
-    preconditioner : str | PreconditionerConfig | None, default ``None``
+    preconditioner : str | PreconditionerConfig | callable | None, default ``None``
         Preconditioner for iterative solvers. Pass a string for the
         default config of a kind (``"jacobi"``); pass a
         :class:`PreconditionerConfig` for non-default options. ``None``
-        means no preconditioning.
+        means no preconditioning. A callable ``r -> z`` is a linear map
+        ``z = M r`` on vectors of ``b``'s dtype and device (shape ``[n]``;
+        the columns of a ``[n, K]`` right-hand side are solved one after
+        another), for the PyTorch backend's ``"cg"`` and ``"minres"``
+        (``M`` symmetric -- Hermitian -- positive definite) and
+        ``"bicgstab"`` and ``"gmres"`` (any nonsingular ``M``, applied as a
+        right preconditioner); ``backend="auto"`` then means ``"pytorch"``
+        and ``method="auto"`` BiCGStab, so pass ``method="cg"`` for a
+        symmetric positive definite matrix. The map is applied without a
+        graph: it is not differentiated through, and the gradients with
+        respect to ``b`` and the matrix values come from the adjoint method
+        as for any other solve. The backward pass applies the same map to
+        ``A^H lambda = dL/dx`` (exact for CG and MINRES; for BiCGStab and
+        GMRES the map is not conjugate-transposed, which can slow the
+        adjoint solve down but does not change its solution). CG stops,
+        with a warning and ``SolveInfo.breakdown``, when ``r^H z <= 0`` or
+        ``p^H A p <= 0`` shows that the map or ``A`` is not positive
+        definite.
     atol, rtol : float
-        Absolute / relative tolerances for iterative methods.
+        Absolute / relative tolerances for iterative methods (default
+        ``atol = 1e-10``). The PyTorch backend stops at
+        ``||r||_2 < max(atol, rtol * ||b||_2)`` with ``rtol = 1e-10`` unless
+        given; its adjoint solve of the backward pass uses them for
+        ``dL/dx`` scaled to norm 1, so it stops at ``max(atol, rtol)``
+        relative to ``||dL/dx||``. The other single-process backends do not
+        use ``rtol`` (``converged`` of a direct solve is
+        ``residual < max(atol, rtol * ||b||_2)`` with ``rtol = 1e-6`` unless
+        given); a distributed solve uses ``rtol = 1e-6`` unless given.
     maxiter : int
         Max iterations for iterative methods.
     x0 : torch.Tensor, optional
-        Initial guess for iterative methods.
+        Initial guess for the PyTorch backend's iterative methods (shape of
+        ``b``); other backends ignore it.
     matrix_type : str, optional
         Hint for cuDSS / direct solvers: ``"general"``, ``"symmetric"``,
         ``"spd"``, ``"hermitian"``, ``"hpd"``, or ``"auto"`` to detect.
@@ -467,8 +545,9 @@ def solve(
     -------
     torch.Tensor or (torch.Tensor, SolveInfo)
         Solution, plus diagnostic info if ``return_info=True`` (the backend and
-        method that produced it, ``fallback``, ``relative_residual``,
-        ``npivots``).
+        method that produced it, the iteration count and convergence of an
+        iterative solve and, once a backward pass has run, of its adjoint
+        solve, ``fallback``, ``relative_residual``, ``npivots``).
 
     Examples
     --------
@@ -478,6 +557,10 @@ def solve(
     >>> x = solve(A, b, method="cg", preconditioner="jacobi") # iterative
     >>> x, info = solve(A, b, return_info=True)               # diagnostics
     >>> info.iter_count, info.residual, info.converged
+    >>> M = lambda r: r / d                                   # any SPD map r -> z
+    >>> x, info = solve(A, b, method="cg", preconditioner=M, rtol=1e-8, return_info=True)
+    >>> x.sum().backward()                                    # adjoint CG, same M
+    >>> info.adjoint_iter_count, info.adjoint_converged
     """
     # Resolve unset kwargs from the active SolverConfig scope, then fall
     # back to hard-coded defaults. Explicit user kwargs always win.
@@ -503,7 +586,7 @@ def solve(
     backend        = _pick("backend", "auto")
     preconditioner = _pick("preconditioner", None)
     atol           = _pick("atol", 1e-10)
-    rtol           = _pick("rtol", 1e-6)
+    rtol           = _pick("rtol", None)      # None: the backend's default (PyTorch: 1e-10)
     maxiter        = _pick("maxiter", 10_000)
     x0             = _pick("x0", None)
     matrix_type    = _pick("matrix_type", None)
@@ -538,7 +621,7 @@ def solve(
             b,
             method=shard_method,
             preconditioner=preconditioner,
-            atol=atol, rtol=rtol, maxiter=maxiter,
+            atol=atol, rtol=1e-6 if rtol is None else rtol, maxiter=maxiter,
             restart=restart,
             verbose=verbose,
         )
@@ -559,59 +642,69 @@ def solve(
 
     pc = preconditioner
     if pc is None:
-        pc_str = "none"
+        pc_arg = "none"
     elif isinstance(pc, str):
-        pc_str = pc
+        pc_arg = pc
     elif isinstance(pc, PreconditionerConfig):
-        pc_str = pc.kind
+        pc_arg = pc.kind
         # Non-default fields are silently ignored by today's backends;
         # they're already declared so the AMG / SSOR / block-Jacobi
         # follow-up PRs can wire them up without changing this signature.
+    elif callable(pc):
+        pc_arg = pc                     # a map r -> z (PyTorch backend, see spsolve)
     else:
         raise TypeError(
-            f"preconditioner must be str | PreconditionerConfig | None, "
+            f"preconditioner must be str | PreconditionerConfig | callable | None, "
             f"got {type(pc).__name__}"
         )
 
     # Delegate to the existing dispatcher (which handles all backends + autograd).
     from .linear_solve import spsolve
-    report = {} if return_info else None      # NPIVOTS is read only when it is reported
+    report = _Report() if return_info else None    # NPIVOTS is read only when it is reported
     x = spsolve(
         val, row, col, sh, b,
         backend=backend, method=method,
         atol=atol, maxiter=maxiter,
         matrix_type=matrix_type,
-        preconditioner=pc_str,
+        preconditioner=pc_arg,
         mixed_precision=mixed_precision,
         verbose=verbose,
         cudss_options=cudss_options,
         check_residual=check_residual,
         on_failure=on_failure,
         info=report,
+        rtol=rtol,
+        x0=x0,
     )
 
     if not return_info:
         return x
 
-    # Today's spsolve doesn't yet thread iteration counts back; we
-    # populate what we can and leave the rest as defaults. The
-    # downstream backend-signature-unification PR will fill iter_count /
-    # residual / converged from each backend's solver output.
     residual = float("nan")
     try:
         from .sparse_tensor import SparseTensor as _ST
-        r = b - (_ST(val, row, col, sh) @ x)
-        residual = float(r.norm().item())
+        with torch.no_grad():
+            r = b - (_ST(val, row, col, sh) @ x)
+            residual = float(r.norm().item())
     except Exception:
         pass
+    if "converged" in report:           # an iterative backend's loop said
+        converged = bool(report["converged"])
+    else:
+        tolerance = max(atol, (1e-6 if rtol is None else rtol) * float(b.norm().item()))
+        converged = residual == residual and residual < tolerance
     info = SolveInfo(
-        iter_count=0,
+        iter_count=int(report.get("iter_count", 0)),
         residual=residual,
-        converged=(residual == residual and residual < max(atol, rtol * float(b.norm().item()))),
+        converged=converged,
         method=report.get("method", method),
         backend=report.get("backend", backend),
         fallback=bool(report.get("fallback", False)),
         relative_residual=report.get("relative_residual", float("nan")),
         npivots=report.get("npivots"),
+        breakdown=report.get("breakdown"),
     )
+    for key in _ADJOINT_FIELDS:         # a backward pass may already have run (not usually)
+        setattr(info, key, report.get(key))
+    report.target = info                # later backward passes fill in the adjoint fields
     return x, info

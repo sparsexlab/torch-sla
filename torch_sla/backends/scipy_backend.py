@@ -72,7 +72,10 @@ def scipy_solve(
     method: str = "lu",
     atol: float = 1e-10,
     maxiter: int = 10000,
-    M: Optional[torch.Tensor] = None
+    M: Optional[torch.Tensor] = None,
+    *,
+    report: Optional[dict] = None,
+    warn: bool = True,
 ) -> torch.Tensor:
     """
     Solve sparse linear system using SciPy.
@@ -105,6 +108,15 @@ def scipy_solve(
         Maximum iterations
     M : torch.Tensor, optional
         Preconditioner
+    report : dict, optional
+        Receives, for the iterative methods, ``iter_count`` (the iterations
+        SciPy's loop took, counted by its ``callback``: inner iterations of
+        GMRES, outer ones of LGMRES; for ``[n, K]`` the largest over the
+        columns), ``converged`` (SciPy's ``info == 0`` for every column) and
+        ``residual`` (``||b - A x||_2`` of the worst column, computed only when
+        one did not converge). The direct methods leave it alone.
+    warn : bool
+        Warn when an iterative method does not converge (default).
         
     Returns
     -------
@@ -124,21 +136,36 @@ def scipy_solve(
         M_np = M.detach().cpu().numpy()
         M_scipy = spla.LinearOperator(shape, matvec=lambda x: M_np @ x)
     
-    # Helper for iterative solvers: they only accept 1D b, so loop over columns
+    # Helper for iterative solvers: they only accept 1D b, so loop over columns.
+    # The callback counts the iterations (it does not change the computation;
+    # GMRES calls it per inner iteration with callback_type="pr_norm", which
+    # unlike "legacy" keeps maxiter counting restart cycles, as without one).
     def _iterative_solve(solver_fn, A, b_np, **kwargs):
-        if b_np.ndim == 2:
-            cols = []
-            for k in range(b_np.shape[1]):
-                x_k, info = solver_fn(A, b_np[:, k], **kwargs)
-                if info != 0:
-                    warnings.warn(f"{solver_fn.__name__} did not converge for column {k} (info={info})")
-                cols.append(x_k)
-            return np.column_stack(cols)
-        else:
-            x_np, info = solver_fn(A, b_np, **kwargs)
+        if solver_fn is spla.gmres:
+            kwargs = dict(kwargs, callback_type="pr_norm")
+        columns = [b_np] if b_np.ndim == 1 else [b_np[:, k] for k in range(b_np.shape[1])]
+        xs, counts, residual = [], [], 0.0
+        converged = True
+        for k, rhs in enumerate(columns):
+            steps = [0]
+
+            def count(*_):
+                steps[0] += 1
+
+            x_k, info = solver_fn(A, rhs, callback=count, **kwargs)
             if info != 0:
-                warnings.warn(f"{solver_fn.__name__} did not converge (info={info})")
-            return x_np
+                converged = False
+                residual = max(residual, float(np.linalg.norm(rhs - A @ x_k)))
+                if warn:
+                    where = f" for column {k}" if b_np.ndim == 2 else ""
+                    warnings.warn(f"{solver_fn.__name__} did not converge{where} (info={info})")
+            xs.append(x_k)
+            counts.append(steps[0])
+        if report is not None:
+            report.update(iter_count=max(counts), converged=converged, breakdown=None)
+            if not converged:
+                report["residual"] = residual
+        return xs[0] if b_np.ndim == 1 else np.column_stack(xs)
 
     # Direct solvers (spla.spsolve natively supports 2D b)
     if method in ("lu", "superlu"):

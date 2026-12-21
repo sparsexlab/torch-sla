@@ -564,6 +564,55 @@ parameters: any combination where the cell is ✔ is supported::
     x, info = solve(A_csr, b, return_info=True)
     print(info.iter_count, info.residual, info.converged)
 
+.. _callable-preconditioner:
+
+Your own preconditioner
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Any linear map ``r -> z`` can precondition the PyTorch backend's Krylov
+methods: pass the callable as ``preconditioner`` -- an AMG cycle, an
+auxiliary-space preconditioner, sweeps of your own smoother, ... The map is
+applied without a graph, so it is not differentiated through; the gradients
+with respect to ``b`` and the values of ``A`` come from the adjoint solve as
+for any other solve, and that solve uses the same map::
+
+    d = ...                                  # what the map needs, built once
+    def M(r):                                # [n] -> [n], dtype and device of b
+        return r / d
+
+    x, info = solve(A, b, method="cg", preconditioner=M,
+                    rtol=1e-8, atol=0.0, return_info=True)
+    info.iter_count, info.converged, info.breakdown
+    loss(x).backward()                       # adjoint CG with the same M
+    info.adjoint_iter_count, info.adjoint_converged
+
+- ``"cg"`` and ``"minres"`` need a symmetric (Hermitian) positive definite
+  map; ``"bicgstab"`` and ``"gmres"`` take any nonsingular map, applied as a
+  right preconditioner (the residual they monitor is that of ``A x = b``).
+  ``backend="auto"`` means the PyTorch backend, ``method="auto"`` BiCGStab;
+  another backend or method, or ``mixed_precision=True``, raises
+  ``ValueError``.
+- The map gets one ``[n]`` vector at a time (the columns of a ``[n, K]``
+  right-hand side are solved one after another) and must return a tensor of
+  its shape, dtype and device.
+- The backward pass solves ``A^H lambda = dL/dx`` with the same method,
+  tolerances and map, its right-hand side scaled to norm 1 (so the gradients
+  do not depend on the scale of the loss). For CG and MINRES that is the
+  preconditioned adjoint system exactly (the map is self-adjoint); BiCGStab
+  and GMRES apply the map as it is, not its adjoint, which can change the
+  number of iterations but not the solution.
+- The iteration stops at ``||r||_2 < max(atol, rtol ||b||_2)``. CG with a
+  callable also stops at the first sign that the map or ``A`` is not positive
+  definite (``r^H z <= 0``, ``p^H A p <= 0``), and every method stops when a
+  step would produce a NaN or an infinity: the last iterate is returned,
+  ``info.breakdown`` says why and a warning is issued. A solve that does not
+  converge in ``maxiter`` warns as well, forward or adjoint
+  (``info.adjoint_converged``).
+
+``SolveInfo.iter_count`` and ``converged`` come from the loop of the iterative
+methods (PyTorch backend, PyAMG, SciPy's Krylov methods), and the
+``adjoint_*`` fields from the adjoint solve once a backward pass has run.
+
 ----
 
 Future backends (roadmap)

@@ -468,6 +468,46 @@ SciPy 的稀疏 LU 重新求解,结果移回原设备;SciPy 求解完成后, :cl
     x, info = solve(A_csr, b, return_info=True)
     print(info.iter_count, info.residual, info.converged)
 
+.. _callable-preconditioner-zh:
+
+自定义预处理器
+~~~~~~~~~~~~~~
+
+任何线性映射 ``r -> z`` 都可以作为 PyTorch 后端 Krylov 方法的预处理器:把这个
+callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个辅助空间预处理
+器、或你自己的光滑器的若干次扫描。该映射在无计算图的情况下应用,因此不会对它求
+导;关于 ``b`` 和 ``A`` 的值的梯度与其他求解一样来自伴随求解,而伴随求解使用同一
+个映射::
+
+    d = ...                                  # what the map needs, built once
+    def M(r):                                # [n] -> [n], dtype and device of b
+        return r / d
+
+    x, info = solve(A, b, method="cg", preconditioner=M,
+                    rtol=1e-8, atol=0.0, return_info=True)
+    info.iter_count, info.converged, info.breakdown
+    loss(x).backward()                       # adjoint CG with the same M
+    info.adjoint_iter_count, info.adjoint_converged
+
+- ``"cg"`` 和 ``"minres"`` 需要对称(Hermitian)正定的映射; ``"bicgstab"`` 和
+  ``"gmres"`` 接受任何非奇异映射,作为右预处理应用(它们监控的是 ``A x = b`` 的
+  残差)。 ``backend="auto"`` 即 PyTorch 后端, ``method="auto"`` 即 BiCGStab;
+  其他后端或方法,或 ``mixed_precision=True``,会抛出 ``ValueError``。
+- 映射每次接收一个 ``[n]`` 向量( ``[n, K]`` 右端项的各列依次求解),并且必须返回
+  形状、dtype 和设备都相同的张量。
+- 反向传播用同样的方法、容差和映射求解 ``A^H lambda = dL/dx``,其右端项被归一化
+  为单位范数(因此梯度与损失的尺度无关)。对 CG 和 MINRES,这正是预处理后的伴随
+  系统(映射是自伴的); BiCGStab 和 GMRES 原样应用映射而不是它的伴随,这可能改变
+  迭代次数,但不改变解。
+- 迭代在 ``||r||_2 < max(atol, rtol ||b||_2)`` 时停止。使用 callable 的 CG 在
+  第一次发现映射或 ``A`` 不正定( ``r^H z <= 0`` 、 ``p^H A p <= 0`` )时也会停止,
+  并且每种方法在某一步会产生 NaN 或无穷大时都会停止:返回最后一个迭代值,
+  ``info.breakdown`` 说明原因并发出警告。在 ``maxiter`` 内未收敛的求解(无论正向
+  还是伴随, ``info.adjoint_converged`` )同样会发出警告。
+
+``SolveInfo.iter_count`` 和 ``converged`` 来自迭代方法的循环(PyTorch 后端、
+PyAMG、SciPy 的 Krylov 方法);反向传播运行之后, ``adjoint_*`` 字段来自伴随求解。
+
 ----
 
 未来后端(路线图)
