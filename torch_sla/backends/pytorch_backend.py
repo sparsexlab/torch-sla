@@ -1342,13 +1342,16 @@ def pcg_solve_optimized(
       residual ``z`` is reused via ``z.copy_(preconditioner(r))``.
     - Sync-free ``alpha`` / ``beta`` as 0-d GPU tensors fed to
       ``addcmul_``/``mul_`` (avoids the ``.item()`` -> Python scalar host
-      sync per iter); one transfer to the host per iteration carries
-      ``||r||^2``, ``p^H A p`` and ``r^H z`` together.
+      sync per iter); one transfer to the host per iteration, at its start
+      (before the SpMV is queued, so that the launches of the step overlap
+      the SpMV), carries ``||r||^2``, ``r^H z`` and the ``p^H A p`` of the
+      previous step together.
 
-    Breakdown: the iteration stops, without taking the failing step (``x`` is
-    the last iterate), when the residual is not finite or when ``p^H A p`` or
-    ``r^H z`` is zero or not finite (the step would make ``x`` infinite or
-    NaN). With ``definite=True`` -- the contract of a preconditioner given as a
+    Breakdown: the iteration stops, with the last iterate, when the residual
+    is not finite or when ``r^H z`` or ``p^H A p`` is zero or not finite (the
+    step would make ``x`` infinite or NaN; a step with such a ``p^H A p`` is
+    made with ``alpha = 0``, on the device, so that it leaves ``x`` as it is).
+    With ``definite=True`` -- the contract of a preconditioner given as a
     callable: ``A`` and the map Hermitian positive definite -- it also stops
     when the real part of either is ``<= 0``. A breakdown warns (``warn``) and
     is reported as not converged.
@@ -1379,6 +1382,16 @@ def pcg_solve_optimized(
                           breakdown=breakdown, residual_norms=norms)
         return SolveResult(x, iters, residual, converged)
 
+    def bad(value):
+        return not math.isfinite(value) or value == 0.0 or (definite and value < 0.0)
+
+    def pap_breakdown(pap, step):
+        # Step ``step`` was made with alpha = 0: x and the residual norm are
+        # those of the iterate before it.
+        return finish(x, step - 1, norms[-1], False,
+                      f"p^H A p = {pap:.3e} in iteration {step}: A is not positive definite "
+                      "(or the iteration reached the round-off of A)")
+
     if b_norm == 0.0:
         # A x = 0: x = 0 for a nonsingular A, without an iteration (which would
         # divide 0 by 0 when atol = 0).
@@ -1405,8 +1418,36 @@ def pcg_solve_optimized(
     # the GPU. ``torch.neg(alpha, out=neg_alpha)`` then writes ``-alpha``
     # without allocating.
     neg_alpha = torch.empty((), dtype=dtype, device=device)
+    zero = torch.zeros((), dtype=dtype, device=device)
+    pAp = None
 
     for i in range(maxiter):
+        # Convergence is checked at the START of every iteration (PR #6 on
+        # dev): CG converges in at most n steps, so small / well-conditioned
+        # systems reach r -> 0 before a periodic check would fire, and then
+        # rz_old and pAp collapse to 0 and alpha = 0/0 = NaN. The single
+        # transfer per iteration (~10-30 us) is dwarfed by the SpMV cost; it
+        # carries r^H z and the p^H A p of the previous step as well.
+        # ``.real`` keeps them real for complex r.
+        scalars = [torch.vdot(r, r).real, rz_old.real]
+        if pAp is not None:
+            scalars.append(pAp.real)
+        values = torch.stack(scalars).tolist()
+        residual_sq, rz = values[0], values[1]
+        if pAp is not None and bad(values[2]):
+            return pap_breakdown(values[2], i)
+        residual = math.sqrt(residual_sq)               # nan / inf stay so
+        norms.append(residual)
+        if not math.isfinite(residual_sq):
+            return finish(x, i, residual, False, "the residual is not finite")
+        if residual_sq < tol_sq or residual_sq == 0.0:
+            return finish(x, i, residual, True)
+        if bad(rz):
+            where = "of the initial residual" if i == 0 else f"after iteration {i}"
+            return finish(x, i, residual, False,
+                          f"r^H z = {rz:.3e} {where}: the preconditioner is not "
+                          "positive definite")
+
         # Matrix-vector product (allocates Ap; PyTorch sparse mv has no out=).
         Ap = A.matvec(p)
 
@@ -1414,32 +1455,12 @@ def pcg_solve_optimized(
         # as dot for real). Required for the complex CG/Wirtinger adjoint.
         pAp = torch.vdot(p, Ap)
 
-        # Convergence is checked at the START of every iteration (PR #6 on
-        # dev): CG converges in at most n steps, so small / well-conditioned
-        # systems reach r -> 0 before a periodic check would fire, and then
-        # rz_old and pAp collapse to 0 and alpha = 0/0 = NaN. The single
-        # transfer per iteration (~10-30 us) is dwarfed by the SpMV cost; it
-        # carries the two scalars of the step as well, so that a step that
-        # would fail is not taken. ``.real`` keeps them real for complex r.
-        residual_sq, pap, rz = torch.stack(
-            [torch.vdot(r, r).real, pAp.real, rz_old.real]).tolist()
-        residual = math.sqrt(residual_sq)               # nan / inf stay so
-        norms.append(residual)
-        if not math.isfinite(residual_sq):
-            return finish(x, i, residual, False, "the residual is not finite")
-        if residual_sq < tol_sq or residual_sq == 0.0:
-            return finish(x, i, residual, True)
-        if not math.isfinite(rz) or rz == 0.0 or (definite and rz < 0.0):
-            where = "of the initial residual" if i == 0 else f"after iteration {i}"
-            return finish(x, i, residual, False,
-                          f"r^H z = {rz:.3e} {where}: the preconditioner is not "
-                          "positive definite")
-        if not math.isfinite(pap) or pap == 0.0 or (definite and pap < 0.0):
-            return finish(x, i, residual, False,
-                          f"p^H A p = {pap:.3e} in iteration {i + 1}: A is not positive "
-                          "definite (or the iteration reached the round-off of A)")
-
-        alpha = rz_old / pAp  # 0-d tensor, stays on GPU
+        # alpha = 0 where p^H A p would make the step infinite or NaN (it is
+        # checked on the host at the start of the next iteration), without a
+        # sync; otherwise exactly rz_old / pAp. 0-d tensors, stay on the GPU.
+        alpha = torch.nan_to_num(rz_old / pAp, nan=0.0, posinf=0.0, neginf=0.0)
+        if definite:
+            alpha = torch.where(pAp.real > 0, alpha, zero)
         torch.neg(alpha, out=neg_alpha)
 
         # In-place updates with NO host sync: addcmul_ computes
@@ -1459,8 +1480,14 @@ def pcg_solve_optimized(
         p.mul_(beta).add_(z)
         rz_old = rz_new
 
-    # Final residual
-    residual = torch.norm(r).item()
+    # Final residual (and the p^H A p of the last step)
+    if pAp is not None:
+        residual_sq, pap = torch.stack([torch.vdot(r, r).real, pAp.real]).tolist()
+        if bad(pap):
+            return pap_breakdown(pap, maxiter)
+        residual = math.sqrt(residual_sq)
+    else:
+        residual = torch.norm(r).item()
     norms.append(residual)
     if residual < tol_sq ** 0.5:
         return finish(x, maxiter, residual, True)
