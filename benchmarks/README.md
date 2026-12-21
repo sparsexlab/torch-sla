@@ -8,7 +8,7 @@ Benchmarks are organized by domain:
 
 - `scaling/`     — op/device scaling curves (`benchmark_all_ops_scaling.py`, `benchmark_scaling_curves.py`, `benchmark_op_scaling.py`, `benchmark_single_gpu_scaling.py`, `benchmark_multi_gpu_scaling.py`, `plot_device_compare.py`)
 - `distributed/` — multi-GPU / distributed (`benchmark_distributed.py`, `benchmark_distributed_4gpu.py`, `benchmark_distributed_perf.py`, `benchmark_distributed_scaling.py`)
-- `solvers/`     — sparse solvers (`benchmark_solvers.py`, `benchmark_large_scale.py`, `benchmark_complex_solve.py`, `benchmark_suitesparse.py`, `benchmark_pyamg_cycle.py`)
+- `solvers/`     — sparse solvers (`benchmark_solvers.py`, `benchmark_large_scale.py`, `benchmark_complex_solve.py`, `benchmark_suitesparse.py`, `benchmark_pyamg_cycle.py`, `benchmark_amg_preconditioner.py`)
 - `ops/`         — individual ops (`benchmark_mm.py`, `benchmark_determinant.py`, `benchmark_adjoint_vs_naive.py`, `benchmark_inverse_coefficient.py`)
 - `results/`     — shared generated output dir (gitignored)
 - `dev/`         — experimental / in-progress benchmarks
