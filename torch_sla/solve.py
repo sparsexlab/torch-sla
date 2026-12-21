@@ -132,6 +132,10 @@ class SolveInfo:
         (a residual that is not finite, a step that would divide by zero,
         ``r^H z <= 0`` or ``p^H A p <= 0`` with a callable preconditioner, ...),
         ``None`` otherwise.
+    residual_norms : list of float or None
+        ``||r_0||_2, ..., ||r_k||_2`` (``k = iter_count``), the recursively
+        updated residuals of the PyTorch backend's CG with one right-hand side;
+        ``None`` for other solves.
     adjoint_iter_count, adjoint_converged, adjoint_breakdown : int, bool, str or None
         The same for the adjoint solve of the backward pass (the iterative
         methods of the PyTorch backend, PyAMG and SciPy; the breakdown for the
@@ -163,6 +167,7 @@ class SolveInfo:
     relative_residual: float = float("nan")
     npivots: Optional[int] = None
     breakdown: Optional[str] = None
+    residual_norms: Optional[list] = None
     adjoint_iter_count: Optional[int] = None
     adjoint_converged: Optional[bool] = None
     adjoint_breakdown: Optional[str] = None
@@ -293,6 +298,7 @@ class SolverConfig:
     cudss_options: Optional["CudssOptions"] = None     # noqa: F821 (str ref)
     check_residual: Optional[float] = None
     on_failure: Optional[str] = None
+    adjoint_rtol: Optional[float] = None
     # Private state powering the chainable preset builders attached by
     # ``torch_sla.presets`` (``SolverConfig.spd().gpu().direct()`` etc).
     # ``compare=False`` keeps them out of __eq__ and ``repr=False`` keeps
@@ -464,6 +470,7 @@ def solve(
     cudss_options: Any = _UNSET,
     check_residual: Any = _UNSET,
     on_failure: Any = _UNSET,
+    adjoint_rtol: Any = _UNSET,
 ) -> Union[Tensor, Tuple[Tensor, SolveInfo]]:
     """Solve ``A x = b`` with autograd support; the user-facing entry point.
 
@@ -514,6 +521,13 @@ def solve(
         use ``rtol`` (``converged`` of a direct solve is
         ``residual < max(atol, rtol * ||b||_2)`` with ``rtol = 1e-6`` unless
         given); a distributed solve uses ``rtol = 1e-6`` unless given.
+    adjoint_rtol : float, optional
+        Relative tolerance of the PyTorch backend's adjoint solve instead of
+        ``max(atol, rtol)``: it stops at ``||r||_2 < adjoint_rtol *
+        ||dL/dx||_2``, whatever ``atol`` (whose units are those of ``b``).
+        For example ``adjoint_rtol=rtol`` gives the gradients the relative
+        accuracy of a forward solve that stops on ``rtol``, also when an
+        ``atol > rtol`` serves the forward solve. Other backends ignore it.
     maxiter : int
         Max iterations for iterative methods.
     x0 : torch.Tensor, optional
@@ -577,7 +591,7 @@ def solve(
         "return_info": return_info, "verbose": verbose,
         "restart": restart,
         "cudss_options": cudss_options, "check_residual": check_residual,
-        "on_failure": on_failure,
+        "on_failure": on_failure, "adjoint_rtol": adjoint_rtol,
     }
     cudss_options  = _pick("cudss_options", None)
     check_residual = _pick("check_residual", None)
@@ -594,6 +608,7 @@ def solve(
     return_info    = _pick("return_info", False)
     verbose        = _pick("verbose", False)
     restart        = _pick("restart", 30)
+    adjoint_rtol   = _pick("adjoint_rtol", None)
 
     # The accuracy controls are checked before any coercion or dispatch.
     from .accuracy import check_arguments
@@ -675,6 +690,7 @@ def solve(
         info=report,
         rtol=rtol,
         x0=x0,
+        adjoint_rtol=adjoint_rtol,
     )
 
     if not return_info:
@@ -703,6 +719,7 @@ def solve(
         relative_residual=report.get("relative_residual", float("nan")),
         npivots=report.get("npivots"),
         breakdown=report.get("breakdown"),
+        residual_norms=report.get("residual_norms"),
     )
     for key in _ADJOINT_FIELDS:         # a backward pass may already have run (not usually)
         setattr(info, key, report.get(key))

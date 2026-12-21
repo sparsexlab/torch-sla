@@ -39,6 +39,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `adjoint_converged`, `adjoint_breakdown`, filled in by the backward pass. The
   `info` dict of `spsolve` gets the same keys.
 - `spsolve` takes `rtol` and `x0` (the PyTorch backend's iterative methods).
+- `adjoint_rtol` in `solve`, `spsolve` and `SolverConfig`: the relative
+  tolerance of the PyTorch backend's adjoint solve, instead of
+  `max(atol, rtol)` relative to `||dL/dx||` (the default, unchanged). The
+  absolute `atol` of the forward solve has the units of `b`; with
+  `||b|| = 1e8`, `atol = 1e-4` and `rtol = 1e-12` the default stopped the
+  adjoint CG after 19 iterations and the gradients were 8e-5 off, with
+  `adjoint_rtol=1e-12` after 39 and 3e-13.
+- `SolveInfo.residual_norms`: the residual norms of the iterations of the
+  PyTorch backend's CG (one right-hand side).
 
 ### Changed
 

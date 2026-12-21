@@ -395,14 +395,16 @@ class SparseLinearSolvePyTorch(Function):
     of ``A^H``, which changes the rate of convergence but not the solution).
     ``x0`` is the initial guess of the forward solve. ``report``, a dict or
     ``None``, receives the forward loop's ``iter_count``, ``converged``,
-    ``residual`` and ``breakdown``, and, when a backward pass runs, the adjoint
-    solve's as ``adjoint_iter_count``, ``adjoint_converged`` and
-    ``adjoint_breakdown``. An adjoint solve that does not converge warns.
+    ``residual`` and ``breakdown`` (CG: ``residual_norms`` too), and, when a
+    backward pass runs, the adjoint solve's as ``adjoint_iter_count``,
+    ``adjoint_converged`` and ``adjoint_breakdown``. An adjoint solve that does
+    not converge warns. The adjoint solve stops at ``max(atol, rtol)``
+    relative to ``||dL/dx||``, or at ``adjoint_rtol`` when it is given.
     """
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b, method, atol, rtol, maxiter, preconditioner,
-                mixed_precision, x0=None, report=None):
+                mixed_precision, x0=None, report=None, adjoint_rtol=None):
         loop = {} if report is not None else None
         u = pytorch_solve(val, row, col, shape, b, method=method, atol=atol, rtol=rtol,
                           maxiter=maxiter, x0=x0, preconditioner=preconditioner,
@@ -421,6 +423,7 @@ class SparseLinearSolvePyTorch(Function):
         ctx.preconditioner = preconditioner
         ctx.mixed_precision = mixed_precision
         ctx.report = report
+        ctx.adjoint_rtol = adjoint_rtol
         return u
 
     @staticmethod
@@ -438,6 +441,13 @@ class SparseLinearSolvePyTorch(Function):
         # .conj is a no-op for real, correct Wirtinger gradient for complex.
         # The loop does not warn: a solve that does not converge is reported
         # below, as the adjoint solve it is.
+        # Its right-hand side has norm 1 (_adjoint_solve): it stops at
+        # max(atol, rtol), or at adjoint_rtol when that is given.
+        if ctx.adjoint_rtol is not None:
+            atol, rtol = 0.0, ctx.adjoint_rtol
+            limits = f"adjoint_rtol {rtol:.1e}, maxiter {maxiter}"
+        else:
+            limits = f"atol {atol:.1e}, rtol {rtol:.1e}, maxiter {maxiter}"
         adjoint = {}
         gradb = _adjoint_solve(
             lambda rhs: pytorch_solve(torch.conj_physical(val), col, row,
@@ -447,14 +457,14 @@ class SparseLinearSolvePyTorch(Function):
                                       mixed_precision=mixed_precision,
                                       report=adjoint, warn=False),
             gradu)
-        _report_adjoint(ctx.report, adjoint, method,
-                        f"atol {atol:.1e}, rtol {rtol:.1e}, maxiter {maxiter}")
+        _report_adjoint(ctx.report, adjoint, method, limits)
         if gradb.dtype != val.dtype:
             gradb = gradb.to(val.dtype)
         gradval = -gradb[row] * torch.conj_physical(u[col])
         if gradval.dim() == 2:
             gradval = gradval.sum(-1)
-        return gradval, None, None, None, gradb, None, None, None, None, None, None, None, None
+        return (gradval, None, None, None, gradb, None, None, None, None, None, None, None, None,
+                None)
 
 
 def _report_adjoint(report, adjoint, what, limits):
@@ -550,6 +560,7 @@ def spsolve(
     info: Optional[dict] = None,
     rtol: Optional[float] = None,
     x0: Optional[torch.Tensor] = None,
+    adjoint_rtol: Optional[float] = None,
 ) -> torch.Tensor:
     """
     Solve the Sparse Linear Equation Ax = b with gradient support.
@@ -656,7 +667,9 @@ def spsolve(
         (the final ``||r||_2`` of the iteration) and ``breakdown`` (``None``, or
         why the iteration stopped early: a residual that is not finite, a step
         that would divide by zero, ``r^H z <= 0`` / ``p^H A p <= 0`` with a
-        callable preconditioner, ...; LSQR / LSMR report ``iter_count`` only).
+        callable preconditioner, ...; LSQR / LSMR report ``iter_count`` only);
+        CG with one right-hand side adds ``residual_norms``, the list
+        ``||r_0||_2, ..., ||r_k||_2`` of its (recursively updated) residuals.
         PyAMG and SciPy's iterative methods add ``iter_count`` and
         ``converged`` (and ``breakdown=None``). When a backward pass runs, its
         adjoint solve adds
@@ -675,6 +688,11 @@ def spsolve(
         Initial guess of the PyTorch backend's iterative methods, of the shape
         of ``b`` (default zero). Other backends ignore it. The solution does
         not depend on it (no gradient flows to it).
+    adjoint_rtol : float, optional
+        Relative tolerance of the adjoint solve of the PyTorch backend: it then
+        stops at ``||r||_2 < adjoint_rtol * ||dL/dx||_2``, whatever ``atol``
+        (whose units are those of ``b``, not of ``dL/dx``). Default ``None``:
+        ``max(atol, rtol)``, as above. Other backends ignore it.
 
     Returns
     -------
@@ -744,6 +762,13 @@ def spsolve(
                 f"x0 must be a tensor of the shape of b {tuple(b.shape)}, got "
                 f"{tuple(x0.shape) if isinstance(x0, torch.Tensor) else type(x0).__name__}")
         x0 = x0.detach().to(dtype=b.dtype, device=b.device)
+    if adjoint_rtol is not None:
+        try:
+            adjoint_rtol = float(adjoint_rtol)
+        except (TypeError, ValueError):
+            adjoint_rtol = float("nan")
+        if not (adjoint_rtol >= 0.0 and adjoint_rtol != float("inf")):
+            raise ValueError("adjoint_rtol must be None or a finite number >= 0")
 
     user_preconditioner = is_callable_preconditioner(preconditioner)
     if user_preconditioner and backend == "auto":
@@ -887,7 +912,8 @@ def spsolve(
         if rtol is None:
             rtol = 1e-10  # Relative tolerance (stricter for better accuracy)
         x = SparseLinearSolvePyTorch.apply(val, row, col, shape, b, method, atol, float(rtol),
-                                           maxiter, preconditioner, mixed_precision, x0, info)
+                                           maxiter, preconditioner, mixed_precision, x0, info,
+                                           adjoint_rtol)
 
     # ========================================================================
     # AmgX backend (Linux + Windows + NVIDIA CUDA only)

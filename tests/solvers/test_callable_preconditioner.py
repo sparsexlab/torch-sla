@@ -148,11 +148,12 @@ def _sgs_numpy(A):
     return apply
 
 
-def reference_pcg(A, b, apply_m, atol, rtol, maxiter=10_000, x0=None):
+def reference_pcg(A, b, apply_m, atol, rtol, maxiter=10_000, x0=None, history=False):
     """Textbook preconditioned conjugate gradients (Hestenes & Stiefel 1952;
     Saad, Algorithm 9.1) in numpy, stopping at the first iterate with
     ``||b - A x||_2 < max(atol, rtol ||b||_2)`` (residual updated recursively),
-    which is the rule of the PyTorch backend. Returns ``(x, steps)``."""
+    which is the rule of the PyTorch backend. Returns ``(x, steps)``, and the
+    residual norms with ``history=True``."""
     tol = max(atol, rtol * np.linalg.norm(b))
     x = np.zeros_like(b) if x0 is None else x0.copy()
     r = b - A @ x
@@ -175,7 +176,7 @@ def reference_pcg(A, b, apply_m, atol, rtol, maxiter=10_000, x0=None):
     # The comparison of iteration counts is only meaningful when the stopping
     # residual is not within round-off of the tolerance.
     assert abs(norms[steps] / tol - 1.0) > 1e-6 and (steps == 0 or norms[steps - 1] > tol * 1.000001)
-    return x, steps
+    return (x, steps, norms) if history else (x, steps)
 
 
 def _loss(x, w):
@@ -216,6 +217,45 @@ def test_iteration_counts_equal_reference_pcg(rtol):
     assert sgs.calls == steps + 1
     assert np.linalg.norm(b.numpy() - A @ x.numpy()) < rtol * np.linalg.norm(b.numpy())
     np.testing.assert_allclose(x.numpy(), x_ref, rtol=0, atol=1e-6 * np.abs(x_ref).max())
+
+
+def test_residual_history():
+    A = _diffusion()
+    b = _rhs(A.shape[0])
+    _, info = solve(SparseTensor(*_torch_coo(A)), b, method="cg",
+                    preconditioner=SymmetricGaussSeidel(A), atol=0.0, rtol=1e-10,
+                    return_info=True)
+    _, steps, norms = reference_pcg(A, b.numpy(), _sgs_numpy(A), atol=0.0, rtol=1e-10,
+                                    history=True)
+    assert len(info.residual_norms) == info.iter_count + 1 == steps + 1
+    assert info.residual_norms[0] == pytest.approx(float(b.norm()), rel=1e-14)
+    assert info.residual_norms[-1] < 1e-10 * float(b.norm())
+    np.testing.assert_allclose(info.residual_norms, norms, rtol=1e-6)
+
+
+def test_adjoint_rtol():
+    """A forward solve that stops on ``atol`` (here ``atol > rtol``) leaves the
+    adjoint solve at ``max(atol, rtol)`` relative to ``||dL/dx||``, unless
+    ``adjoint_rtol`` says otherwise."""
+    A = _diffusion()
+    coo = _torch_coo(A)
+    n = A.shape[0]
+    b, w = 1e8 * _rhs(n), _rhs(n, seed=2)               # rtol ||b|| > atol: an accurate x
+    loss = lambda x: (w * x).sum()                                 # noqa: E731
+    _, _, gb_lu, gval_lu = _gradients(coo, b, loss, backend="scipy", method="lu")
+    pcg = dict(method="cg", preconditioner=SymmetricGaussSeidel(A), rtol=1e-12, atol=1e-4)
+    x, info, gb, gval = _gradients(coo, b, loss, **pcg)
+    assert info.converged and info.adjoint_converged
+    assert 1e-9 < _rel(gb, gb_lu) < 1e-3                # the adjoint stopped at 1e-4
+    x, info_tight, gb, gval = _gradients(coo, b, loss, adjoint_rtol=1e-12, **pcg)
+    assert info_tight.adjoint_converged
+    assert info_tight.adjoint_iter_count > info.adjoint_iter_count
+    assert _rel(gb, gb_lu) < 1e-9 and _rel(gval, gval_lu) < 1e-9
+    with SolverConfig(adjoint_rtol=1e-12):
+        _, info_scoped, _, _ = _gradients(coo, b, loss, **pcg)
+    assert info_scoped.adjoint_iter_count == info_tight.adjoint_iter_count
+    with pytest.raises(ValueError, match="adjoint_rtol"):
+        solve(SparseTensor(*coo), b, adjoint_rtol=-1.0, **pcg)
 
 
 def test_adjoint_iteration_count_equals_reference_pcg():

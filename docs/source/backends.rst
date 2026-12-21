@@ -597,10 +597,13 @@ for any other solve, and that solve uses the same map::
   its shape, dtype and device.
 - The backward pass solves ``A^H lambda = dL/dx`` with the same method,
   tolerances and map, its right-hand side scaled to norm 1 (so the gradients
-  do not depend on the scale of the loss). For CG and MINRES that is the
-  preconditioned adjoint system exactly (the map is self-adjoint); BiCGStab
-  and GMRES apply the map as it is, not its adjoint, which can change the
-  number of iterations but not the solution.
+  do not depend on the scale of the loss): it stops at ``max(atol, rtol)``
+  relative to ``||dL/dx||``, or at ``adjoint_rtol`` when that is given (for a
+  forward solve that stops on an ``atol`` larger than ``rtol``,
+  ``adjoint_rtol=rtol`` keeps the gradients as accurate as ``x``). For CG and
+  MINRES that is the preconditioned adjoint system exactly (the map is
+  self-adjoint); BiCGStab and GMRES apply the map as it is, not its adjoint,
+  which can change the number of iterations but not the solution.
 - The iteration stops at ``||r||_2 < max(atol, rtol ||b||_2)``. CG with a
   callable also stops at the first sign that the map or ``A`` is not positive
   definite (``r^H z <= 0``, ``p^H A p <= 0``), and every method stops when a
@@ -611,7 +614,9 @@ for any other solve, and that solve uses the same map::
 
 ``SolveInfo.iter_count`` and ``converged`` come from the loop of the iterative
 methods (PyTorch backend, PyAMG, SciPy's Krylov methods), and the
-``adjoint_*`` fields from the adjoint solve once a backward pass has run.
+``adjoint_*`` fields from the adjoint solve once a backward pass has run. CG
+with one right-hand side also keeps the residual norms of its iterations in
+``info.residual_norms``.
 
 ----
 

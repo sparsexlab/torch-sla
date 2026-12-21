@@ -1354,9 +1354,11 @@ def pcg_solve_optimized(
     is reported as not converged.
 
     ``report``, a dict or ``None``, receives ``iter_count`` (steps taken),
-    ``converged``, ``residual`` (the final ``||r||_2``) and ``breakdown`` (why
-    the iteration stopped early, or ``None``). ``check_interval`` is not used
-    (the residual is checked at every iteration).
+    ``converged``, ``residual`` (the final ``||r||_2``), ``breakdown`` (why
+    the iteration stopped early, or ``None``) and ``residual_norms`` (the
+    list ``||r_0||_2, ..., ||r_k||_2`` of the recursively updated residual,
+    ``k = iter_count``). ``check_interval`` is not used (the residual is
+    checked at every iteration).
     """
     device = A.device
     dtype = A.dtype
@@ -1367,18 +1369,20 @@ def pcg_solve_optimized(
 
     b_norm = torch.norm(b).item()                       # one .item() at start
     tol_sq = (max(atol, rtol * b_norm)) ** 2
+    norms = []                                          # ||r_0||, ||r_1||, ...
 
     def finish(x, iters, residual, converged, breakdown=None):
         if breakdown is not None and warn:
             warnings.warn(f"PCG broke down after {iters} iterations: {breakdown}")
         if report is not None:
             report.update(iter_count=iters, converged=converged, residual=residual,
-                          breakdown=breakdown)
+                          breakdown=breakdown, residual_norms=norms)
         return SolveResult(x, iters, residual, converged)
 
     if b_norm == 0.0:
         # A x = 0: x = 0 for a nonsingular A, without an iteration (which would
         # divide 0 by 0 when atol = 0).
+        norms.append(0.0)
         return finish(torch.zeros(n, dtype=dtype, device=device), 0, 0.0, True)
 
     # Initial residual
@@ -1419,17 +1423,19 @@ def pcg_solve_optimized(
         # would fail is not taken. ``.real`` keeps them real for complex r.
         residual_sq, pap, rz = torch.stack(
             [torch.vdot(r, r).real, pAp.real, rz_old.real]).tolist()
+        residual = math.sqrt(residual_sq)               # nan / inf stay so
+        norms.append(residual)
         if not math.isfinite(residual_sq):
-            return finish(x, i, residual_sq, False, "the residual is not finite")
+            return finish(x, i, residual, False, "the residual is not finite")
         if residual_sq < tol_sq or residual_sq == 0.0:
-            return finish(x, i, math.sqrt(residual_sq), True)
+            return finish(x, i, residual, True)
         if not math.isfinite(rz) or rz == 0.0 or (definite and rz < 0.0):
             where = "of the initial residual" if i == 0 else f"after iteration {i}"
-            return finish(x, i, math.sqrt(residual_sq), False,
+            return finish(x, i, residual, False,
                           f"r^H z = {rz:.3e} {where}: the preconditioner is not "
                           "positive definite")
         if not math.isfinite(pap) or pap == 0.0 or (definite and pap < 0.0):
-            return finish(x, i, math.sqrt(residual_sq), False,
+            return finish(x, i, residual, False,
                           f"p^H A p = {pap:.3e} in iteration {i + 1}: A is not positive "
                           "definite (or the iteration reached the round-off of A)")
 
@@ -1455,6 +1461,7 @@ def pcg_solve_optimized(
 
     # Final residual
     residual = torch.norm(r).item()
+    norms.append(residual)
     if residual < tol_sq ** 0.5:
         return finish(x, maxiter, residual, True)
     if not math.isfinite(residual):

@@ -496,9 +496,11 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
 - 映射每次接收一个 ``[n]`` 向量( ``[n, K]`` 右端项的各列依次求解),并且必须返回
   形状、dtype 和设备都相同的张量。
 - 反向传播用同样的方法、容差和映射求解 ``A^H lambda = dL/dx``,其右端项被归一化
-  为单位范数(因此梯度与损失的尺度无关)。对 CG 和 MINRES,这正是预处理后的伴随
-  系统(映射是自伴的); BiCGStab 和 GMRES 原样应用映射而不是它的伴随,这可能改变
-  迭代次数,但不改变解。
+  为单位范数(因此梯度与损失的尺度无关):它在相对 ``||dL/dx||`` 达到
+  ``max(atol, rtol)`` 时停止,给定 ``adjoint_rtol`` 时则在 ``adjoint_rtol`` 处停止
+  (当正向求解由大于 ``rtol`` 的 ``atol`` 决定停止时, ``adjoint_rtol=rtol`` 使梯度与
+  ``x`` 同样精确)。对 CG 和 MINRES,这正是预处理后的伴随系统(映射是自伴的);
+  BiCGStab 和 GMRES 原样应用映射而不是它的伴随,这可能改变迭代次数,但不改变解。
 - 迭代在 ``||r||_2 < max(atol, rtol ||b||_2)`` 时停止。使用 callable 的 CG 在
   第一次发现映射或 ``A`` 不正定( ``r^H z <= 0`` 、 ``p^H A p <= 0`` )时也会停止,
   并且每种方法在某一步会产生 NaN 或无穷大时都会停止:返回最后一个迭代值,
@@ -507,6 +509,7 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
 
 ``SolveInfo.iter_count`` 和 ``converged`` 来自迭代方法的循环(PyTorch 后端、
 PyAMG、SciPy 的 Krylov 方法);反向传播运行之后, ``adjoint_*`` 字段来自伴随求解。
+单个右端项的 CG 还在 ``info.residual_norms`` 中保存各次迭代的残差范数。
 
 ----
 
