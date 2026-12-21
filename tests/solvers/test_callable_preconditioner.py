@@ -544,7 +544,23 @@ def test_nan_in_matrix_reports_instead_of_nan_solution():
     x, info, _ = _solve_report(SparseTensor(*_torch_coo(A)), b, backend="pytorch", method="cg",
                                preconditioner="jacobi")
     assert not info.converged and info.breakdown is not None
+    assert "p^H A p = nan in iteration 1" in info.breakdown
     assert torch.isfinite(x).all()
+
+
+def test_breakdown_that_leaves_the_residual_as_it_was():
+    """p^H A p overflows (to inf) while r^H z does not: alpha = 0, so that the
+    step leaves r -- and ||r|| -- as they were. With a named preconditioner,
+    whose scalars are read only when ||r||^2 is not finite or repeats, the
+    breakdown is found all the same, and x is the iterate before the step."""
+    A = SparseTensor(torch.tensor([1e10, 1e10], dtype=torch.float64), torch.tensor([0, 1]),
+                     torch.tensor([0, 1]), (2, 2))
+    b = torch.tensor([1e150, 3e149], dtype=torch.float64)
+    x, info, _ = _solve_report(A, b, backend="pytorch", method="cg", preconditioner="none")
+    assert not info.converged and info.iter_count == 0
+    assert "p^H A p = inf in iteration 1" in info.breakdown
+    assert torch.equal(x, torch.zeros_like(b))
+    assert info.residual_norms == [float(b.norm())]
 
 
 @pytest.mark.parametrize("method", ["cg", "minres", "bicgstab", "gmres"])
