@@ -5,6 +5,40 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Exact cache verification and invalidation across `SparseTensor`,
+  `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`**:
+  - `SparseTensor.is_symmetric`, `is_hermitian`, and the default O(nnz)
+    `"gershgorin"` mode of `is_positive_definite` no longer cache stale
+    per-instance verdicts across in-place value edits or differing tolerance /
+    method arguments (zero extra memory on `SparseTensor`, zero clone overhead
+    on fresh `SparseTensor` solves; passing `matrix_type=` or a named `method=`
+    still skips inspection entirely). The O(N^3) dense `"cholesky"` and
+    `"eigenvalue"` modes of `is_positive_definite` remain cached per method,
+    confirmed on every hit via exact `torch.equal` against detached contiguous
+    clones (`24 B/nnz` for `float64` + `int64`, allocated only when those dense
+    modes are called).
+  - Pattern caches (`structural._PAIRING_CACHE`, `SparseFactorization._same_pattern`,
+    and `CUDSS_CACHE`) now confirm `(row, col)` element-wise via `torch.equal`
+    against stored index clones on every lookup instead of accepting on object
+    identity / `_version` alone, detecting edits through `.data` and shared
+    NumPy buffers (`SparseFactorization` and `CUDSS_CACHE` reuse their existing
+    index copies with zero extra memory; `_PAIRING_CACHE` keeps index clones
+    under an updated `512 MiB` default byte budget and frees them with the
+    index tensors via weakref).
+  - `SolverCache.get_or_build` now checks each non-inference tensor's
+    `_version` individually after `build()`, closing an ABA-edit gap when
+    normal and inference tensors are mixed in one matrix key.
+  - `torch_sla.distributed.invalidate_precond_cache(D)` (now also re-exported
+    from `torch_sla.distributed`) now clears **every** per-instance cache on
+    `DSparseTensor`: local CSR / transposed-CSR matvec caches
+    (`_local_csr_cache`, `_local_csrT_cache`), scratch / halo buffers,
+    preconditioner caches (`_owned_block_cache`, `_amg_hierarchy_cache`,
+    `_amgx_solver_cache`), collective global-view caches (`_full_tensor_cache`,
+    `_global_nnz_cache`), and any cached dense positive-definiteness verdict on
+    `D._local_tensor`.
+
 ## [0.5.0] - 2026-12-22
 
 Minor release adding reusable algebraic multigrid preconditioners
@@ -363,77 +397,6 @@ returning NaN), non-convergence warnings for PyAMG forward solves and PyTorch
 
 ### Fixed
 
-<<<<<<< HEAD
-- **Exact cache verification and invalidation across `SparseTensor`,
-  `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`**:
-  - `SparseTensor.is_symmetric`, `is_hermitian`, and the default O(nnz)
-    `"gershgorin"` mode of `is_positive_definite` no longer cache stale
-    per-instance verdicts across in-place value edits or differing tolerance /
-    method arguments (zero extra memory on `SparseTensor`, zero clone overhead
-    on fresh `SparseTensor` solves; passing `matrix_type=` or a named `method=`
-    still skips inspection entirely). The O(N^3) dense `"cholesky"` and
-    `"eigenvalue"` modes of `is_positive_definite` remain cached per method,
-    confirmed on every hit via exact `torch.equal` against detached contiguous
-    clones (`24 B/nnz` for `float64` + `int64`, allocated only when those dense
-    modes are called).
-  - Pattern caches (`structural._PAIRING_CACHE`, `SparseFactorization._same_pattern`,
-    and `CUDSS_CACHE`) now confirm `(row, col)` element-wise via `torch.equal`
-    against stored index clones on every lookup instead of accepting on object
-    identity / `_version` alone, detecting edits through `.data` and shared
-    NumPy buffers (`SparseFactorization` and `CUDSS_CACHE` reuse their existing
-    index copies with zero extra memory; `_PAIRING_CACHE` keeps index clones
-    under an updated `512 MiB` default byte budget and frees them with the
-    index tensors via weakref).
-  - `SolverCache.get_or_build` now checks each non-inference tensor's
-    `_version` individually after `build()`, closing an ABA-edit gap when
-    normal and inference tensors are mixed in one matrix key.
-  - `torch_sla.distributed.invalidate_precond_cache(D)` (now also re-exported
-    from `torch_sla.distributed`) now clears **every** per-instance cache on
-    `DSparseTensor`: local CSR / transposed-CSR matvec caches
-    (`_local_csr_cache`, `_local_csrT_cache`), scratch / halo buffers,
-    preconditioner caches (`_owned_block_cache`, `_amg_hierarchy_cache`,
-    `_amgx_solver_cache`), collective global-view caches (`_full_tensor_cache`,
-    `_global_nnz_cache`), and any cached dense positive-definiteness verdict on
-    `D._local_tensor`.
-- **Exact matrix matching in `SOLVER_CACHE` (PyAMG and AmgX setup cache)**.
-  `solver_cache.make_key` previously fingerprinted a matrix from 5 sampled
-  indices and 4 sampled real values plus `|val.real|.sum()`, so two matrices
-  sharing the same sparsity pattern and sampled entries (for instance swapped
-  interior diagonals, complex matrices differing only in imaginary parts,
-  sign-flipped off-diagonal entries, or in-place edits preserving the sum of
-  magnitudes) collided on the same cache key and silently reused the stale
-  hierarchy/solver and matrix. `SOLVER_CACHE` is now thread-safe (`RLock`) and
-  reuses an entry only when shape, entry count, value/index dtypes, devices,
-  sparsity pattern, and **all** values match exactly: every cache hit confirms
-  `val`, `row`, and `col` element-wise via `torch.equal` against private
-  detached contiguous copies taken before `build()` (never retaining autograd
-  graphs, evicted with the existing LRU `max_size=8`), detecting ordinary
-  in-place edits, `.data` writes/reassignments, and shared NumPy buffer edits
-  alike (weak references only prioritise candidate order within a bucket). On
-  CPU at `1e6` non-zeros (Apple Silicon, PyTorch 2.16), a same-object cache
-  hit takes `541 us` vs `588 us` on `main` in `float64` and `520 us` vs
-  `295 us` in `float32`, while on CUDA it replaces 15 host reads with at most
-  3. With collisions eliminated, the extra true-residual COO matvec workaround
-  in `_pyamg_columns` (which also risked false-negative `converged=False` in
-  float32 near 1e-7) has been removed.
-- **The PyAMG V-cycle is a fixed symmetric positive definite preconditioner**
-  (`solve(..., method="cg", preconditioner="amg")`, `backend="pyamg"`,
-  `pyamg_preconditioner`, `PyAMGHierarchy`). Its point Jacobi smoother of
-  weight 2/3 diverges where `2/3 lambda_max(D^{-1} A_l) > 2`, as on the
-  stiffness matrices of high-order elements: the cycle was indefinite there
-  (eigenvalues of `B A` down to -4.3 for Q4 elements in 3-D and -19 for Q6 in
-  2-D) and CG with it stalled (Q4 in 3-D, 59 k unknowns: not converged in 2000
-  iterations; now 216). And it solved the coarsest level by
-  `torch.linalg.lstsq` in every cycle, whose result varies between calls with
-  Intel MKL: two applications of the cycle to the same vector differed, and
-  identical solves returned different solutions. The coarsest level is now
-  inverted once at setup (from its Cholesky factor; for a singular coarsest
-  matrix, such as that of pure Neumann conditions, the pseudo-inverse from its
-  eigendecomposition; above 4096 rows SciPy's SuperLU), so the cycle is a fixed
-  linear map (bitwise repeatable on the CPU; on CUDA up to the round-off of the
-  sparse products), and the smoother is l1-Jacobi (see Changed).
-=======
->>>>>>> origin/main
 - **A singular coarsest level no longer makes the PyAMG V-cycle indefinite.**
   Under pure Neumann conditions with a coefficient jump the Galerkin products
   cancel large entries, and the zero eigenvalue of the coarsest matrix comes
