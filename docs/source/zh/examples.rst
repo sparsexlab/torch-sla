@@ -1240,7 +1240,7 @@ SVD（奇异值分解）
 
 **与特征值的关系：**
 
-- :math:`\sigma_i^2` 是 :math:`A^T A`（或 :math:`A A^T`）的特征值
+- :math:`\sigma_i^2` 是 :math:`A^T A`\ （或 :math:`A A^T`）的特征值
 - :math:`v_i` 是 :math:`A^T A` 的特征向量
 - :math:`u_i` 是 :math:`A A^T` 的特征向量
 

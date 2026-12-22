@@ -26,7 +26,7 @@ torch-sla 为 PyTorch 提供稀疏线性代数：它为稀疏的 ``A`` 求解 :m
      - ``solve``、``eigsh``、``svd`` 和 ``det`` 的反向传播使用伴随法，向
        autograd 图添加 O(1) 个节点，而不是每次迭代一个。
    * - **批处理**
-     - 形状为 ``[..., M, N, ...]`` 的批量稀疏张量，以及用于*不同*稀疏模式
+     - 形状为 ``[..., M, N, ...]`` 的批量稀疏张量，以及用于\ *不同*\ 稀疏模式
        集合的 :class:`~torch_sla.SparseTensorList`。
    * - **属性检测**
      - 对称性和正定性检查为自动求解器选择（``matrix_type="auto"``）提供依据。
@@ -587,7 +587,7 @@ CUDA 用法
    * - :meth:`D @ x <torch_sla.DSparseTensor.__matmul__>`
      - ✓
      - ✓
-     - 分布式矩阵向量乘，伴随 :math:`A^{\top}g`（``VertexShard`` halo 交换）
+     - 分布式矩阵向量乘，伴随 :math:`A^{\top}g`\ （``VertexShard`` halo 交换）
    * - :meth:`D.solve(b) <torch_sla.DSparseTensor.solve>`
      - ✓
      - ✓
