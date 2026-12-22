@@ -151,7 +151,7 @@ def _det_via_components(self, **opts) -> torch.Tensor:
         sub_opts["detect_components"] = False
         d = _det_dispatch(sub, **sub_opts)
         log_abs = log_abs + d.abs().log()
-        sign = sign * d.sign()
+        sign = sign * (d.sgn() if d.is_complex() else d.sign())
     return sign * log_abs.exp()
 
 

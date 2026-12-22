@@ -909,11 +909,14 @@ def select_preconditioner(A: CachedSparseMatrix, method: str = 'cg') -> str:
         return 'amg'
 
 
-def _amg_object(A: CachedSparseMatrix, config=None) -> Callable[[Tensor], Tensor]:
+def _amg_object(A: CachedSparseMatrix, config=None, *,
+                default_method: Optional[str] = None) -> Callable[[Tensor], Tensor]:
     """The :class:`~torch_sla.AMGPreconditioner` (PyAMG backend) of ``A``, with
     the AMG options of a :class:`~torch_sla.PreconditionerConfig` if given."""
     from ..multigrid import AMGPreconditioner
     options = config.amg_options() if config is not None else {}
+    if default_method is not None and config is None:
+        options["method"] = default_method
     return AMGPreconditioner((A.val, A.row, A.col, A.shape), backend="pyamg", **options)
 
 
@@ -967,7 +970,8 @@ def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
         config, name = name, name.kind
 
     # Automatic selection
-    if name == 'auto':
+    auto_selected = (name == 'auto')
+    if auto_selected:
         name = select_preconditioner(A, method=method)
     
     if name == 'jacobi':
@@ -993,7 +997,8 @@ def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
         except ImportError:
             available = False
         if available:
-            precond = _amg_object(A, config)
+            default_method = "smoothed_aggregation" if (auto_selected and A.dtype.is_complex) else None
+            precond = _amg_object(A, config, default_method=default_method)
         else:
             if config is not None and config.amg_options() != type(config)(kind="amg").amg_options():
                 warnings.warn("PyAMG is not installed: the two-level AMG fallback ignores the "
@@ -2672,6 +2677,25 @@ def pytorch_solve(
 
     if method == 'cg':
         if b.dim() == 2:
+            if val.is_complex() or b.is_complex():
+                # Complex 2-D RHS: column-loop 1-D PCG so every 1-D
+                # preconditioner spelling (ic0, ssor, ilu, asm, amg, ...) works
+                # and Hermitian inner products are exact; real stays on
+                # batched_pcg_solve unchanged.
+                reports = [{} for _ in range(b.shape[1])]
+                cols = [
+                    pcg_solve_fused(
+                        val, row, col, shape, b[:, k],
+                        x0=None if x0 is None else x0[:, k],
+                        atol=atol, rtol=rtol, maxiter=maxiter,
+                        preconditioner=preconditioner,
+                        report=reports[k], warn=warn,
+                    ).x
+                    for k in range(b.shape[1])
+                ]
+                if report is not None:
+                    report.update(_merge_column_reports(reports))
+                return torch.stack(cols, dim=1)
             # Multiple RHS: use batched PCG solver with SpMM
             A_mat = CachedSparseMatrix(val, row, col, shape)
             M = get_preconditioner(A_mat, preconditioner)
@@ -2832,7 +2856,7 @@ def batched_pcg_solve(
     # Preconditioned residual
     Z = preconditioner(R)
     P = Z.clone()
-    RZ_old = (R * Z).sum(dim=0)  # (batch_size,) dot products
+    RZ_old = (R.conj() * Z).sum(dim=0) if dtype.is_complex else (R * Z).sum(dim=0)  # (batch_size,) dot products
     
     # Convergence tracking
     B_norms = torch.norm(B, dim=0)  # (batch_size,)
@@ -2852,10 +2876,10 @@ def batched_pcg_solve(
         AP = sparse_matvec(P)
         
         # Compute alpha for each column: alpha_j = RZ_old_j / (P_j' @ AP_j)
-        PAP = (P * AP).sum(dim=0)  # (batch_size,)
+        PAP = (P.conj() * AP).sum(dim=0) if dtype.is_complex else (P * AP).sum(dim=0)  # (batch_size,)
         
         # Avoid division by zero
-        PAP = torch.where(PAP > 0, PAP, torch.ones_like(PAP))
+        PAP = torch.where(PAP.real > 0 if dtype.is_complex else PAP > 0, PAP, torch.ones_like(PAP))
         alpha = RZ_old / PAP  # (batch_size,)
         
         # Update X and R (vectorized)
@@ -2864,7 +2888,7 @@ def batched_pcg_solve(
         
         # Check convergence periodically
         if (i + 1) % check_interval == 0:
-            residual_sq = (R * R).sum(dim=0)  # (batch_size,)
+            residual_sq = (R.conj() * R).sum(dim=0).real if dtype.is_complex else (R * R).sum(dim=0)  # (batch_size,)
             newly_converged = (residual_sq < tols_sq) & active_mask
             
             if newly_converged.any():
@@ -2877,7 +2901,7 @@ def batched_pcg_solve(
         
         # Preconditioned residual
         Z = preconditioner(R)
-        RZ_new = (R * Z).sum(dim=0)  # (batch_size,)
+        RZ_new = (R.conj() * Z).sum(dim=0) if dtype.is_complex else (R * Z).sum(dim=0)  # (batch_size,)
         
         # Compute beta
         beta = RZ_new / (RZ_old + 1e-30)  # (batch_size,)

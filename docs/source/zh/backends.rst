@@ -95,6 +95,19 @@ dtype、问题规模以及已安装的可选依赖来选择。
 
 .. note::
 
+   **复数矩阵注意事项：**
+
+   - ``backend="scipy", method="minres"`` 处理复数输入需要 SciPy ``>= 1.18``，
+     旧版 SciPy 会抛出 ``TypeError``；请改用 ``backend="pytorch", method="minres"``
+     或 ``method="gmres"`` / ``"lu"``。
+   - ``backend="pyamg"`` 与 ``preconditioner="amg"`` / ``"pyamg"`` 通过
+     ``method="smoothed_aggregation"`` 支持复数矩阵；PyAMG 的 Ruge-Stuben
+     粗化仅支持实数，遇到复数输入会抛出 ``TypeError``。当
+     ``preconditioner="auto"`` 为大规模病态复数矩阵选择 AMG 时，会自动启用
+     smoothed aggregation。
+
+.. note::
+
    **全部七个后端均经过正确性验证。** 每个后端都对照参考解做了校验,相对残差
    ‖Ax − b‖ / ‖b‖ 达到或接近机器精度。两条 GPU 直接法路径稳稳落在该范围内 ——
    在验证矩阵上实测 ``strumpack`` ≈ ``3e-13``、``amgx`` ≈ ``5.6e-13``。

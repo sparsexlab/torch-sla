@@ -454,38 +454,191 @@ def test_single_process_complex_solvers_and_preconditioners_sweep():
             )
             tol_m = 1e-8 if m != "bicgstab" else 1e-4
             torch.testing.assert_close(xd[0], xref_nn, rtol=tol_m, atol=tol_m)
+        for m in ("cg", "minres"):
+            if m == "minres" and _scipy_ver < (1, 18):
+                continue
+            xd_h = spsolve_batch_different_layout(
+                [(v_hpd, r, c, (n, n))], [b6], method=m, atol=1e-11,
+            )
+            torch.testing.assert_close(xd_h[0], xref_hpd, rtol=1e-8, atol=1e-8)
 
-    # 4. Batched same-layout solvers (cg, minres, gmres, bicgstab) on complex
-    for m in ("cg", "minres", "gmres", "bicgstab"):
+        # SparseTensor.solve_batch and SparseTensorList.solve
+        from torch_sla import SparseTensorList
+
+        xb_st = A_hpd_st.solve_batch(
+            v_hpd.unsqueeze(0), b6.unsqueeze(0),
+            backend="pytorch", method="cg", atol=1e-11,
+        )
+        torch.testing.assert_close(xb_st[0], xref_hpd, rtol=1e-8, atol=1e-8)
+        stl = SparseTensorList([SparseTensor(v_hpd, r, c, (n, n))])
+        x_stl = stl.solve([b6], backend="scipy", method="lu")
+        torch.testing.assert_close(x_stl[0], xref_hpd, rtol=1e-8, atol=1e-8)
+
+    # 4. Batched same-layout solvers (cg, minres, gmres, bicgstab, lsqr, lsmr) on complex
+    for m in ("cg", "minres", "gmres", "bicgstab", "lsqr", "lsmr"):
         xb = spsolve_batch_same_layout(
             v_hpd.unsqueeze(0), r, c, (n, n), b6.unsqueeze(0), method=m, atol=1e-11,
         )
         tol_m = 1e-7 if m != "bicgstab" else 1e-5
         torch.testing.assert_close(xb[0], xref_hpd, rtol=tol_m, atol=tol_m, msg=f"batch/HPD/{m}")
-    for m in ("gmres", "bicgstab"):
+    for m in ("gmres", "bicgstab", "lsqr", "lsmr"):
         xb_nn = spsolve_batch_same_layout(
             st_nn.values.unsqueeze(0), st_nn.row_indices, st_nn.col_indices, (6, 6),
             b6.unsqueeze(0), method=m, atol=1e-11,
         )
         torch.testing.assert_close(xb_nn[0], xref_nn, rtol=1e-8, atol=1e-8, msg=f"batch/NonNormal/{m}")
-        xb2 = spsolve_batch_same_layout(
-            st2.values.unsqueeze(0), st2.row_indices, st2.col_indices, (2, 2),
-            b2_g.unsqueeze(0), method=m, atol=1e-11,
-        )
-        torch.testing.assert_close(xb2[0], torch.linalg.solve(A2, b2_g), rtol=1e-10, atol=1e-10)
+        if m in ("gmres", "bicgstab"):
+            xb2 = spsolve_batch_same_layout(
+                st2.values.unsqueeze(0), st2.row_indices, st2.col_indices, (2, 2),
+                b2_g.unsqueeze(0), method=m, atol=1e-11,
+            )
+            torch.testing.assert_close(xb2[0], torch.linalg.solve(A2, b2_g), rtol=1e-10, atol=1e-10)
 
     # 5. PyAMG: smoothed_aggregation works on complex; Ruge-Stuben cleanly refuses
     if is_pyamg_available():
         x_sa = spsolve(v_hpd, r, c, (n, n), b6, backend="pyamg", method="smoothed_aggregation", atol=1e-10)
         torch.testing.assert_close(x_sa, xref_hpd, rtol=1e-7, atol=1e-7)
+        for bad_m in ("amg", "ruge_stuben"):
+            with pytest.raises(TypeError, match="Ruge-Stuben"):
+                spsolve(v_hpd, r, c, (n, n), b6, backend="pyamg", method=bad_m)
+        A_hpd_st_amg = SparseTensor(v_hpd, r, c, (n, n))
+        M_sa = amg(A_hpd_st_amg, method="smoothed_aggregation")
+        assert torch.isfinite(M_sa(b6)).all()
         with pytest.raises(TypeError, match="Ruge-Stuben"):
-            spsolve(v_hpd, r, c, (n, n), b6, backend="pyamg", method="ruge_stuben")
+            amg(A_hpd_st_amg, method="ruge_stuben")
         for pre in ("amg", "pyamg"):
             with pytest.raises(TypeError, match="Ruge-Stuben"):
                 spsolve(
                     v_hpd, r, c, (n, n), b6, backend="pytorch", method="cg",
                     preconditioner=pre,
                 )
+
+
+def test_pytorch_cg_2d_rhs_complex_all_preconditioners_and_gradcheck():
+    """``backend='pytorch', method='cg'`` with a 2-D complex RHS ``[n, K]``
+    works for every preconditioner spelling the 1-D case supports, direct
+    ``batched_pcg_solve`` works on complex HPD, and ``gradcheck`` passes."""
+    from torch_sla import PreconditionerConfig
+    from torch_sla.backends.pytorch_backend import (
+        CachedSparseMatrix,
+        batched_pcg_solve,
+    )
+
+    n = 6
+    i, o = torch.arange(n), torch.arange(n - 1)
+    r = torch.cat([i, o, o + 1])
+    c = torch.cat([i, o + 1, o])
+    u = torch.full((n - 1,), -0.4 + 0.7j, dtype=torch.complex128)
+    v_hpd = torch.cat([torch.full((n,), 4.0 + 0j, dtype=torch.complex128), u, u.conj()])
+    A_dense = _to_dense(v_hpd, r, c, (n, n))
+    B = torch.tensor(
+        [
+            [1.0 + 2.0j, -0.3 + 0.8j, 0.5 - 1.1j],
+            [-0.5 + 1.0j, 1.4 - 0.6j, -0.9 + 0.2j],
+            [2.0 - 0.3j, 0.2 + 1.5j, 1.1 + 0.4j],
+            [0.7 + 0.9j, -1.2 - 0.4j, 0.3 - 0.8j],
+            [-1.2 - 0.4j, 0.9 + 0.7j, -0.6 + 1.3j],
+            [0.3 + 1.5j, -0.5 - 1.0j, 1.7 + 0.1j],
+        ],
+        dtype=torch.complex128,
+    )
+    X_ref = torch.linalg.solve(A_dense, B)
+
+    preconds = [
+        "none", "auto", "jacobi", "ssor", "block_jacobi",
+        "polynomial", "ic0", "asm", lambda vec: 0.5 * vec,
+    ]
+    if is_scipy_available():
+        preconds.extend(["ilu", "ilu0"])
+    if is_pyamg_available():
+        preconds.append(PreconditionerConfig(kind="amg", amg_coarsening="smoothed_aggregation"))
+        preconds.append(amg(SparseTensor(v_hpd, r, c, (n, n)), method="smoothed_aggregation"))
+
+    for pre in preconds:
+        X = spsolve(
+            v_hpd, r, c, (n, n), B, backend="pytorch", method="cg",
+            preconditioner=pre, atol=1e-11, rtol=1e-11, maxiter=500,
+        )
+        torch.testing.assert_close(X, X_ref, rtol=1e-8, atol=1e-8, msg=f"cg/2d/{pre}")
+
+    # Direct batched_pcg_solve on complex HPD (covers Hermitian dots & real norm comparisons)
+    res_b = batched_pcg_solve(
+        CachedSparseMatrix(v_hpd, r, c, (n, n)), B, atol=1e-11, rtol=1e-11, maxiter=200,
+    )
+    assert bool(res_b.converged.all())
+    torch.testing.assert_close(res_b.X, X_ref, rtol=1e-8, atol=1e-8)
+
+    # Complex gradcheck for 2-D RHS pytorch CG (on HPD manifold via real params)
+    p = torch.tensor([4.0, -0.4, 0.7], dtype=torch.float64, requires_grad=True)
+    B_req = B[:, :2].clone().requires_grad_(True)
+
+    def _fn(pp, BB):
+        off = torch.complex(pp[1].expand(n - 1), pp[2].expand(n - 1))
+        vv = torch.cat([torch.complex(pp[0].expand(n), torch.zeros(n, dtype=torch.float64)), off, off.conj()])
+        return spsolve(
+            vv, r, c, (n, n), BB, backend="pytorch", method="cg",
+            preconditioner="jacobi", atol=1e-12, rtol=1e-12, maxiter=500,
+        )
+
+    assert gradcheck(_fn, (p, B_req), eps=1e-6, atol=1e-4, rtol=1e-3)
+
+
+def test_preconditioner_auto_large_ill_conditioned_complex():
+    """``preconditioner='auto'`` on a large (n >= 1000) ill-conditioned complex
+    matrix exercises ``estimate_condition_number`` on complex input and uses
+    smoothed aggregation instead of refusing with Ruge-Stuben ``TypeError``."""
+    from torch_sla.backends.pytorch_backend import (
+        CachedSparseMatrix,
+        select_preconditioner,
+    )
+
+    n = 1050
+    idx = torch.arange(n)
+    off = torch.arange(n - 1)
+    r = torch.cat([idx, off, off + 1])
+    c = torch.cat([idx, off + 1, off])
+    diag = torch.full((n,), 2.0001 + 0j, dtype=torch.complex128)
+    diag[0] = 1e6 + 0j
+    u = torch.full((n - 1,), -0.9999 + 0.01j, dtype=torch.complex128)
+    v = torch.cat([diag, u, u.conj()])
+    b = torch.complex(
+        torch.linspace(0.5, 1.5, n, dtype=torch.float64),
+        torch.linspace(-1.0, 0.8, n, dtype=torch.float64),
+    )
+
+    A_cached = CachedSparseMatrix(v, r, c, (n, n))
+    assert select_preconditioner(A_cached, method="cg") == "amg"
+
+    x = spsolve(
+        v, r, c, (n, n), b, backend="pytorch", method="cg",
+        preconditioner="auto", atol=1e-9, rtol=1e-9, maxiter=1000,
+    )
+    A_st = SparseTensor(v, r, c, (n, n))
+    rel_res = float(((A_st @ x) - b).norm().item() / b.norm().item())
+    assert rel_res < 1e-7, f"large ill-conditioned complex auto CG rel_res={rel_res:.3e}"
+
+
+def test_det_components_complex_disconnected():
+    """``DetConfig(method='components')`` computes exact complex determinant on
+    disconnected complex matrices via ``torch.sgn`` and passes ``gradcheck``."""
+    from torch_sla.det import DetConfig
+
+    B1 = torch.tensor([[2.0 + 1.0j, 0.5 - 0.7j], [-0.3 + 0.9j, 3.0 - 0.5j]], dtype=torch.complex128)
+    B2 = torch.tensor([[1.5 - 1.2j, -0.4 + 0.6j], [0.8 + 0.2j, 2.5 + 0.4j]], dtype=torch.complex128)
+    A_dense = torch.block_diag(B1, B2)
+    st = SparseTensor.from_dense(A_dense)
+
+    with DetConfig(method="components"):
+        d = st.det()
+    torch.testing.assert_close(d, torch.linalg.det(A_dense), rtol=1e-11, atol=1e-11)
+
+    v = st.values.clone().requires_grad_(True)
+
+    def _det_comp(vv):
+        with DetConfig(method="components"):
+            return SparseTensor(vv, st.row_indices, st.col_indices, (4, 4)).det()
+
+    assert gradcheck(_det_comp, (v,), eps=1e-6, atol=1e-4, rtol=1e-3)
 
 
 def test_nonlinear_solve_complex_gradcheck():

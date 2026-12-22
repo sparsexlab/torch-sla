@@ -96,6 +96,20 @@ The current backend lineup and what each supports:
 
 .. note::
 
+   **Complex-matrix caveats:**
+
+   - ``backend="scipy", method="minres"`` requires SciPy ``>= 1.18`` for
+     complex inputs and raises ``TypeError`` on older SciPy releases; use
+     ``backend="pytorch", method="minres"`` or ``method="gmres"`` / ``"lu"``
+     instead.
+   - ``backend="pyamg"`` and ``preconditioner="amg"`` / ``"pyamg"`` support
+     complex matrices through ``method="smoothed_aggregation"``; PyAMG's
+     Ruge-Stuben coarsening is real-only and raises ``TypeError`` on complex
+     inputs. ``preconditioner="auto"`` automatically selects smoothed
+     aggregation when choosing AMG for a large ill-conditioned complex matrix.
+
+.. note::
+
    **All seven backends are verified correct.** Each is checked against a
    reference solution with the relative residual ‖Ax − b‖ / ‖b‖ at or near
    machine precision. The two direct GPU paths land well inside that

@@ -342,18 +342,21 @@ def _complex_entry_points_worker(rank: int, world: int):
     y_mv_ref = (A_hpd.to_dense() @ b6)[owned6]
     out["errors"]["shard_matvec"] = float((y_mv - y_mv_ref).abs().max().item())
 
-    # CG with supported preconditioners
+    # CG / PCG with supported preconditioners (including neumann alias)
     for pre_name, pre_arg in [
         ("none", "none"),
         ("block_jacobi", "block_jacobi"),
         ("polynomial", "polynomial"),
+        ("neumann", "neumann"),
         ("callable", lambda r: 0.5 * r),
     ]:
         x = D_hpd.solve(b6[owned6], method="cg", preconditioner=pre_arg, atol=1e-12, rtol=1e-12, maxiter=300)
         out["errors"][f"cg_{pre_name}"] = float((x - x_hpd_ref).abs().max().item())
+    x_pcg = D_hpd.solve(b6[owned6], method="pcg", preconditioner="block_jacobi", atol=1e-12, rtol=1e-12, maxiter=300)
+    out["errors"]["pcg_block_jacobi"] = float((x_pcg - x_hpd_ref).abs().max().item())
 
     # Refused preconditioners on complex must raise TypeError naming the precond
-    for pre_bad in ("jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx"):
+    for pre_bad in ("jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx", "torch_amgx"):
         try:
             D_hpd.solve(b6[owned6], method="cg", preconditioner=pre_bad)
             out["refusals"][f"pre_{pre_bad}"] = "UNEXPECTED_PASS"
@@ -367,13 +370,30 @@ def _complex_entry_points_worker(rank: int, world: int):
     except TypeError as exc:
         out["refusals"]["method_minres"] = str(exc)
 
-    # Gather fallbacks on complex
+    # Gather fallbacks and distributed utilities on complex
     out["errors"]["det"] = float((D_hpd.det() - A_hpd.det()).abs().item())
     _, S_d, _ = D_hpd.svd(k=2)
     out["svd_S_dtype"] = str(S_d.dtype)
     out["cond_dtype"] = str(D_hpd.condition_number().dtype)
     out["norm_err"] = float((D_hpd.norm() - A_hpd.to_dense().norm()).abs().item())
     out["is_herm"] = bool(D_hpd.is_hermitian())
+    out["errors"]["lu_solve"] = float((D_hpd.lu().solve(b6) - torch.linalg.solve(A_hpd.to_dense(), b6)).abs().max().item())
+    out["errors"]["T_matvec"] = float(((D_hpd.T() @ D_hpd.scatter(b6)).to_local() - (A_hpd.to_dense().T @ b6)[owned6]).abs().max().item())
+    out["errors"]["H_matvec"] = float(((D_hpd.H() @ D_hpd.scatter(b6)).to_local() - (A_hpd.to_dense().mH @ b6)[owned6]).abs().max().item())
+    _, n_comp = D_hpd.connected_components()
+    out["n_comp"] = int(n_comp)
+
+    # BatchShard solve_batch on complex HPD
+    A_bat = SparseTensor(torch.stack([val_hpd, 1.5 * val_hpd]), row6, col6, (2, 6, 6))
+    B_bat = torch.stack([b6, b6 * (0.5 - 0.5j)])
+    D_bat = DSparseTensor.partition_batch(A_bat, mesh=None, axis=0)
+    X_bat = D_bat.solve_batch(B_bat, method="cg", atol=1e-11, maxiter=300)
+    X_bat_ref = torch.stack([
+        torch.linalg.solve(A_hpd.to_dense(), B_bat[0]),
+        torch.linalg.solve(1.5 * A_hpd.to_dense(), B_bat[1]),
+    ])
+    b_start, b_end = D_bat._spec.placement.start, D_bat._spec.placement.end
+    out["errors"]["batch_shard_cg"] = float((X_bat - X_bat_ref[b_start:b_end]).abs().max().item())
 
     # 2. 4x4 block-diagonal [[1j, 1], [1, 1j]] with b=[1, 0, 0, 0]:
     #    beta=1 exact, H[0,0]=1j, H[1,0]=1 -> real Givens gives sqrt(i^2 + 1^2) = 0
@@ -500,6 +520,20 @@ def _complex_entry_points_worker(rank: int, world: int):
     out["errors"]["nl_fwd"] = float((u_nl - u_ref[owned_nh]).abs().max().item())
     out["errors"]["nl_adjoint"] = float((lam_nl - lam_ref).abs().max().item())
 
+    # Distributed nonlinear_solve with line_search='bisection' on complex HPD
+    # (exercises Hermitian directional derivative .real in newton_shard)
+    u_bis, lam_bis = D_hpd.nonlinear_solve(
+        lambda u_o, D_: D_._shard_matvec(u_o) - b6[owned6],
+        torch.zeros_like(b6[owned6]),
+        jac_diag_fn=lambda u_o, D_: torch.zeros_like(u_o),
+        adjoint_dLdu=dLdu_global[owned6],
+        line_search="bisection",
+        tol=1e-12, atol=1e-12, max_iter=10,
+    )
+    lam_hpd_ref = torch.linalg.solve(A_hpd.to_dense().mH, dLdu_global)[owned6]
+    out["errors"]["nl_bisection_u"] = float((u_bis - x_hpd_ref).abs().max().item())
+    out["errors"]["nl_bisection_lam"] = float((lam_bis - lam_hpd_ref).abs().max().item())
+
     return out
 
 
@@ -518,11 +552,12 @@ def test_dsparse_complex_entry_points_and_refusals_2procs():
         assert r["cond_dtype"] == "torch.float64"
         assert r["norm_err"] < 1e-12
         assert r["is_herm"] is True
+        assert r["n_comp"] == 1
         for k, msg in r["refusals"].items():
             assert msg != "UNEXPECTED_PASS", f"rank {r['rank']} {k} should have raised TypeError"
             assert "real" in msg.lower(), f"rank {r['rank']} {k}: unclear message {msg!r}"
         assert "minres" in r["refusals"]["method_minres"].lower()
-        for pre_bad in ("jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx"):
+        for pre_bad in ("jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx", "torch_amgx"):
             assert pre_bad in r["refusals"][f"pre_{pre_bad}"].lower()
 
 

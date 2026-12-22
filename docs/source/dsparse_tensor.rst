@@ -82,6 +82,18 @@ change:
 Every distributed result is *rank-invariant*: the same global solution,
 eigenvalue or component labelling regardless of world size or partition method.
 
+.. note::
+
+   **Complex inputs on** ``DSparseTensor``: ``D @ x``, ``D.solve`` with
+   ``cg`` / ``pcg``, ``bicgstab``, ``gmres``, ``fgmres``, ``lsqr``, ``lsmr``
+   (using ``none``, ``block_jacobi``, ``polynomial``, ``neumann``, or callable
+   preconditioners), ``D.nonlinear_solve`` (including ``adjoint_dLdu``),
+   ``D.logdet``, ``D.eigsh``, and gather fallbacks support complex tensors.
+   ``method="minres"`` and the real-only preconditioners ``jacobi``,
+   ``jacobi_l1``, ``ssor``, ``amg``, ``pyamg``, ``amgx``, and ``torch_amgx``
+   refuse complex inputs at entry with a ``TypeError`` naming supported
+   alternatives.
+
 .. code-block:: python
 
    b = D.scatter(global_b)

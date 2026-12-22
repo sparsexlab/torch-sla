@@ -92,21 +92,33 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
       `jac_fn=None` (exact for both holomorphic and non-holomorphic residuals)
       and materialises lazy conjugate/negative views before `view_as_real`.
     - Distributed complex Krylov and nonlinear solvers (`torch_sla.distributed`,
-      since 0.4.0): `gmres`/`fgmres`/`gmres_shard_op` now use unitary complex
-      Givens rotations (fixing 70.7% error on `[[1j, 1], [1, 1j]]` blocks);
+      since 0.3.1 for `gmres_shard`/`bicgstab_shard` and 0.3.2 for
+      `gmres_shard_op`/`newton_shard`/`lsqr_shard`/`lsmr_shard`):
+      `gmres`/`fgmres`/`gmres_shard_op` now use unitary complex Givens
+      rotations (fixing 70.7% error on `[[1j, 1], [1, 1j]]` blocks);
       `shard_rmatvec` and `newton_adjoint_shard` now apply the conjugate
       transpose `A^H` and conjugated diagonal shift `d.conj()` (fixing
       4.8%–41% errors in distributed `lsqr`, `lsmr`, and
       `nonlinear_solve(adjoint_dLdu=...)`); `bicgstab_shard` clones `v` before
       matvec buffer reuse on complex inputs; and `DSparseTensor.solve` cleanly
       refuses unsupported complex `method="minres"` and real-only
-      preconditioners (`jacobi`, `jacobi_l1`, `ssor`, `amg`, `pyamg`, `amgx`)
-      at entry with `TypeError`.
-    - Single-process `ic0` preconditioner (`pytorch_backend.py`, since 0.3.2):
+      preconditioners (`jacobi`, `jacobi_l1`, `ssor`, `amg`, `pyamg`, `amgx`,
+      `torch_amgx`) at entry with `TypeError`.
+    - Single-process `ic0` preconditioner (`pytorch_backend.py`, since 0.1.0):
       now conjugates `L` to form `L L^H` on complex inputs (previously formed
       unconjugated `L L^T`, causing 87%–97% errors in complex `cg` and
-      `minres`), and `estimate_condition_number` takes `.real` on complex
-      Rayleigh quotients.
+      `minres`), `estimate_condition_number` takes `.real` on complex Rayleigh
+      quotients, and `preconditioner="auto"` selects `smoothed_aggregation`
+      instead of real-only Ruge-Stüben when choosing AMG for large
+      ill-conditioned complex matrices.
+    - `backend="pytorch", method="cg"` with 2-D complex RHS (`batched_pcg_solve`,
+      since 0.1.0): previously crashed with `"gt_cpu" not implemented for
+      'ComplexDouble'` and used unconjugated inner products; now supports
+      complex 2-D RHS across all 1-D preconditioners and uses Hermitian inner
+      products in `batched_pcg_solve`.
+    - `DetConfig(method="components")` on disconnected complex matrices
+      (`torch_sla/det.py`, since 0.3.1): uses `torch.sgn` instead of real-only
+      `torch.sign`.
     - `scipy` backend `method="minres"` on complex inputs: cleanly refuses
       with `TypeError` on SciPy `< 1.18` (whose `scipy.sparse.linalg.minres`
       only supported real symmetric matrices).

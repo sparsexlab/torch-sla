@@ -203,8 +203,14 @@ def scipy_solve(
 
     elif method == "minres":
         if np.iscomplexobj(A) or np.iscomplexobj(b_np):
+            import re as _re
             import scipy as _scipy
-            _ver = tuple(int(p) for p in _scipy.__version__.split(".")[:2] if p.isdigit())
+            _parts = []
+            for _seg in _scipy.__version__.split(".")[:2]:
+                _m = _re.match(r"\d+", _seg)
+                if _m is not None:
+                    _parts.append(int(_m.group(0)))
+            _ver = tuple(_parts)
             if _ver < (1, 18):
                 raise TypeError(
                     f"scipy backend method='minres' requires SciPy >= 1.18 for "
