@@ -248,9 +248,9 @@ def spsolve_batch_same_layout(
     method : str
         Solver method (same options as spsolve)
     atol : float
-        Absolute tolerance forwarded to :func:`~torch_sla.spsolve` (which
-        dispatches with ``backend="auto"``, selecting SciPy on CPU where
-        Krylov methods use SciPy's own relative tolerance defaults).
+        Absolute tolerance for iterative solvers (default ``1e-10``).
+        Combined with ``rtol`` as documented below; ignored by direct methods
+        (``strumpack``, ``cudss_*``).
     maxiter : int
         Maximum iterations for iterative solvers
     cudss_options : CudssOptions, optional

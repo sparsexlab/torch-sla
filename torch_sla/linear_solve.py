@@ -587,7 +587,7 @@ class SparseLinearSolveStrumpack(Function):
     then assembles ``grad_val[k] = -grad_b[row[k]] * u[col[k]]``.
 
     Real precision only (``torch-strumpack`` only instantiates real
-    ``double``); complex inputs raise ``ValueError``. This is torch-sla's
+    ``double``); complex inputs raise ``TypeError``. This is torch-sla's
     portable direct path on AMD ROCm where cuDSS (NVIDIA-only) is unavailable.
     """
 

@@ -120,7 +120,7 @@ The STRUMPACK backend
 solver**. Unlike cuDSS (which is NVIDIA CUDA only), STRUMPACK runs on
 **CPU, CUDA, and AMD ROCm** from the same API, supports real matrices
 (``torch-strumpack`` instantiates real double precision only; complex inputs
-raise ``ValueError``), and offers a multifrontal LU factorization. It is fully differentiable: gradients flow through the
+raise ``TypeError``), and offers a multifrontal LU factorization. It is fully differentiable: gradients flow through the
 adjoint (A\ :sup:`T`) solve, so it drops into autograd pipelines like the
 other backends.
 

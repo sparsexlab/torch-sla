@@ -19,18 +19,21 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **Behaviour change — `SparseTensor.logdet(method="cholesky")` now returns a
-  real scalar for complex Hermitian positive definite inputs** (`float32` for
-  `complex64`, `float64` for `complex128`, matching `method="lu"` and
-  `torch.linalg.slogdet`). Previously `method="cholesky"` returned a complex
-  tensor (`complex64` / `complex128`). Direct `logdet` (`method="lu"` and
-  `method="cholesky"`) remains detached (no autograd gradient), which is now
-  stated explicitly in docstrings and documentation (EN and zh).
+- **Behaviour change — `SparseTensor.logdet(method="cholesky")`, and
+  `method="auto"` when it selects Cholesky, now return a real scalar for
+  complex Hermitian positive definite inputs** (`float32` for `complex64`,
+  `float64` for `complex128`, matching `method="lu"` and
+  `torch.linalg.slogdet`). Previously `method="cholesky"` (and `method="auto"`
+  on complex HPD matrices with `n < 256` when `scikit-sparse` is installed)
+  returned a complex tensor (`complex64` / `complex128`). Direct `logdet`
+  (`method="lu"` and `method="cholesky"`) remains detached (no autograd
+  gradient), which is now stated explicitly in docstrings and documentation (EN
+  and zh).
 - **Behaviour change — STRUMPACK backend now refuses complex inputs with
-  `ValueError` and avoids double factorization in batched backward.** The
+  `TypeError` and avoids double factorization in batched backward.** The
   `torch-strumpack` extension instantiates real `double` precision only
   (`StrumpackSparseSolver<double, int>`) and casts inputs to `float64` (silently
-  discarding imaginary parts). `torch-sla` now raises `ValueError` for complex
+  discarding imaginary parts). `torch-sla` now raises `TypeError` for complex
   matrix values or right-hand sides on `backend="strumpack"` / `method="strumpack"`
   and direct `strumpack_backend` helpers, and updates docstrings and EN/zh
   documentation. In `BatchSparseLinearSolveSameLayout.backward`, the STRUMPACK

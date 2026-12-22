@@ -65,7 +65,16 @@ def strumpack_stand_in(monkeypatch):
             values.detach().cpu().to(torch.float64).numpy(),
         )
 
+    def _require_c_contig(arr, name):
+        # Match nanobind's nb::c_contig requirement in src/strumpack_ext.cpp:22-23.
+        if not arr.flags.c_contiguous:
+            raise TypeError(f"{name} must be C-contiguous (matching nanobind nb::c_contig)")
+        return arr
+
     def _ext_factorize(indptr, indices, data, n):
+        _require_c_contig(indptr, "indptr")
+        _require_c_contig(indices, "indices")
+        _require_c_contig(data, "data")
         stats["factorize"] += 1
         A = sp.csr_matrix((data, indices, indptr), shape=(n, n))
         return spla.splu(A.tocsc())
@@ -86,7 +95,8 @@ def strumpack_stand_in(monkeypatch):
 
     def solve_fn(fac, b):
         stats["solve"] += 1
-        x = fac._ef.solve(b.detach().cpu().to(torch.float64).numpy())
+        b_np = _require_c_contig(b.detach().cpu().to(torch.float64).numpy(), "b")
+        x = fac._ef.solve(b_np)
         return _back(x, fac)
 
     def solve_transpose(fac, b):
@@ -101,7 +111,8 @@ def strumpack_stand_in(monkeypatch):
             )
             indptr, indices, data = _np_csr(At.crow_indices(), At.col_indices(), At.values())
             fac._ef_t = _ext_factorize(indptr, indices, data, fac.n)
-        x = fac._ef_t.solve(b.detach().cpu().to(torch.float64).numpy())
+        b_np = _require_c_contig(b.detach().cpu().to(torch.float64).numpy(), "b")
+        x = fac._ef_t.solve(b_np)
         return _back(x, fac)
 
     fake_mod = types.ModuleType("torch_strumpack")
@@ -240,43 +251,43 @@ def test_strumpack_refuses_complex_on_all_routes(strumpack_stand_in, dtype):
     strumpack_stand_in["factorize"] = 0
 
     # Single solve routes
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         solve(SparseTensor(val, row, col, (n, n)), b, backend="strumpack")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         SparseTensor(val, row, col, (n, n)).solve(b, backend="strumpack")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve(val, row, col, (n, n), b, backend="strumpack", method="lu")
 
     # Batched solve routes (same layout, different layout, ParallelBatchSolver)
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve_batch_same_layout(val[None], row, col, (n, n), b[None], method="strumpack")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve_batch_same_layout(real_val[None], row, col, (n, n), b[None], method="strumpack")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve_batch_same_layout(val[None], row, col, (n, n), real_b[None], method="strumpack")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve_batch_different_layout([(val, row, col, (n, n))], [b], method="strumpack")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         ParallelBatchSolver(row, col, (n, n), method="strumpack", device="cpu").solve(
             val[None], b[None]
         )
 
-    # Factorization object refuses strumpack cleanly
+    # Factorization object refuses strumpack cleanly (unsupported backend)
     with pytest.raises(ValueError, match="strumpack"):
         SparseTensor(val, row, col, (n, n)).factorize(backend="strumpack")
 
     # Direct strumpack_backend.py wrapper functions (exercises real wrapper code)
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spb._coo_to_csr(val, row, col, (n, n))
     crow, ccol, cvals_real = spb._coo_to_csr(real_val, row, col, (n, n))
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spb.factor(crow, ccol, val, n)
     assert strumpack_stand_in["factorize"] == 0  # never called extension with complex!
 
     fac = spb.factor(crow, ccol, cvals_real, n)
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spb.solve(fac, b)
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spb.solve_transpose(fac, b)
 
     # backend="auto" on complex input must NOT select strumpack; succeeds accurately
@@ -298,9 +309,9 @@ def test_strumpack_refuses_complex_even_without_extension(monkeypatch):
     row, col = idx[0], idx[1]
     val = A[row, col]
     b = torch.randn(4, dtype=torch.complex128)
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve(val, row, col, (4, 4), b, backend="strumpack", method="lu")
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(TypeError, match="complex"):
         spsolve_batch_same_layout(val[None], row, col, (4, 4), b[None], method="strumpack")
 
 

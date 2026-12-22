@@ -13,7 +13,7 @@ Notes (mirroring torch-strumpack's core):
 * **Real precision only** -- ``torch-strumpack``'s compiled extension
   instantiates ``StrumpackSparseSolver<double, int>`` only and casts inputs to
   ``float64`` (discarding imaginary parts). Complex inputs are rejected with a
-  clear ``ValueError`` before calling ``torch-strumpack``.
+  clear ``TypeError`` before calling ``torch-strumpack``.
 * The compiled extension is shipped per platform (cpu / cuda / rocm) inside the
   matching ``torch-strumpack`` wheel; ``is_strumpack_available()`` is ``True``
   only when that extension actually loads.
@@ -29,7 +29,7 @@ from torch import Tensor
 def _check_real(t: Tensor, name: str) -> None:
     """Refuse complex inputs before calling torch-strumpack (real double only)."""
     if torch.is_complex(t):
-        raise ValueError(
+        raise TypeError(
             f"STRUMPACK backend does not support complex inputs "
             f"(got {name} with dtype {t.dtype}): torch-strumpack's compiled "
             f"extension only supports real double precision. Use "
