@@ -239,7 +239,9 @@ def shard_matvec(D, x_owned: torch.Tensor) -> torch.Tensor:
 
     Caches: ``D._local_csr_cache`` (CSR with int32 indices when safe),
     ``D._x_padded_cache`` ((num_local,) scratch), ``D._y_full_cache``
-    ((num_local,) output).
+    ((num_local,) output). Call
+    :func:`~torch_sla.distributed.invalidate_precond_cache` collectively on all
+    ranks after mutating ``D._local_tensor`` in place.
     """
     partition = D._spec.placement.partition
     num_owned = int(partition.owned_nodes.numel())
@@ -319,7 +321,9 @@ def shard_rmatvec(D, y_owned: torch.Tensor) -> torch.Tensor:
          accumulate incoming contributions onto owned slots
       3. slice ``[:num_owned]`` -> the owned-row slice of ``Aᵀ y``
 
-    Caches the transposed local CSR on ``D._local_csrT_cache``.
+    Caches the transposed local CSR on ``D._local_csrT_cache``. Call
+    :func:`~torch_sla.distributed.invalidate_precond_cache` collectively on all
+    ranks after mutating ``D._local_tensor`` in place.
     """
     partition = D._spec.placement.partition
     num_owned = int(partition.owned_nodes.numel())

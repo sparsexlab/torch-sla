@@ -166,3 +166,30 @@ Save / load of a sharded tensor (one file per partition) is handled by
 :meth:`~torch_sla.DSparseTensor.save` / :meth:`~torch_sla.DSparseTensor.load`
 and the functional :func:`~torch_sla.save_distributed` /
 :func:`~torch_sla.load_partition`.
+
+Per-instance caches and in-place edits
+--------------------------------------
+
+To keep distributed Krylov iterations free of host synchronisations and
+duplicate CSR conversions, a :class:`~torch_sla.DSparseTensor` caches its
+local CSR / transposed-CSR matvec representations, per-rank preconditioner
+factors (block-Jacobi / SSOR owned blocks, PyAMG hierarchies, AmgX solvers),
+and collective global views (``full_tensor``, ``global_nnz``) on the instance.
+
+Treat ``DSparseTensor`` as immutable across solves, or if you edit
+``D._local_tensor`` or ``D.values`` (which aliases ``D._local_tensor.values``)
+in place, call :func:`~torch_sla.distributed.invalidate_precond_cache`
+**collectively on all ranks** before the next matvec, solve, or structural
+query:
+
+.. code-block:: python
+
+   from torch_sla.distributed import invalidate_precond_cache
+
+   D.values.mul_(2.0)            # aliases D._local_tensor.values
+   invalidate_precond_cache(D)   # clears CSR, preconditioner, and global-view caches
+
+In-place sparsity-pattern edits are valid only within the existing partition
+and halo topology, because ``D._spec.placement.partition`` is not rebuilt. All
+ranks must call ``invalidate_precond_cache(D)`` together so collective caches
+(such as ``full_tensor`` and ``global_nnz``) remain in sync across the mesh.
