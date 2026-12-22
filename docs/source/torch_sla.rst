@@ -42,8 +42,9 @@ LU factorization for efficient repeated solves with the same matrix.
 SparseFactorization
 ~~~~~~~~~~~~~~~~~~~
 
-Kept factors -- cuDSS's on a CUDA matrix, SciPy's SuperLU on a CPU matrix -- for
-repeated, adjoint and differentiable solves, created by
+Kept factors -- cuDSS's on a CUDA matrix, SciPy's SuperLU or Intel oneMKL
+PARDISO's Cholesky on a CPU matrix -- for repeated, adjoint and differentiable
+solves, created by
 :meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>`.
 
 .. autoclass:: torch_sla.SparseFactorization
@@ -388,6 +389,7 @@ Dictionary mapping backend names to available solver methods.
        'pyamg': ['amg', 'ruge_stuben', 'smoothed_aggregation', 'sa'],
        'amgx': ['amg', 'cg', 'pcg', 'bicgstab', 'pbicgstab', 'gmres', 'fgmres'],
        'strumpack': ['lu'],                                               # multifrontal direct (CPU/CUDA/ROCm)
+       'pardiso': ['cholesky'],                                           # Intel oneMKL PARDISO (CPU, SPD/HPD)
    }
 
 DEFAULT_METHODS
@@ -404,10 +406,11 @@ Dictionary mapping backend names to their default solver methods.
        'pyamg': 'ruge_stuben',
        'amgx': 'pbicgstab',
        'strumpack': 'lu',
+       'pardiso': 'cholesky',
    }
 
 Type Aliases
 ~~~~~~~~~~~~
 
-- ``BackendType``: Literal type for backend names: ``'scipy'``, ``'pytorch'``, ``'cudss'``, ``'pyamg'``, ``'amgx'``, ``'strumpack'``, ``'auto'``
+- ``BackendType``: Literal type for backend names: ``'scipy'``, ``'pytorch'``, ``'cudss'``, ``'pyamg'``, ``'amgx'``, ``'strumpack'``, ``'pardiso'``, ``'auto'``
 - ``MethodType``: Literal type for solver methods: ``'lu'``, ``'umfpack'``, ``'cg'``, ``'cgs'``, ``'bicgstab'``, ``'gmres'``, ``'minres'``, ``'cholesky'``, ``'ldlt'``, ``'lsqr'``, ``'lsmr'``

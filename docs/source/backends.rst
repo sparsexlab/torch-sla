@@ -986,8 +986,7 @@ and on vector Laplacians with coefficient jumps.
 Future backends (roadmap)
 -------------------------
 
-The next wave of backends will extend the table with cross-platform AMG
-preconditioning and high-end GPU AMG:
+The table below tracks AMG and candidate future backends:
 
 .. list-table::
    :widths: 18 18 28 36
@@ -998,13 +997,13 @@ preconditioning and high-end GPU AMG:
      - Capability
      - Notes
    * - ``pyamg``
-     - **available** (this release)
+     - **available**
      - CPU AMG setup + cross-device V-cycle
-     - Already shipping. See above. Standalone solver +
+     - Shipping. See above. Standalone solver +
        :func:`torch_sla.amg` for preconditioner re-use
        (:ref:`amg-preconditioner`).
    * - ``amgx``
-     - **available** (this release)
+     - **available**
      - CUDA AMG + Krylov (Nvidia AmgX)
      - Linux + Windows only. NVIDIA GPU required (incl. Blackwell
        ``sm_120`` on cu12.8). Install the prebuilt wheel from
