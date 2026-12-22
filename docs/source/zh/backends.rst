@@ -675,8 +675,6 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
 PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,而
 ``SolveInfo.residual`` 是所返回解的真实残差 ``||b - A x||_2``;反向传播运行之后,
 ``adjoint_*`` 字段来自伴随求解。
-PyAMG 的 ``converged`` 还要求解在给定矩阵下满足容差,即每个右端项都有
-``||b - A x||_2 < atol ||b||_2`` 。
 单个右端项的 CG 还在 ``info.residual_norms`` 中保存各次迭代的残差范数。
 
 PyTorch 后端(每种方法,有无预处理器均可)和 PyAMG 的梯度可以再次求导
@@ -726,6 +724,18 @@ V-cycle::
 是矩阵所在设备上的 ``torch`` 张量,其内存归还给 PyTorch 的分配器。AmgX 会把
 已销毁求解器的大部分显存留在自己的内存池中,供本进程中之后的 AmgX setup
 复用,直到进程退出。该对象不能被 pickle 或复制:需要时请另行建立。
+
+独立的 ``backend="pyamg"`` / ``backend="amgx"`` 求解以及内部工厂函数
+``pyamg_preconditioner`` / ``amgx_preconditioner`` 则通过
+:data:`~torch_sla.SOLVER_CACHE` (线程安全的 LRU 缓存,默认最多 8 项)复用
+setup。仅当形状、dtype、设备、稀疏模式以及**全部**矩阵数值完全一致时才会命中
+复用:每次查找都会把 ``val``、``row`` 和 ``col`` 与缓存内保存的私有独立副本逐
+元素执行 ``torch.equal`` 精确比对(不持有 autograd 计算图;弱引用仅用于决定先
+比对桶中的哪一项,不跳过内容比对),因此常规原地修改、``.data`` 写入或重赋值,
+以及通过共享内存的 NumPy 缓冲区(``from_numpy``、``as_tensor``、``.numpy()``)
+进行的修改都会被自动检测。可用 ``SOLVER_CACHE.clear()``、
+``SOLVER_CACHE.set_max_size(N)`` 和 ``SOLVER_CACHE.stats()`` 清空、调整上限
+或查看统计。
 
 PyAMG 的 setup 以 ``seed=0`` 设定 NumPy 的全局随机状态,结束后恢复,因此同一
 矩阵和选项总是得到同一层次,与调用者的随机状态无关;``seed=None`` 则使用调用

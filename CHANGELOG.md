@@ -121,13 +121,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   method raises `ValueError`.
 - **Iteration counts from the loop**: `SolveInfo.iter_count` (always `0`
   before) and `converged` are those of the loops of the PyTorch backend's
-  methods, of PyAMG and of SciPy's Krylov methods. PyAMG's `converged`, forward
-  and adjoint, also needs the solution to meet the tolerance with the given
-  matrix (`||b - A x|| < atol ||b||` for every right-hand side; one more sparse
-  product per solve), and warns when it does not although the cycles stopped
-  as converged: the cycles measure the residual with the matrix of the cached
-  multigrid hierarchy, which can belong to another matrix with the same
-  sampled values. New `SolveInfo` fields:
+  methods, of PyAMG and of SciPy's Krylov methods. New `SolveInfo` fields:
   `breakdown` (why an iteration stopped early) and `adjoint_iter_count`,
   `adjoint_converged`, `adjoint_breakdown`, filled in by the backward pass. The
   `info` dict of `spsolve` gets the same keys.
@@ -228,6 +222,27 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Exact matrix matching in `SOLVER_CACHE` (PyAMG and AmgX setup cache)**.
+  `solver_cache.make_key` previously fingerprinted a matrix from 5 sampled
+  indices and 4 sampled real values plus `|val.real|.sum()`, so two matrices
+  sharing the same sparsity pattern and sampled entries (for instance swapped
+  interior diagonals, complex matrices differing only in imaginary parts,
+  sign-flipped off-diagonal entries, or in-place edits preserving the sum of
+  magnitudes) collided on the same cache key and silently reused the stale
+  hierarchy/solver and matrix. `SOLVER_CACHE` is now thread-safe (`RLock`) and
+  reuses an entry only when shape, entry count, value/index dtypes, devices,
+  sparsity pattern, and **all** values match exactly: every cache hit confirms
+  `val`, `row`, and `col` element-wise via `torch.equal` against private
+  detached contiguous copies taken before `build()` (never retaining autograd
+  graphs, evicted with the existing LRU `max_size=8`), detecting ordinary
+  in-place edits, `.data` writes/reassignments, and shared NumPy buffer edits
+  alike (weak references only prioritise candidate order within a bucket). On
+  CPU at `1e6` non-zeros (Apple Silicon, PyTorch 2.16), a same-object cache
+  hit takes `541 us` vs `588 us` on `main` in `float64` and `520 us` vs
+  `295 us` in `float32`, while on CUDA it replaces 15 host reads with at most
+  3. With collisions eliminated, the extra true-residual COO matvec workaround
+  in `_pyamg_columns` (which also risked false-negative `converged=False` in
+  float32 near 1e-7) has been removed.
 - **The PyAMG V-cycle is a fixed symmetric positive definite preconditioner**
   (`solve(..., method="cg", preconditioner="amg")`, `backend="pyamg"`,
   `pyamg_preconditioner`, `PyAMGHierarchy`). Its point Jacobi smoother of

@@ -47,3 +47,11 @@ jobs:
         pip install "mkl>=2024,<2027"
         python -m pytest tests/backends/test_pardiso_backend.py -v --tb=short -rs
 
+    # The suite above runs without PyAMG (the PyAMG solver-cache tests skip);
+    # this step runs them against real PyAMG on CPU.
+    - name: Run the PyAMG solver-cache tests
+      if: matrix.python-version == '3.12'
+      run: |
+        pip install pyamg
+        python -m pytest tests/solvers/test_solver_cache.py -v --tb=short -rs
+

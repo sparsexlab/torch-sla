@@ -806,9 +806,7 @@ methods (PyTorch backend, PyAMG, SciPy's Krylov methods) -- ``converged`` is
 the loop's verdict while ``SolveInfo.residual`` is the true residual
 ``||b - A x||_2`` of the returned solution -- and the
 ``adjoint_*`` fields come from the adjoint solve once a backward pass has run.
-PyAMG's ``converged`` also needs the solution to meet the tolerance with the
-given matrix, ``||b - A x||_2 < atol ||b||_2`` for every right-hand side. CG
-with one right-hand side also keeps the residual norms of its iterations in
+CG with one right-hand side also keeps the residual norms of its iterations in
 ``info.residual_norms``.
 
 The gradients of the PyTorch backend (every method, with or without a
@@ -870,6 +868,20 @@ PyTorch's allocator. AmgX keeps most of the device memory of a destroyed
 solver in its own pool, which later AmgX setups of the process reuse, until
 the process exits. The object cannot be pickled or copied: set up another
 one where it is needed.
+
+The standalone ``backend="pyamg"`` / ``backend="amgx"`` solves and the
+internal ``pyamg_preconditioner`` / ``amgx_preconditioner`` factories instead
+reuse setups through :data:`~torch_sla.SOLVER_CACHE` (a thread-safe LRU cache,
+default 8 entries). An entry is reused only when the shape, dtypes, devices,
+sparsity pattern, and **all** matrix values match exactly: every lookup
+confirms ``val``, ``row``, and ``col`` element-wise with ``torch.equal``
+against private detached copies (never retaining autograd graphs; weak
+references only choose which candidate in a bucket to compare first), so
+ordinary in-place edits, ``.data`` writes or reassignments, and edits through
+shared NumPy buffers (``from_numpy``, ``as_tensor``, ``.numpy()``) are all
+detected automatically. Use ``SOLVER_CACHE.clear()``,
+``SOLVER_CACHE.set_max_size(N)``, and ``SOLVER_CACHE.stats()`` to clear,
+resize, or inspect the cache.
 
 PyAMG's setup seeds NumPy's global random state (``seed=0``) and restores
 it after, so the same matrix and options give the same hierarchy whatever
