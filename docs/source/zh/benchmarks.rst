@@ -189,8 +189,8 @@ DIMACS10 图拉普拉斯矩阵
 
 ----
 
-测试环境
---------
+大规模测试环境（H200 / EPYC）
+-----------------------------
 
 .. list-table::
    :widths: 30 70
@@ -791,11 +791,20 @@ CPU (4 进程, Gloo)
 **延迟**\ (墙钟时间)是主 y 轴 —— 以 ``DOF/s`` 表示的吞吐会把不同运算的工作单元
 (matvec ~ ``nnz``,solve ~ ``iter·nnz``)混在一起,读起来有歧义。
 
-**测试环境**(记录在每次运行 JSON 的 ``env`` 块中):CPU =
-**AMD Ryzen 7 255**(16 核 / 44 GB);CUDA = **NVIDIA RTX 4070 Ti SUPER**
-(torch 2.6 + cu124);ROCm = **AMD Radeon 780M** iGPU(torch 2.10 + rocm7.2,
-``HSA_OVERRIDE_GFX_VERSION=11.0.0``)。所有计时均为 **eager** —— 无
-``torch.compile``。
+**逐运算测试环境**\ （记录在每次运行 JSON 的 ``env`` 块中;所有计时均为
+**eager**,无 ``torch.compile``）。这台机器\ *不同于*\ 上文的大规模 H200
+测试机:
+
+.. list-table::
+   :widths: 14 86
+   :header-rows: 0
+
+   * - **CPU**
+     - AMD Ryzen 7 255（16 核 / 44 GB）
+   * - **CUDA**
+     - NVIDIA RTX 4070 Ti SUPER（torch 2.6 + cu124）
+   * - **ROCm**
+     - AMD Radeon 780M iGPU（torch 2.10 + rocm7.2, ``HSA_OVERRIDE_GFX_VERSION=11.0.0``）
 
 在 Ryzen 7 255 CPU 上测量,二维 Poisson 扫描至 ~10\ :sup:`6` DOF:
 
@@ -880,6 +889,16 @@ eigsh ~ 迭代次数),跨运算比较毫无意义。保留了一张合并的 ``a
 ``--device cuda``)是各自独立的运算,因此单张 ``linear solve`` 图可以在同一 SPD
 问题上叠加各后端。在 4070 Ti SUPER 上、良态 Poisson 上,CG 胜过 cuDSS(少量迭代
 对完整分解);cuDSS 的优势在于对病态 / 非对称系统的鲁棒性。
+
+.. figure:: ../../../assets/benchmarks/solve_backends_scaling.png
+   :alt: 跨 scipy/lu、strumpack、pytorch/cg 与 pyamg 的线性求解时间 vs DOF
+   :width: 100%
+   :align: center
+
+   线性求解 —— 同一 SPD 二维 Poisson 问题上的求解时间 vs DOF（Ryzen 7 255 CPU,
+   float64）。双对数斜率:scipy/lu 直接法 1.01、strumpack 直接法 0.26（小规模下由
+   固定开销主导）、pytorch CG 0.86、PyAMG 0.44。对应的相对残差对比见
+   :doc:`backends`。
 
 分布式扩展性 (DSparseTensor)
 ----------------------------
