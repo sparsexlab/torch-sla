@@ -55,7 +55,7 @@ def torch_coo_to_scipy_csr(
     if not SCIPY_AVAILABLE:
         raise ImportError("SciPy is required for CPU sparse operations")
     
-    val_np = val.detach().cpu().numpy()
+    val_np = val.detach().resolve_conj().cpu().numpy()
     row_np = row.detach().cpu().numpy()
     col_np = col.detach().cpu().numpy()
     
@@ -315,10 +315,12 @@ def scipy_svds(
     A = torch_coo_to_scipy_csr(val, row, col, shape)
     U, S, Vt = spla.svds(A, k=k, which=which)
     
-    # SciPy may return arrays with negative strides, need to copy
+    # SciPy may return arrays with negative strides, need to copy. Singular
+    # values are always real (matching torch.linalg.svd).
+    real_dtype = torch.empty(0, dtype=val.dtype).real.dtype
     return (
         torch.from_numpy(U.copy()).to(dtype=val.dtype),
-        torch.from_numpy(S.copy()).to(dtype=val.dtype),
+        torch.from_numpy(S.copy()).to(dtype=real_dtype),
         torch.from_numpy(Vt.copy()).to(dtype=val.dtype)
     )
 

@@ -189,7 +189,9 @@ def _logdet_hutchinson(matvec: Callable, n: int, *,
         generator = torch.Generator(device="cpu")
         generator.manual_seed(0)
 
-    estimates = torch.zeros(num_probes, dtype=dtype, device=device)
+    is_complex = dtype.is_complex
+    real_dtype = torch.empty(0, dtype=dtype).real.dtype
+    estimates = torch.zeros(num_probes, dtype=real_dtype, device=device)
     for p in range(num_probes):
         if distribution == "rademacher":
             z_cpu = torch.randint(0, 2, (n,), dtype=torch.long,
@@ -199,15 +201,15 @@ def _logdet_hutchinson(matvec: Callable, n: int, *,
             z = torch.randn(n, dtype=dtype, generator=generator).to(device)
         else:
             raise ValueError(f"unknown distribution {distribution!r}")
-        z_norm_sq = (z * z).sum()
+        z_norm_sq = (z.conj() * z).real.sum() if is_complex else (z * z).sum()
         # Lanczos
         v_prev = torch.zeros_like(z)
         v_curr = z / z_norm_sq.sqrt()
-        alphas = torch.zeros(lanczos_iter, dtype=dtype, device=device)
-        betas = torch.zeros(lanczos_iter - 1, dtype=dtype, device=device)
+        alphas = torch.zeros(lanczos_iter, dtype=real_dtype, device=device)
+        betas = torch.zeros(lanczos_iter - 1, dtype=real_dtype, device=device)
         for j in range(lanczos_iter):
             w = matvec(v_curr)
-            alpha = (v_curr * w).sum()
+            alpha = (v_curr.conj() * w).real.sum() if is_complex else (v_curr * w).sum()
             alphas[j] = alpha
             w = w - alpha * v_curr
             if j > 0:
@@ -228,7 +230,7 @@ def _logdet_hutchinson(matvec: Callable, n: int, *,
             T = T + torch.diag(betas, 1) + torch.diag(betas, -1)
         eigvals, eigvecs = torch.linalg.eigh(T)
         # Numerical guard: skip near-zero eigenvalues
-        eigvals = eigvals.clamp(min=torch.finfo(dtype).eps)
+        eigvals = eigvals.clamp(min=torch.finfo(real_dtype).eps)
         weights = eigvecs[0] ** 2
         estimates[p] = z_norm_sq * (weights * eigvals.log()).sum()
     return estimates.mean()
@@ -485,7 +487,9 @@ def logdet(self, **explicit) -> torch.Tensor:
             return A_det.solve(z)
 
         def gather_fn(z, x_solved):
-            return z[row_i64] * x_solved[col_i64]
+            # Conjugate x_solved so E[z_i * conj((A^{-1} z)_j)] = conj((A^{-T})_{ij})
+            # matches PyTorch's Wirtinger convention for complex HPD A (no-op on real).
+            return z[row_i64] * x_solved[col_i64].conj()
 
         return HutchLogDetAdjoint.apply(
             self.values, matvec_fn, solve_fn, gather_fn,

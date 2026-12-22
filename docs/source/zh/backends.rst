@@ -717,18 +717,15 @@ PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,�
    * - ``solve`` / ``spsolve`` ， ``backend="strumpack"``
      - 抛出 ``RuntimeError``
      - 伴随求解在计算图之外运行。
-   * - :func:`~torch_sla.spsolve_batch_same_layout` （实数 ``cg`` ；实数与复数 ``bicgstab`` 、 ``gmres`` 、 ``minres`` 、 ``lsqr`` 、 ``lsmr`` ）
+   * - :func:`~torch_sla.spsolve_batch_same_layout` （ ``cg`` 、 ``bicgstab`` 、 ``gmres`` 、 ``minres`` 、 ``lsqr`` 、 ``lsmr`` ，实数与复数）
      - 支持
      - 通过 ``BatchSparseLinearSolveSameLayout`` 对批量伴随求解求导（任意阶精确）。
-   * - :func:`~torch_sla.spsolve_batch_same_layout` （复数 ``cg`` 、 ``cudss_*`` 、 ``strumpack`` ）
+   * - :func:`~torch_sla.spsolve_batch_same_layout` （ ``cudss_*`` 、 ``strumpack`` ）
      - 抛出 ``RuntimeError``
      - 伴随求解在计算图之外运行；请改用受支持的 PyTorch 迭代方法，或使用 ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"`` 的 :meth:`SparseTensor.solve_batch` 。
-   * - ``SparseTensor @ SparseTensor`` （实数）
+   * - ``SparseTensor @ SparseTensor`` （实数与复数）
      - 支持
      - 递归稀疏-稀疏反向传播（任意阶精确， ``O(nnz)`` 内存）。
-   * - ``SparseTensor @ SparseTensor`` （复数）
-     - 抛出 ``RuntimeError``
-     - 复数稀疏-稀疏反向传播在计算图之外运行。
    * - :func:`~torch_sla.galerkin_product`
      - 抛出 ``RuntimeError``
      - 稀疏-稀疏反向传播在计算图之外运行。

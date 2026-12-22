@@ -1445,7 +1445,8 @@ class DSparseTensor:
 
             def gather_fn(z, x_solved):
                 # local-nnz grad contribution -- map to global coords.
-                return z[g_row] * x_solved[g_col]
+                # .conj() makes complex HPD Wirtinger gradients right (no-op on real).
+                return z[g_row] * x_solved[g_col].conj()
 
             return HutchLogDetAdjoint.apply(
                 local_st.values, matvec_fn, solve_fn, gather_fn,

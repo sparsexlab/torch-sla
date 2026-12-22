@@ -701,8 +701,8 @@ class SparseSparseMatmulFunction(Function):
     Forward: C = A @ B where A is [M, K], B is [K, N], C is [M, N]
     
     Backward:
-    - grad_A_values = (grad_C @ B^T)[A_row, A_col]  (sparse gradient at A's positions)
-    - grad_B_values = (A^T @ grad_C)[B_row, B_col]  (sparse gradient at B's positions)
+    - grad_A_values = (grad_C @ B^H)[A_row, A_col]  (sparse gradient at A's positions)
+    - grad_B_values = (A^H @ grad_C)[B_row, B_col]  (sparse gradient at B's positions)
     
     The gradients are computed only at the original non-zero positions,
     keeping memory usage proportional to nnz rather than M*N.
@@ -715,9 +715,11 @@ class SparseSparseMatmulFunction(Function):
         assert K == K2, f"Inner dimensions must match: {K} vs {K2}"
         
         # Create torch sparse tensors for multiplication (coalesced: sorted
-        # only if they are not sorted already)
-        A_coo = _coalesced_coo(row_a, col_a, val_a, (M, K))
-        B_coo = _coalesced_coo(row_b, col_b, val_b, (K, N))
+        # only if they are not sorted already). resolve_conj() is a no-op on
+        # real tensors and materialises any lazy conjugate bit from recursive
+        # complex backward calls before torch.sparse.mm.
+        A_coo = _coalesced_coo(row_a, col_a, val_a.resolve_conj(), (M, K))
+        B_coo = _coalesced_coo(row_b, col_b, val_b.resolve_conj(), (K, N))
         
         # Sparse @ Sparse -> Sparse
         with torch.no_grad():
@@ -745,22 +747,23 @@ class SparseSparseMatmulFunction(Function):
         grad_val_a = None
         grad_val_b = None
 
-        is_complex = val_a.is_complex() or val_b.is_complex()
-        if torch.is_grad_enabled() and not is_complex:
+        if torch.is_grad_enabled():
             # Differentiable sparse-sparse backward via recursive
             # SparseSparseMatmulFunction.apply: gives exact derivatives of
-            # every order (2nd, 3rd, ...) for real sparse-sparse products,
-            # keeping memory O(nnz) and handling duplicates and empty products.
+            # every order (2nd, 3rd, ...) for real and complex sparse-sparse
+            # products, keeping memory O(nnz) and handling duplicates and
+            # empty products. For real tensors .conj() is a no-op; for complex
+            # tensors it forms B^H and A^H per PyTorch's Wirtinger convention.
             if ctx.needs_input_grad[0]:
                 ga_v, ga_r, ga_c = SparseSparseMatmulFunction.apply(
                     grad_C_values, row_c, col_c, (M, N),
-                    val_b, col_b, row_b, (N, K),
+                    val_b.conj(), col_b, row_b, (N, K),
                 )
                 grad_val_a = _gather_coo_at_coords(ga_r, ga_c, ga_v, row_a, col_a, K)
 
             if ctx.needs_input_grad[4]:
                 gb_v, gb_r, gb_c = SparseSparseMatmulFunction.apply(
-                    val_a, col_a, row_a, (K, M),
+                    val_a.conj(), col_a, row_a, (K, M),
                     grad_C_values, row_c, col_c, (M, N),
                 )
                 grad_val_b = _gather_coo_at_coords(gb_r, gb_c, gb_v, row_b, col_b, N)
@@ -769,35 +772,23 @@ class SparseSparseMatmulFunction(Function):
 
         with torch.no_grad():
             if ctx.needs_input_grad[0]:
-                # grad_A = (grad_C @ B^T)[A_row, A_col]
+                # grad_A = (grad_C @ B^H)[A_row, A_col]
                 # Keep sparse end-to-end; never materialise an (M, K) dense.
-                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
-                B_T_coo = torch.sparse_coo_tensor(
-                    torch.stack([col_b, row_b]), val_b, (N, K)
+                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values.resolve_conj(), (M, N))
+                B_H_coo = torch.sparse_coo_tensor(
+                    torch.stack([col_b, row_b]), val_b.conj().resolve_conj(), (N, K)
                 ).coalesce()
-                grad_A_sparse = torch.sparse.mm(grad_C_coo, B_T_coo)
+                grad_A_sparse = torch.sparse.mm(grad_C_coo, B_H_coo)
                 grad_val_a = _gather_sparse_at_coords(grad_A_sparse, row_a, col_a, K)
 
             if ctx.needs_input_grad[4]:
-                # grad_B = (A^T @ grad_C)[B_row, B_col]
-                A_T_coo = torch.sparse_coo_tensor(
-                    torch.stack([col_a, row_a]), val_a, (K, M)
+                # grad_B = (A^H @ grad_C)[B_row, B_col]
+                A_H_coo = torch.sparse_coo_tensor(
+                    torch.stack([col_a, row_a]), val_a.conj().resolve_conj(), (K, M)
                 ).coalesce()
-                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
-                grad_B_sparse = torch.sparse.mm(A_T_coo, grad_C_coo)
+                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values.resolve_conj(), (M, N))
+                grad_B_sparse = torch.sparse.mm(A_H_coo, grad_C_coo)
                 grad_val_b = _gather_sparse_at_coords(grad_B_sparse, row_b, col_b, N)
-
-        if torch.is_grad_enabled():
-            from ..linear_solve import _first_derivative_only
-            what = "SparseTensor @ SparseTensor (complex)"
-            reason = (
-                "complex sparse-sparse products do not support second derivatives "
-                "(create_graph=True); real sparse-sparse products do."
-            )
-            grad_val_a = _first_derivative_only(
-                what, grad_val_a, grad_C_values, val_b, reason=reason)
-            grad_val_b = _first_derivative_only(
-                what, grad_val_b, val_a, grad_C_values, reason=reason)
 
         return grad_val_a, None, None, None, grad_val_b, None, None, None
 

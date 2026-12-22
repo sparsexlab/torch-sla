@@ -5,6 +5,41 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Complex first derivatives (PyTorch Wirtinger convention) across custom
+  autograd Functions** (behaviour change: existing complex backward calls that
+  previously returned wrong imaginary signs or crashed now return exact
+  gradients passing `torch.autograd.gradcheck`; real results and first
+  derivatives are bitwise unchanged):
+  - `SparseTensor @ SparseTensor` (`SparseSparseMatmulFunction`): conjugate
+    `val_b` and `val_a` in `backward` so gradients compute `grad_C @ B^H` and
+    `A^H @ grad_C` instead of `B^T` and `A^T` (present since 0.1.0), and
+    enable exact arbitrary-order complex derivatives via recursive
+    `SparseSparseMatmulFunction.apply`.
+  - `SparseTensor.svd()` (`scipy_svds` / `SvdAdjoint`): return singular values
+    `S` with real dtype (`val.real.dtype`, matching `torch.linalg.svd`)
+    instead of casting `S` to complex (present since 0.1.0 / 0.3.1), fixing
+    `S.sum().backward()` and complex `gradcheck`.
+  - `SparseSolveFunction` and `SparseTensor.nonlinear_solve()`: call
+    `.resolve_conj()` in `torch_coo_to_scipy_csr` so complex adjoint solves do
+    not raise `RuntimeError: Can't call numpy() on Tensor that has conjugate
+    bit set` (present since 0.3.2).
+  - `nonlinear_solve` (`NonlinearSolveAdjoint`): conjugate the explicit
+    Jacobian (`J^H`) in `_solve_adjoint_system` and use Hermitian inner
+    products / real norm checks in the matrix-free CG loops (present since
+    0.1.0).
+  - `spsolve_batch_same_layout(..., method="cg")` (`batched_cg_same_pattern`
+    and `BatchSparseLinearSolveSameLayout`): use Hermitian inner products in
+    batched CG and conjugate `val_batch` / `u_batch` in `backward` (present
+    since 0.3.2), enabling exact arbitrary-order complex batched CG
+    derivatives.
+  - `logdet(method="hutchinson")` (`_logdet_hutchinson` /
+    `HutchLogDetAdjoint`, single-process and distributed): use Hermitian
+    Lanczos returning a real scalar and conjugate `x_solved` in `gather_fn` so
+    off-diagonal Wirtinger gradients have the right imaginary sign (present
+    since 0.3.1).
+
 ### Changed
 
 - **Consistent second-derivative behaviour across every autograd path**: every
@@ -14,27 +49,26 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`.backward()`, `torch.autograd.grad`, `allow_unused=True`, and losses
   that also reach the same inputs by another path).
   - **Now second-differentiable**:
-    - Real `SparseTensor @ SparseTensor` (exact to arbitrary order in
-      `O(nnz)` memory, fixing the `aten::_coalesced_` error on quadratic and
-      nonlinear losses while keeping linear losses exact).
+    - `SparseTensor @ SparseTensor` (real and complex, exact to arbitrary
+      order in `O(nnz)` memory, fixing the `aten::_coalesced_` error on
+      quadratic and nonlinear losses while keeping linear losses exact).
     - `vi_solve` with an explicit differentiable `jacobian_fn` (or constant
       Jacobian for a linear VI) and a built-in `linear_solver` backend (exact
       for parameters, matrix values, lower/upper bounds, and fixed components
       on both linear and nonlinear VIs; previously only linear-VI bound
       derivatives worked while parameter and coupled derivatives were missing
       or wrong).
-    - `spsolve_batch_same_layout` with PyTorch iterative methods (real `cg`,
-      and real or complex `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`),
+    - `spsolve_batch_same_layout` with PyTorch iterative methods (`cg`,
+      `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`, real and complex),
       differentiating the batched adjoint solve to arbitrary order.
     - `backend="pytorch"`, `backend="pyamg"`, `backend="pardiso"`, and
       `SparseTensor.factorize().solve()` across `scipy` / `cudss` / `pardiso`.
   - **Behaviour change — now raises `RuntimeError` on `create_graph=True`
     instead of silent wrong numbers, zeros, `None` or internal errors**:
     `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or `"strumpack"`;
-    `SparseSolveFunction`; `spsolve_batch_same_layout` with complex `cg`,
-    `cudss_*`, or `strumpack`; `galerkin_product` (replaces
-    `@once_differentiable`, which left `torch.autograd.grad` gaps); complex
-    `SparseTensor @ SparseTensor`; `SparseTensor.det()`;
+    `SparseSolveFunction`; `spsolve_batch_same_layout` with `cudss_*` or
+    `strumpack`; `galerkin_product` (replaces `@once_differentiable`, which
+    left `torch.autograd.grad` gaps); `SparseTensor.det()`;
     `logdet(method="hutchinson")`; `SparseTensor.eigsh()` / `eigs()` (for
     `n > 1`; `1x1` stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
     `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn`

@@ -3007,21 +3007,21 @@ def batched_cg_same_pattern(
     R = b_batch.clone()                 # b - A·0
     Z = D_inv * R
     P = Z.clone()
-    rz_old = (R * Z).sum(dim=1)         # [B]
+    rz_old = (R.conj() * Z).sum(dim=1)  # [B]; .conj() is a no-op on real
     bnorm = torch.linalg.vector_norm(b_batch, dim=1).clamp_min(1e-30)
     tol = torch.clamp(rtol * bnorm, min=atol)   # per-batch stopping threshold
 
     tiny = torch.tensor(1e-30, dtype=dtype, device=device)
     for _ in range(maxiter):
         AP = matvec(P)
-        pAp = (P * AP).sum(dim=1)
+        pAp = (P.conj() * AP).sum(dim=1)
         alpha = rz_old / torch.where(pAp.abs() > 0, pAp, tiny)
         X = X + alpha.unsqueeze(1) * P
         R = R - alpha.unsqueeze(1) * AP
         if bool((torch.linalg.vector_norm(R, dim=1) <= tol).all()):
             break
         Z = D_inv * R
-        rz_new = (R * Z).sum(dim=1)
+        rz_new = (R.conj() * Z).sum(dim=1)
         beta = rz_new / torch.where(rz_old.abs() > 0, rz_old, tiny)
         P = Z + beta.unsqueeze(1) * P
         rz_old = rz_new

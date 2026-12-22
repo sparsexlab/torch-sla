@@ -850,18 +850,15 @@ succeed on every path.
    * - ``solve`` / ``spsolve``, ``backend="strumpack"``
      - Raises ``RuntimeError``
      - Adjoint solve runs outside the autograd graph.
-   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` real; ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr`` real & complex)
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg``, ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr``, real & complex)
      - Supported
      - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout`` (exact to arbitrary order).
-   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` complex, ``cudss_*``, ``strumpack``)
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cudss_*``, ``strumpack``)
      - Raises ``RuntimeError``
      - Adjoint solve runs outside the autograd graph; use a supported PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
-   * - ``SparseTensor @ SparseTensor`` (real)
+   * - ``SparseTensor @ SparseTensor`` (real & complex)
      - Supported
      - Recursive sparse-sparse backward (exact to arbitrary order, ``O(nnz)`` memory).
-   * - ``SparseTensor @ SparseTensor`` (complex)
-     - Raises ``RuntimeError``
-     - Complex sparse-sparse backward runs outside the autograd graph.
    * - :func:`~torch_sla.galerkin_product`
      - Raises ``RuntimeError``
      - Sparse-sparse backward runs outside the autograd graph.

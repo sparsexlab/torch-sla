@@ -433,6 +433,14 @@ def _anderson_solve(
     return u, {'converged': False, 'iterations': max_iter, 'residual': F_norm}
 
 
+def _inner(a: Tensor, b: Tensor) -> Tensor:
+    """Hermitian inner product ``<a, b> = sum(conj(a) * b)``; uses ``torch.dot``
+    on real tensors to preserve bitwise identity."""
+    if a.is_complex() or b.is_complex():
+        return (a.conj().flatten() * b.flatten()).sum()
+    return torch.dot(a.flatten(), b.flatten())
+
+
 def _jacobian_free_solve(
     u: Tensor,
     params: Tuple,
@@ -483,7 +491,7 @@ def _jacobian_free_solve(
     x = torch.zeros_like(rhs)
     r = rhs.clone()  # r = b - A @ x, initially r = b
     p = r.clone()
-    rs_old = torch.dot(r.flatten(), r.flatten())
+    rs_old = _inner(r, r)
     
     rhs_norm = torch.norm(rhs)
     if rhs_norm < 1e-30:
@@ -491,7 +499,7 @@ def _jacobian_free_solve(
     
     for i in range(max_iter):
         Ap = matvec(p)
-        pAp = torch.dot(p.flatten(), Ap.flatten())
+        pAp = _inner(p, Ap)
         
         if abs(pAp) < 1e-30:
             break
@@ -500,9 +508,9 @@ def _jacobian_free_solve(
         x = x + alpha * p
         r = r - alpha * Ap
         
-        rs_new = torch.dot(r.flatten(), r.flatten())
+        rs_new = _inner(r, r)
         
-        if torch.sqrt(rs_new) < tol * rhs_norm:
+        if torch.sqrt(rs_new.real) < tol * rhs_norm:
             break
         
         beta = rs_new / rs_old
@@ -546,34 +554,38 @@ def _solve_adjoint_system(
         params_d = tuple(p.detach() if isinstance(p, Tensor) else p for p in params)
 
         if jacobian_fn is not None:
-            # Explicit Jacobian: transpose and solve
+            # Explicit Jacobian: conjugate transpose J^H and solve
+            # (no-op on real; required for complex Wirtinger convention).
             val, row, col, shape = jacobian_fn(u_d, *params_d)
-            # Transpose: swap row and col
-            lambda_adj = spsolve(val.detach(), col, row, (shape[1], shape[0]), rhs,
+            lambda_adj = spsolve(val.detach().conj(), col, row, (shape[1], shape[0]), rhs,
                                  backend=linear_solver, method=linear_method,
                                  tol=tol, maxiter=max(100, n // 10))
         else:
-            # Jacobian-free: use CG with Jᵀv products
+            # Jacobian-free: use CG with J^H v products
             def matvec_transpose(v):
-                """Compute Jᵀ @ v using autograd."""
+                """Compute J^H @ v using autograd."""
                 with torch.enable_grad():
                     u_var = u_d.requires_grad_(True)
                     F = residual_fn(u_var, *params_d)
-
-                    # For Jᵀv, we use the identity: Jᵀv = ∂(v·F)/∂u
-                    vF = torch.dot(v.flatten(), F.flatten())
-                    Jtv = torch.autograd.grad(vF, u_var, retain_graph=False)[0]
+                    if v.is_complex() or F.is_complex():
+                        Jtv = torch.autograd.grad(
+                            F, u_var, grad_outputs=v, retain_graph=False
+                        )[0]
+                    else:
+                        # Preserve exact real evaluation order
+                        vF = torch.dot(v.flatten(), F.flatten())
+                        Jtv = torch.autograd.grad(vF, u_var, retain_graph=False)[0]
                 return Jtv
 
-            # CG for Jᵀ @ λ = rhs
+            # CG for J^H @ λ = rhs
             lambda_adj = torch.zeros_like(rhs)
             r = rhs.clone()
             p = r.clone()
-            rs_old = torch.dot(r.flatten(), r.flatten())
+            rs_old = _inner(r, r)
 
             for i in range(max(100, n // 10)):
                 Ap = matvec_transpose(p)
-                pAp = torch.dot(p.flatten(), Ap.flatten())
+                pAp = _inner(p, Ap)
 
                 if abs(pAp) < 1e-30:
                     break
@@ -582,9 +594,9 @@ def _solve_adjoint_system(
                 lambda_adj = lambda_adj + alpha * p
                 r = r - alpha * Ap
 
-                rs_new = torch.dot(r.flatten(), r.flatten())
+                rs_new = _inner(r, r)
 
-                if torch.sqrt(rs_new) < tol * torch.norm(rhs) + atol:
+                if torch.sqrt(rs_new.real) < tol * torch.norm(rhs) + atol:
                     break
 
                 beta = rs_new / rs_old
