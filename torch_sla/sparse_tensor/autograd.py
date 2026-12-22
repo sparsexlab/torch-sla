@@ -143,106 +143,97 @@ class DetAdjoint(Function):
         device = ctx.device
         is_cuda = ctx.is_cuda
 
-        if abs(det_val.item()) < 1e-15:
-            return torch.zeros_like(val), None, None, None, None, None
+        with torch.no_grad():
+            if abs(det_val.item()) < 1e-15:
+                grad_val = torch.zeros_like(val)
+            elif is_cuda:
+                # On CUDA: prefer cuDSS multi-RHS chunked solve (mirrors the CPU
+                # SuperLU path, factor-once / solve-many). Falls back to dense
+                # inverse if cuDSS / nvmath-python is unavailable.
+                try:
+                    grad_val = _det_backward_cuda_cudss(
+                        val, row, col, shape, det_val, grad_output)
+                except Exception:
+                    # Fall back: dense inverse. Materialises (n, n) -- OK only
+                    # at small n; warn so users notice.
+                    import warnings
+                    warnings.warn(
+                        "DetAdjoint CUDA backward: cuDSS path unavailable, "
+                        "falling back to dense torch.linalg.inv. Install "
+                        "nvmath-python (with cuDSS) to avoid the (n,n) alloc.",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                    indices = torch.stack([row, col], dim=0).to(device)
+                    sparse_coo = torch.sparse_coo_tensor(
+                        indices, val, shape, device=device)
+                    dense = sparse_coo.to_dense()
+                    A_inv = torch.linalg.inv(dense)
+                    grad_val = (det_val * A_inv[col.to(torch.int64),
+                                                row.to(torch.int64)]).conj() * grad_output
+            else:
+                # CPU sparse path -- single SuperLU, chunked batched solve.
+                #
+                # For each unique col c we need column c of A^-T, then we gather
+                # at (row[k], col_inv[k]). The full Y has shape (N, n_uc), which
+                # at n_uc ~ N is N^2 doubles -- 5 GB at n=25600. Chunking RHS
+                # keeps the peak at (N * CHUNK_COLS), gathering per chunk into
+                # the final 1-D grad buffer.
+                from ..backends.scipy_backend import torch_coo_to_scipy_csr
+                import scipy.sparse.linalg as spla
+                import numpy as np
 
-        # Jacobi: ∂det/∂A_ij = det * (A^-1)_ji, so grad_val[k] = det *
-        # (A^-1)[col[k], row[k]] * grad_output. We need only the entries of
-        # A^-1 at the nonzero positions, transposed.
-        #
-        # Strategy (was: per-unique-row Python LU + per-nnz Python gather):
-        #   1. One sparse LU factorisation of A^T (CPU via SuperLU).
-        #   2. Batched solve A^T Y = E, where E's columns are e_c for each
-        #      unique c in col[:]. Y[:, k] = (A^-T)[:, c_k] = (A^-1)[c_k, :].
-        #   3. Vectorised gather: grad_val[k] = det * Y[row[k], col_inv[k]].
-        #
-        # For nnz ~ N this drops the Python loop overhead from O(N) to 0
-        # and replaces N LU solves with one batched solve (SuperLU shares
-        # the factorisation).
+                A_T_csc = torch_coo_to_scipy_csr(val, row, col, shape).T.tocsc()
+                unique_cols, col_inv = torch.unique(col, return_inverse=True)
+                unique_cols_np = unique_cols.cpu().numpy()
+                n_uc = int(unique_cols_np.shape[0])
+                N = int(shape[0])
+                np_dtype = val.detach().cpu().numpy().dtype
 
-        # On CUDA: prefer cuDSS multi-RHS chunked solve (mirrors the CPU
-        # SuperLU path, factor-once / solve-many). Falls back to dense
-        # inverse if cuDSS / nvmath-python is unavailable.
-        if is_cuda:
-            try:
-                grad_val = _det_backward_cuda_cudss(
-                    val, row, col, shape, det_val, grad_output)
-                return grad_val, None, None, None, None, None
-            except Exception:
-                # Fall back: dense inverse. Materialises (n, n) -- OK only
-                # at small n; warn so users notice.
-                import warnings
-                warnings.warn(
-                    "DetAdjoint CUDA backward: cuDSS path unavailable, "
-                    "falling back to dense torch.linalg.inv. Install "
-                    "nvmath-python (with cuDSS) to avoid the (n,n) alloc.",
-                    RuntimeWarning, stacklevel=2,
-                )
-                indices = torch.stack([row, col], dim=0).to(device)
-                sparse_coo = torch.sparse_coo_tensor(
-                    indices, val, shape, device=device)
-                dense = sparse_coo.to_dense()
-                A_inv = torch.linalg.inv(dense)
-                grad_val = (det_val * A_inv[col.to(torch.int64),
-                                            row.to(torch.int64)]).conj() * grad_output
-                return grad_val, None, None, None, None, None
+                # Target ~64 MB per chunk (8 bytes/double, both E and Y live).
+                CHUNK_BYTES = 64 * 1024 * 1024
+                bytes_per_col = N * 8 * 2
+                chunk_cols = max(1, min(n_uc, CHUNK_BYTES // max(1, bytes_per_col)))
 
-        # CPU sparse path -- single SuperLU, chunked batched solve.
-        #
-        # For each unique col c we need column c of A^-T, then we gather
-        # at (row[k], col_inv[k]). The full Y has shape (N, n_uc), which
-        # at n_uc ~ N is N^2 doubles -- 5 GB at n=25600. Chunking RHS
-        # keeps the peak at (N * CHUNK_COLS), gathering per chunk into
-        # the final 1-D grad buffer.
-        from ..backends.scipy_backend import torch_coo_to_scipy_csr
-        import scipy.sparse.linalg as spla
-        import numpy as np
+                lu = spla.splu(A_T_csc)
+                row_np = row.cpu().numpy().astype(np.int64)
+                col_inv_np = col_inv.cpu().numpy().astype(np.int64)
 
-        A_T_csc = torch_coo_to_scipy_csr(val, row, col, shape).T.tocsc()
-        unique_cols, col_inv = torch.unique(col, return_inverse=True)
-        unique_cols_np = unique_cols.cpu().numpy()
-        n_uc = int(unique_cols_np.shape[0])
-        N = int(shape[0])
-        np_dtype = val.detach().cpu().numpy().dtype
+                # Sort nnz by col_inv so each chunk handles a contiguous slice.
+                order = np.argsort(col_inv_np, kind="stable")
+                col_inv_sorted = col_inv_np[order]
+                row_sorted = row_np[order]
+                gathered_np = np.empty(row_np.shape[0], dtype=np_dtype)
 
-        # Target ~64 MB per chunk (8 bytes/double, both E and Y live).
-        CHUNK_BYTES = 64 * 1024 * 1024
-        bytes_per_col = N * 8 * 2
-        chunk_cols = max(1, min(n_uc, CHUNK_BYTES // max(1, bytes_per_col)))
+                nnz_starts = np.searchsorted(col_inv_sorted, np.arange(n_uc))
+                # Append sentinel so [start_k, start_{k+1}) works.
+                nnz_starts = np.concatenate([nnz_starts, [row_np.shape[0]]])
 
-        lu = spla.splu(A_T_csc)
-        row_np = row.cpu().numpy().astype(np.int64)
-        col_inv_np = col_inv.cpu().numpy().astype(np.int64)
+                E_buf = np.zeros((N, chunk_cols), dtype=np_dtype)
+                for c0 in range(0, n_uc, chunk_cols):
+                    c1 = min(c0 + chunk_cols, n_uc)
+                    width = c1 - c0
+                    E = E_buf[:, :width]
+                    E.fill(0.0)
+                    E[unique_cols_np[c0:c1], np.arange(width)] = 1.0
+                    Y = lu.solve(E)                       # (N, width)
+                    nnz_lo = nnz_starts[c0]
+                    nnz_hi = nnz_starts[c1]
+                    sub_inv = col_inv_sorted[nnz_lo:nnz_hi] - c0
+                    sub_row = row_sorted[nnz_lo:nnz_hi]
+                    gathered_np[order[nnz_lo:nnz_hi]] = Y[sub_row, sub_inv]
 
-        # Sort nnz by col_inv so each chunk handles a contiguous slice.
-        order = np.argsort(col_inv_np, kind="stable")
-        col_inv_sorted = col_inv_np[order]
-        row_sorted = row_np[order]
-        gathered_np = np.empty(row_np.shape[0], dtype=np_dtype)
+                gathered = torch.from_numpy(gathered_np).to(dtype=val.dtype, device=device)
+                # ``.conj()`` on the geometric factor (det * A^{-T} entries) makes the
+                # adjoint correct for complex A; no-op on real. ``grad_output`` is not
+                # conjugated (PyTorch VJP convention).
+                grad_val = (det_val * gathered).conj() * grad_output
 
-        nnz_starts = np.searchsorted(col_inv_sorted, np.arange(n_uc))
-        # Append sentinel so [start_k, start_{k+1}) works.
-        nnz_starts = np.concatenate([nnz_starts, [row_np.shape[0]]])
-
-        E_buf = np.zeros((N, chunk_cols), dtype=np_dtype)
-        for c0 in range(0, n_uc, chunk_cols):
-            c1 = min(c0 + chunk_cols, n_uc)
-            width = c1 - c0
-            E = E_buf[:, :width]
-            E.fill(0.0)
-            E[unique_cols_np[c0:c1], np.arange(width)] = 1.0
-            Y = lu.solve(E)                       # (N, width)
-            nnz_lo = nnz_starts[c0]
-            nnz_hi = nnz_starts[c1]
-            sub_inv = col_inv_sorted[nnz_lo:nnz_hi] - c0
-            sub_row = row_sorted[nnz_lo:nnz_hi]
-            gathered_np[order[nnz_lo:nnz_hi]] = Y[sub_row, sub_inv]
-
-        gathered = torch.from_numpy(gathered_np).to(dtype=val.dtype, device=device)
-        # ``.conj()`` on the geometric factor (det * A^{-T} entries) makes the
-        # adjoint correct for complex A; no-op on real. ``grad_output`` is not
-        # conjugated (PyTorch VJP convention).
-        grad_val = (det_val * gathered).conj() * grad_output
+        if torch.is_grad_enabled():
+            from ..linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "SparseTensor.det()", grad_val, val, grad_output, det_val,
+                reason="its backward pass computes A^{-T} outside the autograd graph, "
+                       "so a second derivative (create_graph=True) would be wrong.")
         return grad_val, None, None, None, None, None
 
 
@@ -360,18 +351,25 @@ class EigshAdjoint(Function):
         # PyTorch VJP: grad[i,j] = Σ_m (∂L/∂λ_m) * v_m[i] * conj(v_m[j])
         # For sparse: grad_val[idx] = Σ_m (∂L/∂λ_m) * v_m[row] * conj(v_m[col])
 
-        grad_val = torch.zeros_like(val)
+        with torch.no_grad():
+            grad_val = torch.zeros_like(val)
 
-        for m in range(k):
-            if grad_eigenvalues[m] != 0:
-                # v_m[row] * conj(v_m[col]) -- PyTorch's VJP conjugates the
-                # analytic conj(v_m[row]) * v_m[col]; no-op on real, correct
-                # and phase-invariant for complex Hermitian.
-                v_m = eigenvectors[:, m]
-                grad_val += grad_eigenvalues[m] * v_m[row] * v_m[col].conj()
+            for m in range(k):
+                if grad_eigenvalues[m] != 0:
+                    # v_m[row] * conj(v_m[col]) -- PyTorch's VJP conjugates the
+                    # analytic conj(v_m[row]) * v_m[col]; no-op on real, correct
+                    # and phase-invariant for complex Hermitian.
+                    v_m = eigenvectors[:, m]
+                    grad_val += grad_eigenvalues[m] * v_m[row] * v_m[col].conj()
         
         # Handle eigenvector gradients if needed (more complex, skip for now)
         # The eigenvector gradient requires solving (A - λI) @ dv = ...
+        if torch.is_grad_enabled():
+            from ..linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "SparseTensor.eigsh() / eigs()", grad_val, val, grad_eigenvalues,
+                reason="its backward pass differentiates eigenvalues only (not eigenvectors), "
+                       "so a second derivative (create_graph=True) would be wrong.")
         
         return grad_val, None, None, None, None, None, None, None
 
@@ -410,9 +408,15 @@ class SparseSolveFunction(Function):
         # Adjoint system uses the conjugate transpose A^H (= conj(A)^T), not
         # just A^T. For real matrices .conj() is a no-op so this is unchanged;
         # for complex it makes the Wirtinger gradient correct.
-        grad_b = scipy_solve(val.conj(), col, row, (shape[1], shape[0]), grad_u,
-                            method=method, atol=atol, maxiter=maxiter)
-        grad_val = -grad_b[row] * u[col].conj()
+        with torch.no_grad():
+            grad_b = scipy_solve(val.conj(), col, row, (shape[1], shape[0]), grad_u,
+                                method=method, atol=atol, maxiter=maxiter)
+            grad_val = -grad_b[row] * u[col].conj()
+        if torch.is_grad_enabled():
+            from ..linear_solve import _first_derivative_only
+            what = f"SparseSolveFunction with backend='scipy' (method '{method}')"
+            grad_val = _first_derivative_only(what, grad_val, val, grad_u, u)
+            grad_b = _first_derivative_only(what, grad_b, val, grad_u)
         return grad_val, None, None, None, grad_b, None, None, None
 
 
@@ -574,7 +578,7 @@ class NonlinearSolveFunction(Function):
 
     @staticmethod
     def backward(ctx, grad_u):
-        from ..linear_solve import _adjoint_solve, spsolve
+        from ..linear_solve import _adjoint_solve, _first_derivative_only, spsolve
 
         saved = ctx.saved_tensors
         u = saved[0]
@@ -601,30 +605,31 @@ class NonlinearSolveFunction(Function):
         # --- Jacobian J = dF/du at u* (detached) for the adjoint solve. ---
         val_d = val.detach()
         params_d = tuple(p.detach() if torch.is_tensor(p) else p for p in params)
-        if jac_fn is not None:
-            jval, jrow, jcol, jshape = jac_fn(u, val_d, *params_d)
-        else:
-            with torch.enable_grad():
-                u_var = u.detach().requires_grad_(True)
-                J = torch.autograd.functional.jacobian(
-                    lambda uu: residual_fn(uu, val_d, *params_d), u_var,
-                    create_graph=False, vectorize=True,
-                )
-            J = J.reshape(n, n)
-            jrow, jcol = torch.nonzero(J.abs() > 0, as_tuple=True)
-            if jrow.numel() == 0:
-                jrow = torch.arange(n, device=J.device)
-                jcol = jrow.clone()
-            jval = J[jrow, jcol]
-            jshape = (n, n)
+        with torch.no_grad():
+            if jac_fn is not None:
+                jval, jrow, jcol, jshape = jac_fn(u, val_d, *params_d)
+            else:
+                with torch.enable_grad():
+                    u_var = u.detach().requires_grad_(True)
+                    J = torch.autograd.functional.jacobian(
+                        lambda uu: residual_fn(uu, val_d, *params_d), u_var,
+                        create_graph=False, vectorize=True,
+                    )
+                J = J.reshape(n, n)
+                jrow, jcol = torch.nonzero(J.abs() > 0, as_tuple=True)
+                if jrow.numel() == 0:
+                    jrow = torch.arange(n, device=J.device)
+                    jcol = jrow.clone()
+                jval = J[jrow, jcol]
+                jshape = (n, n)
 
-        # Adjoint solve  J^T lambda = grad_u  (swap row/col, conj for complex).
-        # Scale-invariant: grad_u is a gradient, so an absolute stopping floor
-        # must not reach it (see linear_solve._adjoint_solve).
-        lam = _adjoint_solve(
-            lambda rhs: spsolve(jval.conj(), jcol, jrow, (jshape[1], jshape[0]), rhs,
-                                backend=ctx.linear_solver, method=ctx.linear_method),
-            grad_u)
+            # Adjoint solve  J^T lambda = grad_u  (swap row/col, conj for complex).
+            # Scale-invariant: grad_u is a gradient, so an absolute stopping floor
+            # must not reach it (see linear_solve._adjoint_solve).
+            lam = _adjoint_solve(
+                lambda rhs: spsolve(jval.conj(), jcol, jrow, (jshape[1], jshape[0]), rhs,
+                                    backend=ctx.linear_solver, method=ctx.linear_method),
+                grad_u)
 
         # dL/dtheta = -(dF/dtheta)^T lambda  via one VJP through F at u*.
         with torch.enable_grad():
@@ -660,6 +665,18 @@ class NonlinearSolveFunction(Function):
                         grad_val = g
                     else:
                         grad_params_map[idx] = g
+
+        if torch.is_grad_enabled():
+            from ..linear_solve import _first_derivative_only
+            what = "SparseTensor.nonlinear_solve()"
+            reason = (
+                "its backward pass evaluates the implicit-function adjoint outside the "
+                "autograd graph, so a second derivative (create_graph=True) is not supported."
+            )
+            deps = (grad_u, val, *tensor_params)
+            grad_val = _first_derivative_only(what, grad_val, *deps, reason=reason)
+            for idx, g in list(grad_params_map.items()):
+                grad_params_map[idx] = _first_derivative_only(what, g, *deps, reason=reason)
 
         # Assemble output gradient tuple aligned with forward's signature:
         # (u0, num_params, residual_fn, jac_fn, row, col, shape,
@@ -723,24 +740,37 @@ class SparseSparseMatmulFunction(Function):
         grad_val_a = None
         grad_val_b = None
 
-        if ctx.needs_input_grad[0]:
-            # grad_A = (grad_C @ B^T)[A_row, A_col]
-            # Keep sparse end-to-end; never materialise an (M, K) dense.
-            grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
-            B_T_coo = torch.sparse_coo_tensor(
-                torch.stack([col_b, row_b]), val_b, (N, K)
-            ).coalesce()
-            grad_A_sparse = torch.sparse.mm(grad_C_coo, B_T_coo)
-            grad_val_a = _gather_sparse_at_coords(grad_A_sparse, row_a, col_a, K)
+        with torch.no_grad():
+            if ctx.needs_input_grad[0]:
+                # grad_A = (grad_C @ B^T)[A_row, A_col]
+                # Keep sparse end-to-end; never materialise an (M, K) dense.
+                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
+                B_T_coo = torch.sparse_coo_tensor(
+                    torch.stack([col_b, row_b]), val_b, (N, K)
+                ).coalesce()
+                grad_A_sparse = torch.sparse.mm(grad_C_coo, B_T_coo)
+                grad_val_a = _gather_sparse_at_coords(grad_A_sparse, row_a, col_a, K)
 
-        if ctx.needs_input_grad[4]:
-            # grad_B = (A^T @ grad_C)[B_row, B_col]
-            A_T_coo = torch.sparse_coo_tensor(
-                torch.stack([col_a, row_a]), val_a, (K, M)
-            ).coalesce()
-            grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
-            grad_B_sparse = torch.sparse.mm(A_T_coo, grad_C_coo)
-            grad_val_b = _gather_sparse_at_coords(grad_B_sparse, row_b, col_b, N)
+            if ctx.needs_input_grad[4]:
+                # grad_B = (A^T @ grad_C)[B_row, B_col]
+                A_T_coo = torch.sparse_coo_tensor(
+                    torch.stack([col_a, row_a]), val_a, (K, M)
+                ).coalesce()
+                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
+                grad_B_sparse = torch.sparse.mm(A_T_coo, grad_C_coo)
+                grad_val_b = _gather_sparse_at_coords(grad_B_sparse, row_b, col_b, N)
+
+        if torch.is_grad_enabled():
+            from ..linear_solve import _first_derivative_only
+            what = "SparseTensor @ SparseTensor"
+            reason = (
+                "its backward pass computes sparse-sparse products outside the autograd graph, "
+                "so a second derivative (create_graph=True) is not supported."
+            )
+            grad_val_a = _first_derivative_only(
+                what, grad_val_a, grad_C_values, val_b, reason=reason)
+            grad_val_b = _first_derivative_only(
+                what, grad_val_b, val_a, grad_C_values, reason=reason)
 
         return grad_val_a, None, None, None, grad_val_b, None, None, None
 
@@ -837,14 +867,23 @@ class SvdAdjoint(Function):
                 RuntimeWarning, stacklevel=2,
             )
 
-        if grad_S is None or float(grad_S.abs().max()) == 0.0:
-            return torch.zeros_like(val), None, None, None, None, None, None
+        with torch.no_grad():
+            if grad_S is None or float(grad_S.abs().max()) == 0.0:
+                grad_val = torch.zeros_like(val)
+            else:
+                # ∂σ_i / ∂A = u_i v_i^T, so for each nnz (row[k], col[k]):
+                #   grad_val[k] = Σ_i grad_S[i] * U[row[k], i] * Vt[i, col[k]]
+                # gather_fn implements this; for distributed it maps local CSR
+                # row/col into global indices before indexing U / Vt.
+                grad_val = ctx.gather_fn(U, S, Vt, grad_S)
 
-        # ∂σ_i / ∂A = u_i v_i^T, so for each nnz (row[k], col[k]):
-        #   grad_val[k] = Σ_i grad_S[i] * U[row[k], i] * Vt[i, col[k]]
-        # gather_fn implements this; for distributed it maps local CSR
-        # row/col into global indices before indexing U / Vt.
-        grad_val = ctx.gather_fn(U, S, Vt, grad_S)
+        if torch.is_grad_enabled():
+            from ..linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "SparseTensor.svd()", grad_val, val, grad_S, grad_U, grad_Vt,
+                reason="its backward pass differentiates singular values only "
+                       "(not singular vectors), so a second derivative "
+                       "(create_graph=True) would be wrong.")
         return grad_val, None, None, None, None, None, None
 
 

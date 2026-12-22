@@ -677,11 +677,61 @@ PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,�
 ``adjoint_*`` 字段来自伴随求解。
 单个右端项的 CG 还在 ``info.residual_norms`` 中保存各次迭代的残差范数。
 
-PyTorch 后端(每种方法,有无预处理器均可)和 PyAMG 的梯度可以再次求导
-( ``create_graph=True`` ,例如 Hessian 向量积):反向传播用同一个可微的求解来解伴随
-系统,因此二阶导数同样来自伴随方法,而不对迭代过程求导。SciPy 后端在计算图之外求解
-其伴随系统:对它的梯度再求导会抛出 ``RuntimeError``。其他后端(cuDSS、AmgX、
-STRUMPACK)尚不支持二阶导数:不要对它们的梯度再求导。
+二阶导数（ ``create_graph=True`` ）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``torch_sla`` 中每个可微操作要么计算精确的二阶导数（Hessian 向量积、
+``gradgradcheck`` ），要么在所有求导路径（ ``.backward()`` 、
+``torch.autograd.grad`` 、 ``allow_unused=True`` ，以及损失经由另一条路径同样到达
+同一输入）上统一抛出 ``RuntimeError`` 。带 ``create_graph=True`` 的一阶导数在所有
+路径上均正常返回。
+
+.. list-table:: 各后端与操作的二阶导数支持情况
+   :header-rows: 1
+   :widths: 34 22 44
+
+   * - 后端 / 操作
+     - 二阶导数
+     - 实现方式 / 说明
+   * - ``solve`` / ``spsolve`` ， ``backend="pytorch"``
+     - 支持
+     - 通过 ``SparseLinearSolvePyTorch`` 对伴随求解求导（所有方法，有无预处理器均可）。
+   * - ``solve`` / ``spsolve`` ， ``backend="pyamg"``
+     - 支持
+     - 通过 ``SparseLinearSolvePyAMG`` 对伴随求解求导（Ruge-Stuben 与 smoothed aggregation）。
+   * - ``solve`` / ``spsolve`` ， ``backend="pardiso"``
+     - 支持
+     - 经由 :class:`~torch_sla.SparseFactorization` 复用 Cholesky 因子对伴随求解求导。
+   * - :meth:`SparseTensor.factorize` + ``.solve()`` （ ``scipy`` 、 ``cudss`` 、 ``pardiso`` ）
+     - 支持
+     - 通过保留的分解因子（ ``_FactorizationSolve`` ）对伴随求解求导。
+   * - ``solve`` / ``spsolve`` ， ``backend="scipy"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行；需要二阶导数请改用 ``A.factorize(backend="scipy").solve(b)`` 或 ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"`` 。
+   * - ``solve`` / ``spsolve`` ， ``backend="cudss"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行；需要二阶导数请改用 ``A.factorize(backend="cudss").solve(b)`` 或 ``backend="pytorch"`` / ``"pyamg"`` 。
+   * - ``solve`` / ``spsolve`` ， ``backend="amgx"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行。
+   * - ``solve`` / ``spsolve`` ， ``backend="strumpack"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行。
+   * - :func:`~torch_sla.spsolve_batch_same_layout`
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行；需要二阶导数请使用支持二阶导数后端的 :meth:`SparseTensor.solve_batch` 。
+   * - :func:`~torch_sla.galerkin_product` 、 ``SparseTensor @ SparseTensor``
+     - 抛出 ``RuntimeError``
+     - 稀疏-稀疏反向传播在计算图之外运行。
+   * - ``SparseTensor.det()`` 、 ``logdet(method="hutchinson")`` 、 ``eigsh()`` 、 ``eigs()`` 、 ``svd()``
+     - 抛出 ``RuntimeError``
+     - 仅支持一阶伴随导数（不对 ``A^{-T}`` / 特征向量 / 奇异向量求导）。
+   * - :func:`~torch_sla.nonlinear_solve` 、 ``SparseTensor.nonlinear_solve()`` 、 :func:`~torch_sla.vi_solve`
+     - 抛出 ``RuntimeError``
+     - 隐函数伴随求解在计算图之外运行。
+   * - ``SparseTensor @ dense`` 、 ``dense @ SparseTensor`` 、逐元素运算与归约
+     - 支持
+     - 原生 PyTorch 自动求导。
 
 ----
 

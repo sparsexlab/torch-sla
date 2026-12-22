@@ -19,9 +19,9 @@ sorts an operand again.
 from __future__ import annotations
 
 import torch
-from torch.autograd.function import once_differentiable
 
 from .core import SparseTensor
+from ..linear_solve import _first_derivative_only
 
 __all__ = ["galerkin_product"]
 
@@ -98,8 +98,10 @@ def galerkin_product(
     Its entries ``(i, j)`` and ``(j, i)`` are sums of the same products in
     different orders.
 
-    *Gradients.* Differentiable with respect to the values of ``A``, ``P``
-    and ``R`` (first derivatives: the backward pass is not differentiable).
+    *Gradients.* Differentiable once with respect to the values of ``A``, ``P``
+    and ``R``: differentiating the gradients a second time (``create_graph=True``)
+    raises ``RuntimeError`` through both ``.backward()`` and
+    ``torch.autograd.grad``.
     The backward pass samples the products :math:`R^H G P^H` (for ``A``),
     :math:`A^H R^H G` (for ``P``) and :math:`G P^H A^H` (for ``R``) at the
     entries of the operand, in blocks of rows in the same way, ``G`` the
@@ -179,15 +181,16 @@ class _GalerkinProduct(torch.autograd.Function):
         return val, row, col
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g_val, _g_row, _g_col):
-        _ = ctx.saved_tensors                           # raises if a given value was changed in place
+        saved = ctx.saved_tensors                       # raises if a given value was changed in place
+        a_val, p_val = saved[0], saved[1]
+        r_val = None if ctx.r_is_p else saved[2]
         A, P, R = ctx.A, ctx.P, ctx.R
         row, col, shape = ctx.result
         budget = ctx.max_products
-        G = _Sorted(row, col, g_val.to(A.val.dtype), shape)
         grad_a = grad_p = grad_r = None
         with torch.no_grad():
+            G = _Sorted(row, col, g_val.to(A.val.dtype), shape)
             if ctx.needs_input_grad[0]:
                 # dL/dA = R^H G P^H at the entries of A
                 grad_a = A.scatter_back(_triple(R.adjoint(), G, P.adjoint(), budget, sample=A))
@@ -200,6 +203,16 @@ class _GalerkinProduct(torch.autograd.Function):
             if ctx.needs_input_grad[2]:
                 # dL/dR = G P^H A^H at the entries of R
                 grad_r = R.scatter_back(_triple(G, P.adjoint(), A.adjoint(), budget, sample=R))
+        if torch.is_grad_enabled():
+            what = "galerkin_product"
+            reason = (
+                "its backward pass computes the sampled products outside the autograd graph, "
+                "so a second derivative (create_graph=True) is not supported."
+            )
+            grad_a = _first_derivative_only(what, grad_a, g_val, p_val, r_val, reason=reason)
+            deps_p = (g_val, a_val, p_val) if ctx.r_is_p else (g_val, a_val, r_val)
+            grad_p = _first_derivative_only(what, grad_p, *deps_p, reason=reason)
+            grad_r = _first_derivative_only(what, grad_r, g_val, a_val, p_val, reason=reason)
         return grad_a, grad_p, grad_r, None, None, None, None
 
 

@@ -47,7 +47,7 @@ from typing import Callable, Optional, Tuple, Union, Dict, Any
 import warnings
 
 from ._line_search import bisection_line_search, directional_derivative, resolve_line_search
-from .linear_solve import spsolve
+from .linear_solve import _first_derivative_only, spsolve
 
 
 class NonlinearSolveAdjoint(Function):
@@ -180,19 +180,17 @@ class NonlinearSolveAdjoint(Function):
             else:
                 params_for_backward.append(params_no_grad[i])  # use cached non-grad param
         
-        # Enable gradient computation (backward is called in no_grad context)
+        # Step 1: Solve adjoint equation (∂F/∂u)ᵀ · λ = grad_u (outside the graph).
+        lambda_adj = _solve_adjoint_system(
+            u, params_for_backward, residual_fn, jacobian_fn, grad_u,
+            linear_solver=ctx.linear_solver,
+            linear_method=ctx.linear_method,
+            tol=ctx.tol, atol=ctx.atol
+        )
+
+        # Step 2: Compute ∂L/∂θ = -λᵀ · ∂F/∂θ for each parameter
+        grad_params = []
         with torch.enable_grad():
-            # Step 1: Solve adjoint equation (∂F/∂u)ᵀ · λ = grad_u
-            lambda_adj = _solve_adjoint_system(
-                u, params_for_backward, residual_fn, jacobian_fn, grad_u,
-                linear_solver=ctx.linear_solver, 
-                linear_method=ctx.linear_method,
-                tol=ctx.tol, atol=ctx.atol
-            )
-            
-            # Step 2: Compute ∂L/∂θ = -λᵀ · ∂F/∂θ for each parameter
-            grad_params = []
-            
             # Setup variables for gradient computation
             u_var = u.detach().requires_grad_(True)
             params_var = []
@@ -201,28 +199,39 @@ class NonlinearSolveAdjoint(Function):
                     params_var.append(params_for_backward[i].detach().requires_grad_(True))
                 else:
                     params_var.append(params_for_backward[i])
-            
+
             # Compute F(u, θ) with gradient tracking
             F = residual_fn(u_var, *params_var)
-            
+
             # Compute gradients for each parameter
             for i, requires_grad in enumerate(param_requires_grad):
                 if requires_grad:
                     # ∂L/∂θᵢ = -λᵀ · ∂F/∂θᵢ
                     grad_p = torch.autograd.grad(
-                        F, params_var[i], 
+                        F, params_var[i],
                         grad_outputs=lambda_adj,
                         retain_graph=True,
                         allow_unused=True
                     )[0]
-                    
+
                     if grad_p is not None:
                         grad_params.append(-grad_p)
                     else:
                         grad_params.append(None)
                 else:
                     grad_params.append(None)
-        
+
+        what = "nonlinear_solve"
+        reason = (
+            "its backward pass evaluates the implicit-function adjoint outside the "
+            "autograd graph, so a second derivative (create_graph=True) is not supported."
+        )
+        deps = (grad_u, u, *param_tensors)
+        grad_params = [
+            _first_derivative_only(what, g, *deps, reason=reason) if g is not None else None
+            for g in grad_params
+        ]
+
         # Return: (grad_u0, grad_num_params, *grad_params, grad_config)
         # grad_u0 = None, grad_num_params = None, grad_config = None
         return (None, None) + tuple(grad_params) + (None,)
@@ -526,58 +535,64 @@ def _solve_adjoint_system(
     # absolute floor (``atol`` in the CG loop, ``max(atol, rtol*||b||)`` inside
     # ``spsolve``), which does not scale: as the outer optimisation converges
     # ||dL/du|| shrinks past the floor and the solve returns zero before doing
-    # any work, silently killing the gradient. Normalise here and undo it at the
-    # single return below. See ``linear_solve._adjoint_solve``.
-    rhs_scale = rhs.norm()
-    rhs = rhs / torch.where(rhs_scale > 0, rhs_scale, torch.ones_like(rhs_scale))
-    
-    if jacobian_fn is not None:
-        # Explicit Jacobian: transpose and solve
-        val, row, col, shape = jacobian_fn(u, *params)
-        # Transpose: swap row and col
-        lambda_adj = spsolve(val, col, row, (shape[1], shape[0]), rhs,
-                            backend=linear_solver, method=linear_method,
-                            tol=tol, maxiter=max(100, n // 10))
-    else:
-        # Jacobian-free: use CG with Jᵀv products
-        def matvec_transpose(v):
-            """Compute Jᵀ @ v using autograd."""
-            u_var = u.detach().requires_grad_(True)
-            F = residual_fn(u_var, *params)
-            
-            # For Jᵀv, we use the identity: Jᵀv = ∂(v·F)/∂u
-            vF = torch.dot(v.flatten(), F.flatten())
-            Jtv = torch.autograd.grad(vF, u_var, retain_graph=False)[0]
-            return Jtv
-        
-        # CG for Jᵀ @ λ = rhs
-        lambda_adj = torch.zeros_like(rhs)
-        r = rhs.clone()
-        p = r.clone()
-        rs_old = torch.dot(r.flatten(), r.flatten())
-        
-        for i in range(max(100, n // 10)):
-            Ap = matvec_transpose(p)
-            pAp = torch.dot(p.flatten(), Ap.flatten())
-            
-            if abs(pAp) < 1e-30:
-                break
-            
-            alpha = rs_old / pAp
-            lambda_adj = lambda_adj + alpha * p
-            r = r - alpha * Ap
-            
-            rs_new = torch.dot(r.flatten(), r.flatten())
-            
-            if torch.sqrt(rs_new) < tol * torch.norm(rhs) + atol:
-                break
-            
-            beta = rs_new / rs_old
-            p = r + beta * p
-            rs_old = rs_new
+    # any work, silently killing the gradient. Normalise here with a detached
+    # scale and undo it at the single return below. See
+    # ``linear_solve._adjoint_solve``.
+    with torch.no_grad():
+        rhs_d = rhs.detach()
+        rhs_scale = rhs_d.norm()
+        rhs = rhs_d / torch.where(rhs_scale > 0, rhs_scale, torch.ones_like(rhs_scale))
+        u_d = u.detach()
+        params_d = tuple(p.detach() if isinstance(p, Tensor) else p for p in params)
 
-    # Undo the normalisation applied to ``rhs`` above. A zero rhs stays zero.
-    return lambda_adj * rhs_scale
+        if jacobian_fn is not None:
+            # Explicit Jacobian: transpose and solve
+            val, row, col, shape = jacobian_fn(u_d, *params_d)
+            # Transpose: swap row and col
+            lambda_adj = spsolve(val.detach(), col, row, (shape[1], shape[0]), rhs,
+                                 backend=linear_solver, method=linear_method,
+                                 tol=tol, maxiter=max(100, n // 10))
+        else:
+            # Jacobian-free: use CG with Jᵀv products
+            def matvec_transpose(v):
+                """Compute Jᵀ @ v using autograd."""
+                with torch.enable_grad():
+                    u_var = u_d.requires_grad_(True)
+                    F = residual_fn(u_var, *params_d)
+
+                    # For Jᵀv, we use the identity: Jᵀv = ∂(v·F)/∂u
+                    vF = torch.dot(v.flatten(), F.flatten())
+                    Jtv = torch.autograd.grad(vF, u_var, retain_graph=False)[0]
+                return Jtv
+
+            # CG for Jᵀ @ λ = rhs
+            lambda_adj = torch.zeros_like(rhs)
+            r = rhs.clone()
+            p = r.clone()
+            rs_old = torch.dot(r.flatten(), r.flatten())
+
+            for i in range(max(100, n // 10)):
+                Ap = matvec_transpose(p)
+                pAp = torch.dot(p.flatten(), Ap.flatten())
+
+                if abs(pAp) < 1e-30:
+                    break
+
+                alpha = rs_old / pAp
+                lambda_adj = lambda_adj + alpha * p
+                r = r - alpha * Ap
+
+                rs_new = torch.dot(r.flatten(), r.flatten())
+
+                if torch.sqrt(rs_new) < tol * torch.norm(rhs) + atol:
+                    break
+
+                beta = rs_new / rs_old
+                p = r + beta * p
+                rs_old = rs_new
+
+        # Undo the normalisation applied to ``rhs`` above. A zero rhs stays zero.
+        return lambda_adj * rhs_scale
 
 
 def _armijo_line_search(

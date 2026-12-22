@@ -34,7 +34,7 @@ from torch import Tensor
 from torch.autograd import Function
 
 from ._line_search import bisection_line_search, resolve_line_search
-from .linear_solve import spsolve
+from .linear_solve import _first_derivative_only, spsolve
 
 __all__ = ["vi_solve", "VISolveAdjoint"]
 
@@ -342,20 +342,20 @@ class VISolveAdjoint(Function):
         params_detached = tuple(p.detach() if isinstance(p, Tensor) else p for p in params)
 
         # adjoint: [J_II 0; 0 I]^T lambda = [g_I; 0]
-        rhs = torch.where(keep, grad_u, torch.zeros_like(grad_u))
-        J = None
-        if jacobian_fn is not None:
-            with torch.no_grad():
+        with torch.no_grad():
+            rhs = torch.where(keep, grad_u, torch.zeros_like(grad_u))
+            J = None
+            if jacobian_fn is not None:
                 val, row, col = _as_coo(jacobian_fn(u, *params_detached), n)
-            rv, rr, rc = _reduced_coo(val.detach(), row, col, keep, n)
-            lam = _linear_solve(cfg, rv, rc, rr, n, rhs)  # transpose: swap row and col
-            J = (val.detach(), row, col)
-        else:
-            def matvec_t(v):
-                JTv = _vjp(residual_fn, u, params_detached, torch.where(keep, v, torch.zeros_like(v)))
-                return torch.where(keep, JTv, v)
-            lam = _krylov_solve(cfg, matvec_t, n, rhs)
-        lam = torch.where(keep, lam, torch.zeros_like(lam))
+                rv, rr, rc = _reduced_coo(val.detach(), row, col, keep, n)
+                lam = _linear_solve(cfg, rv, rc, rr, n, rhs)  # transpose: swap row and col
+                J = (val.detach(), row, col)
+            else:
+                def matvec_t(v):
+                    JTv = _vjp(residual_fn, u, params_detached, torch.where(keep, v, torch.zeros_like(v)))
+                    return torch.where(keep, JTv, v)
+                lam = _krylov_solve(cfg, matvec_t, n, rhs)
+            lam = torch.where(keep, lam, torch.zeros_like(lam))
 
         grads_params = [None] * len(params)
         if any(need_params):
@@ -374,18 +374,33 @@ class VISolveAdjoint(Function):
 
         grad_lower = grad_upper = None
         if need_lower or need_upper:
-            if J is not None:
-                val, row, col = J
-                JTlam = torch.zeros_like(lam).index_add_(0, col, val * lam[row])
-            else:
-                JTlam = _vjp(residual_fn, u, params_detached, lam)
-            g_bound = grad_u - JTlam
-            zero = torch.zeros_like(g_bound)
-            if need_lower:
-                # fixed components (lower == upper) report to `lower` only
-                grad_lower = torch.where(ctx.at_lower | ctx.fixed, g_bound, zero)
-            if need_upper:
-                grad_upper = torch.where(ctx.at_upper, g_bound, zero)
+            with torch.no_grad():
+                if J is not None:
+                    val, row, col = J
+                    JTlam = torch.zeros_like(lam).index_add_(0, col, val * lam[row])
+                else:
+                    JTlam = _vjp(residual_fn, u, params_detached, lam)
+                g_bound = grad_u - JTlam
+                zero = torch.zeros_like(g_bound)
+                if need_lower:
+                    # fixed components (lower == upper) report to `lower` only
+                    grad_lower = torch.where(ctx.at_lower | ctx.fixed, g_bound, zero)
+                if need_upper:
+                    grad_upper = torch.where(ctx.at_upper, g_bound, zero)
+
+        what = "vi_solve"
+        reason = (
+            "its backward pass evaluates the active-set implicit-function adjoint "
+            "outside the autograd graph, so a second derivative (create_graph=True) "
+            "is not supported."
+        )
+        deps = (grad_u, u, *tensors)
+        grad_lower = _first_derivative_only(what, grad_lower, *deps, reason=reason)
+        grad_upper = _first_derivative_only(what, grad_upper, *deps, reason=reason)
+        grads_params = [
+            _first_derivative_only(what, g, *deps, reason=reason) if g is not None else None
+            for g in grads_params
+        ]
         return (None, grad_lower, grad_upper, None, *grads_params)
 
 

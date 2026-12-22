@@ -138,6 +138,26 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Consistent second-derivative behaviour across every autograd path**: every
+  custom `torch.autograd.Function` in `torch_sla` now either computes exact
+  second derivatives (`backend="pytorch"`, `backend="pyamg"`,
+  `backend="pardiso"`, and `SparseTensor.factorize().solve()` across
+  `scipy` / `cudss` / `pardiso`) or raises a clear `RuntimeError` via
+  `_first_derivative_only` through every differentiation route
+  (`.backward()`, `torch.autograd.grad`, `allow_unused=True`, and losses
+  that also reach the inputs by another path). Code that previously returned
+  silent wrong numbers, zeros, `None` or internal PyTorch errors on
+  `create_graph=True` now raises `RuntimeError`:
+  `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or
+  `"strumpack"`; `SparseSolveFunction`; `spsolve_batch_same_layout`;
+  `galerkin_product` (replaces `@once_differentiable`, which left
+  `torch.autograd.grad` gaps); `SparseTensor @ SparseTensor`;
+  `SparseTensor.det()`; `logdet(method="hutchinson")`;
+  `SparseTensor.eigsh()` / `eigs()`; `SparseTensor.svd()`;
+  `nonlinear_solve`; `SparseTensor.nonlinear_solve()`; and `vi_solve`.
+  First derivatives (both with `create_graph=False` and `create_graph=True`)
+  and forward results are unchanged. `nonlinear_solve._solve_adjoint_system`
+  now detaches its norm scale outside the autograd graph.
 - `line_search` of the Newton solvers is validated: anything but a `bool`,
   `"backtracking"` or `"bisection"` raises `ValueError` (integers such as `1`
   used to be taken as truthy).
