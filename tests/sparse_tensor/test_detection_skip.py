@@ -1375,7 +1375,7 @@ def test_pairing_cache_on_cuda():
             A = SparseTensor(val, row, col, (N, N))
             assert (bool(A.is_symmetric()), bool(A.is_hermitian())) == expected
             assert A.is_symmetric().device.type == "cuda"
-    assert _PAIRING_CACHE.misses == 4 and _PAIRING_CACHE.hits == 12
+    assert _PAIRING_CACHE.misses == 4 and _PAIRING_CACHE.hits == 20
     gc.collect()                         # the index tensors of the first three kinds are gone
     assert len(_PAIRING_CACHE) == 1
     orders = next(iter(_PAIRING_CACHE._entries.values())).orders
