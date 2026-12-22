@@ -988,6 +988,10 @@ SpMV plus all-reduce dot products, every vector kept rank-local. Sugar over
 
 **Available on** :class:`~torch_sla.DSparseTensor`. Least-squares variants:
 :meth:`~torch_sla.DSparseTensor.lsqr`, :meth:`~torch_sla.DSparseTensor.lsmr`.
+If ``D._local_tensor`` is modified in place, call
+:func:`~torch_sla.distributed.invalidate_precond_cache` collectively on all
+ranks so cached local CSR matrices, preconditioners, and global views are
+rebuilt.
 
 **API** :meth:`~torch_sla.DSparseTensor.solve`.
 

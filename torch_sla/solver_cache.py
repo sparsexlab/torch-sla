@@ -443,12 +443,14 @@ class SolverCache:
         value = build()
 
         # Confirm after build() that caller tensors still equal the pre-build
-        # snapshots (both _version when available and exact torch.equal).
+        # snapshots (checking each non-inference tensor's _version on its own
+        # as well as exact torch.equal).
         cacheable = True
         for (val, row, col), vers, snap in zip(probes, pre_versions, pre_snapshots):
-            if None not in vers and (
-                _tensor_version(val), _tensor_version(row), _tensor_version(col)
-            ) != vers:
+            if any(
+                v0 is not None and _tensor_version(t) != v0
+                for t, v0 in zip((val, row, col), vers)
+            ):
                 cacheable = False
                 break
             if not snap.same_content(val, row, col):

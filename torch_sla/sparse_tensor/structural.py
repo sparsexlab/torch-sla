@@ -18,8 +18,44 @@ from .core import SparseTensor  # noqa: E402  # cross-module use
 _MISS = object()
 
 
+def _clone_plain(t: torch.Tensor) -> torch.Tensor:
+    """Private detached, resolved, minimal contiguous copy of ``t``."""
+    with torch.inference_mode(False), torch.no_grad():
+        return t.detach().resolve_conj().resolve_neg().clone(
+            memory_format=torch.contiguous_format
+        )
+
+
+def _same_tensor(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Exact element-wise equality after checking dtype, device, and shape."""
+    if a.dtype != b.dtype or a.device != b.device or a.shape != b.shape:
+        return False
+    with torch.no_grad():
+        return bool(torch.equal(a, b))
+
+
+def _tensor_version(t: torch.Tensor) -> Optional[int]:
+    """Return ``t._version`` for ordinary tensors, or ``None`` for inference
+    tensors / wrappers without a version counter."""
+    if not isinstance(t, torch.Tensor) or t.is_inference():
+        return None
+    try:
+        return t._version
+    except RuntimeError:
+        return None
+
+
 class _PairingEntry:
-    __slots__ = ("serial", "row_ref", "col_ref", "versions", "orders", "nbytes")
+    __slots__ = (
+        "serial",
+        "row_ref",
+        "col_ref",
+        "versions",
+        "row_clone",
+        "col_clone",
+        "orders",
+        "nbytes",
+    )
 
 
 class _PairingCache:
@@ -35,29 +71,25 @@ class _PairingCache:
     ``SparseTensor`` built on the same ``row`` / ``col`` tensors (an assembly
     loop, a time loop, a batch of values) only gathers and compares values.
 
-    - An entry is found **by identity only**: the very ``row`` and ``col``
-      objects it was computed from (held through weak references), unchanged
-      since (their ``_version`` counters), and the same ``N``. Contents are
-      never compared: equal copies of the indices miss, and a miss costs what
-      the test costs without the cache.
-    - A change that does not move ``_version`` -- a write through ``.data``,
-      through a NumPy array sharing the memory, or through a raw pointer -- is
-      **not detected**, and the stale pairing is used.
-      ``is_symmetric(force_recompute=True)`` (or ``is_hermitian``) recomputes
-      it and replaces the entry; :meth:`clear` drops everything.
+    - Entries are indexed by ``(id(row), id(col), N)`` (equal copies of the
+      indices miss) and ``_version`` counters are checked to reject modified
+      tensors quickly, **never** to accept a hit: every hit confirms that
+      ``row`` and ``col`` still equal private detached clones stored with the
+      entry via ``torch.equal``. Writes through ``.data``, shared NumPy
+      buffers, or raw pointers are therefore detected automatically.
     - Index tensors created under :func:`torch.inference_mode` have no version
       counter and are never cached.
-    - At most ``max_entries`` entries (8) and ``max_bytes`` bytes of order
-      tensors in total (256 MiB, on the device of the indices); the least
-      recently used goes first, and a pairing larger than ``max_bytes`` is not
-      kept. An entry is removed as soon as its ``row`` or ``col`` tensor is
-      freed (weak-reference callbacks), so that its order tensors do not stay
-      on the device.
+    - At most ``max_entries`` entries (8) and ``max_bytes`` bytes of cached
+      tensors in total (512 MiB for order tensors plus index clones, on the
+      device of the indices); the least recently used goes first, and an entry
+      larger than ``max_bytes`` is not kept. An entry is removed as soon as
+      its ``row`` or ``col`` tensor is freed (weak-reference callbacks), so
+      that its tensors do not stay on the device.
     - Thread safe: one :class:`threading.RLock` (re-entrant, because a
       weak-reference callback can run in a thread that holds it).
     """
 
-    def __init__(self, max_entries: int = 8, max_bytes: int = 256 * 2**20):
+    def __init__(self, max_entries: int = 8, max_bytes: int = 512 * 2**20):
         self.max_entries = max_entries
         self.max_bytes = max_bytes
         self.hits = 0
@@ -73,7 +105,7 @@ class _PairingCache:
 
     @property
     def nbytes(self) -> int:
-        """Bytes of the order tensors held."""
+        """Bytes of the order and index-clone tensors held."""
         with self._lock:
             return self._nbytes
 
@@ -89,34 +121,44 @@ class _PairingCache:
     def versions(row, col):
         """The ``_version`` counters of ``row`` and ``col``, or ``None`` when
         they cannot be cached (inference tensors have no version counter)."""
-        if not (isinstance(row, torch.Tensor) and isinstance(col, torch.Tensor)):
+        rv = _tensor_version(row)
+        cv = _tensor_version(col)
+        if rv is None or cv is None:
             return None
-        if row.is_inference() or col.is_inference():
-            return None
-        try:
-            return (row._version, col._version)
-        except RuntimeError:            # tensor wrappers without a version counter
-            return None
+        return (rv, cv)
 
     def get(self, row, col, n: int, versions):
-        """The pairing stored for these objects, or ``_MISS``."""
+        """The pairing stored for these objects after exact index comparison,
+        or ``_MISS``."""
         key = (id(row), id(col), n)
         with self._lock:
             entry = self._entries.get(key)
-            if (entry is not None and entry.row_ref() is row and entry.col_ref() is col
-                    and entry.versions == versions):
+            if (
+                entry is not None
+                and entry.row_ref() is row
+                and entry.col_ref() is col
+                and entry.versions == versions
+                and _same_tensor(row, entry.row_clone)
+                and (col is row or _same_tensor(col, entry.col_clone))
+            ):
                 self._entries.move_to_end(key)
                 self.hits += 1
                 return entry.orders
-            if entry is not None:       # changed in place, or a dead object's id reused
+            if entry is not None:       # changed in place / via .data / NumPy, or id reused
                 self._discard(key, entry.serial)
             self.misses += 1
             return _MISS
 
-    def put(self, row, col, n: int, versions, orders) -> None:
+    def put(self, row, col, n: int, versions, orders,
+            row_clone: torch.Tensor, col_clone: torch.Tensor) -> None:
         """Store ``orders`` (a pair of tensors, or ``None`` for a pattern that
-        is not structurally symmetric) for these objects."""
-        nbytes = 0 if orders is None else sum(t.numel() * t.element_size() for t in orders)
+        is not structurally symmetric) and detached index clones for these
+        objects."""
+        order_bytes = 0 if orders is None else sum(t.numel() * t.element_size() for t in orders)
+        clone_bytes = row_clone.numel() * row_clone.element_size()
+        if col_clone is not row_clone:
+            clone_bytes += col_clone.numel() * col_clone.element_size()
+        nbytes = order_bytes + clone_bytes
         key = (id(row), id(col), n)
         with self._lock:
             max_entries, max_bytes = self.max_entries, self.max_bytes
@@ -141,6 +183,8 @@ class _PairingCache:
             except TypeError:
                 return
             entry.versions = versions
+            entry.row_clone = row_clone
+            entry.col_clone = col_clone
             entry.orders = orders
             entry.nbytes = nbytes
             self._entries[key] = entry
@@ -180,14 +224,27 @@ def _pattern_pairing(row: torch.Tensor, col: torch.Tensor, N: int,
         orders = _PAIRING_CACHE.get(row, col, N, versions)
         if orders is not _MISS:
             return orders
+    # Snapshot detached index clones BEFORE sorting so the stored clones are
+    # guaranteed to describe the exact pattern that was sorted. Skip cloning
+    # when the entry cannot possibly fit in the cache budget.
+    row_clone = col_clone = None
+    if versions is not None:
+        clone_bytes = row.numel() * row.element_size()
+        if col is not row:
+            clone_bytes += col.numel() * col.element_size()
+        if _PAIRING_CACHE.max_entries >= 1 and clone_bytes <= _PAIRING_CACHE.max_bytes:
+            row_clone = _clone_plain(row)
+            col_clone = row_clone if col is row else _clone_plain(col)
+    src_row = row_clone if row_clone is not None else row
+    src_col = col_clone if col_clone is not None else col
     # Ordinary tensors, also inside an inference block: a pairing cached there
     # serves later calls outside it, whose values may require grad (indexing
     # them saves the order for backward, which an inference tensor cannot be).
     with torch.inference_mode(False), torch.no_grad():
         # int64 keys: with int32 indices ``row * N + col`` overflows from
         # N = 46 341 on, and from N = 65 537 on two positions can share a key.
-        row64 = row.long()
-        col64 = col.long()
+        row64 = src_row.long()
+        col64 = src_col.long()
         forward_hash = row64 * N + col64
         transpose_hash = col64 * N + row64
         forward_order = forward_hash.argsort()
@@ -196,8 +253,14 @@ def _pattern_pairing(row: torch.Tensor, col: torch.Tensor, N: int,
             orders = (forward_order, transpose_order)
         else:
             orders = None
-    if versions is not None:
-        _PAIRING_CACHE.put(row, col, N, versions, orders)
+    if (
+        versions is not None
+        and row_clone is not None
+        and _PAIRING_CACHE.versions(row, col) == versions
+        and _same_tensor(row, row_clone)
+        and (col is row or _same_tensor(col, col_clone))
+    ):
+        _PAIRING_CACHE.put(row, col, N, versions, orders, row_clone, col_clone)
     return orders
 
 
@@ -282,21 +345,16 @@ def is_symmetric(
     Notes
     -----
     The test pairs every entry with the entry at its transposed position
-    (two sorts over the non-zeros), then compares the values. The pairing
-    depends on the pattern only and is kept for the ``row_indices`` /
-    ``col_indices`` objects of up to 8 recent patterns, so that another
-    ``SparseTensor`` built on the *same* index tensors only compares its
-    values. The pairing is found by object identity and the tensors'
-    version counters (in-place changes are seen); a change of the index
-    tensors through ``.data`` or a NumPy view is not seen, and
-    ``force_recompute=True`` recomputes the pairing then.
+    (two sorts over the non-zeros), then compares the values against
+    ``atol`` and ``rtol`` on every call (so in-place edits and different
+    tolerances always return exact results without storing value clones).
+    The pairing depends on the pattern only and is kept for the
+    ``row_indices`` / ``col_indices`` objects of up to 8 recent patterns,
+    verified against private index clones via ``torch.equal`` on every hit
+    (so edits through ``.data`` or shared NumPy buffers are also detected).
     """
-    if self._is_symmetric_cache is not None and not force_recompute:
-        return self._is_symmetric_cache
-    result = self._check_pair_match(conjugate=False, atol=atol, rtol=rtol,
-                                    refresh_pairing=force_recompute)
-    self._is_symmetric_cache = result
-    return result
+    return self._check_pair_match(conjugate=False, atol=atol, rtol=rtol,
+                                  refresh_pairing=force_recompute)
 
 def is_hermitian(
     self,
@@ -317,8 +375,8 @@ def is_hermitian(
     atol, rtol : float
         Absolute / relative tolerance, defaults ``1e-8`` / ``1e-5``.
     force_recompute : bool
-        If ``True``, bypass the cached result and recompute the pairing of
-        the entries with their transposes (see :meth:`is_symmetric`).
+        If ``True``, recompute the cached pairing of the entries with their
+        transposes (see :meth:`is_symmetric`).
 
     Returns
     -------
@@ -326,73 +384,115 @@ def is_hermitian(
         Boolean tensor with shape ``[]`` (non-batched) or
         ``[*batch_shape]`` (batched).
     """
-    if self._is_hermitian_cache is not None and not force_recompute:
-        return self._is_hermitian_cache
-    result = self._check_pair_match(conjugate=True, atol=atol, rtol=rtol,
-                                    refresh_pairing=force_recompute)
-    self._is_hermitian_cache = result
-    return result
+    return self._check_pair_match(conjugate=True, atol=atol, rtol=rtol,
+                                  refresh_pairing=force_recompute)
 
 def is_positive_definite(
-    self, 
+    self,
     method: Literal["gershgorin", "cholesky", "eigenvalue"] = "gershgorin",
     force_recompute: bool = False
 ) -> torch.Tensor:
     """
     Check if the matrix is positive definite.
-    
+
     For batched tensors, checks each matrix independently and returns
     a boolean tensor with shape matching the batch dimensions.
-    
+
     Parameters
     ----------
     method : {"gershgorin", "cholesky", "eigenvalue"}, optional
         Method for checking:
-        - "gershgorin": Fast check using Gershgorin circles (sufficient but not necessary)
-        - "cholesky": Try Cholesky decomposition (necessary and sufficient, slower)
-        - "eigenvalue": Check smallest eigenvalues (necessary and sufficient, slowest)
+        - "gershgorin": Fast O(nnz) check using Gershgorin circles (sufficient
+          but not necessary; recomputed on every call with zero cache memory)
+        - "cholesky": Try dense Cholesky decomposition (necessary and
+          sufficient, O(N^3); cached per ``method`` and verified against
+          private clones via ``torch.equal``)
+        - "eigenvalue": Check smallest eigenvalues (necessary and sufficient,
+          O(N^3); cached per ``method`` and verified against private clones
+          via ``torch.equal``)
         Default: "gershgorin".
     force_recompute : bool, optional
         If True, recompute even if cached. Default: False.
-    
+
     Returns
     -------
     torch.Tensor
         Boolean tensor with shape:
         - [] (scalar) for non-batched tensors
         - [*batch_shape] for batched tensors
-    
+
     Examples
     --------
     >>> A = SparseTensor(val, row, col, (3, 3))
     >>> A.is_positive_definite()  # tensor(True) or tensor(False)
     >>> A.is_positive_definite(method="cholesky")  # More accurate check
-    
+
     >>> A_batch = SparseTensor(val_batch, row, col, (4, 3, 3))
     >>> A_batch.is_positive_definite()  # tensor([True, True, True, True])
     """
-    if self._is_positive_definite_cache is not None and not force_recompute:
-        return self._is_positive_definite_cache
-    
     if not self.is_square:
         result = torch.tensor(False, device=self.device)
         if self.is_batched:
             result = result.expand(self.batch_shape).clone()
-        self._is_positive_definite_cache = result
         return result
-    
+
+    if method == "gershgorin":
+        return self._check_pd_gershgorin()
+
+    cache_key = "cholesky" if method == "cholesky" else "eigenvalue"
+    val = self.values
     row = self.row_indices
     col = self.col_indices
-    M, N = self.sparse_shape
-    
-    if method == "gershgorin":
-        result = self._check_pd_gershgorin()
-    elif method == "cholesky":
+
+    cached = getattr(self, "_is_positive_definite_cache", None)
+    if (
+        not force_recompute
+        and cached is not None
+        and cache_key in cached[3]
+        and _same_tensor(val, cached[0])
+        and _same_tensor(row, cached[1])
+        and (col is row and cached[2] is cached[1] or _same_tensor(col, cached[2]))
+    ):
+        return cached[3][cache_key].clone()
+
+    pre_vers = (_tensor_version(val), _tensor_version(row), _tensor_version(col))
+    val_clone = _clone_plain(val)
+    row_clone = _clone_plain(row)
+    col_clone = row_clone if col is row else _clone_plain(col)
+
+    if cache_key == "cholesky":
         result = self._check_pd_cholesky()
-    else:  # eigenvalue
+    else:
         result = self._check_pd_eigenvalue()
-    
-    self._is_positive_definite_cache = result
+
+    unchanged = (
+        not any(
+            v0 is not None and _tensor_version(t) != v0
+            for t, v0 in zip((val, row, col), pre_vers)
+        )
+        and _same_tensor(val, val_clone)
+        and _same_tensor(row, row_clone)
+        and (col is row or _same_tensor(col, col_clone))
+    )
+    if unchanged:
+        stored = result.detach().clone()
+        prev = getattr(self, "_is_positive_definite_cache", None)
+        if (
+            prev is not None
+            and _same_tensor(val_clone, prev[0])
+            and _same_tensor(row_clone, prev[1])
+            and _same_tensor(col_clone, prev[2])
+        ):
+            results = dict(prev[3])
+            results[cache_key] = stored
+            self._is_positive_definite_cache = (prev[0], prev[1], prev[2], results)
+        else:
+            self._is_positive_definite_cache = (
+                val_clone,
+                row_clone,
+                col_clone,
+                {cache_key: stored},
+            )
     return result
 
 def _check_pd_gershgorin(self) -> torch.Tensor:

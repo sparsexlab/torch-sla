@@ -398,10 +398,11 @@ live cuDSS state (analysis and factors together) of recently used patterns:
 * new values of a known pattern run the numeric factorization and the solve;
 * a new pattern runs all three, as before.
 
-A pattern is recognised exactly: the same ``row`` / ``col`` tensors (not
-modified since), or tensors with equal contents; the value dtype, the index
-dtypes, the matrix type and the device belong to the key. Tensors changed
-through ``.data`` or raw pointers are not seen to change.
+A pattern is recognised exactly: every lookup compares ``row`` and ``col``
+element-wise against private index copies via ``torch.equal`` (never accepting
+on object identity or ``_version`` alone, so in-place edits, ``.data`` writes,
+and external buffer edits are all detected); the value dtype, the index dtypes,
+the matrix type and the device belong to the key.
 
 **Backward passes reuse the forward factors**: Cholesky, LDLᴴ and real LDLᵀ
 solve the adjoint system with them, complex symmetric LDLᵀ through a conjugated

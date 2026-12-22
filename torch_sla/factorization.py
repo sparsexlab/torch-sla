@@ -802,7 +802,6 @@ class SparseFactorization:
         self.matrix_type = mtype
         self.backend = bk
         self._values = values if values.requires_grad else None
-        self._remember_pattern(A.row_indices, A.col_indices)
 
     # ------------------------------------------------------------------ #
     @property
@@ -1050,7 +1049,6 @@ class SparseFactorization:
         if self.freed:
             raise RuntimeError("refactor() on a freed SparseFactorization")
         from .sparse_tensor import SparseTensor
-        new_row = new_col = None
         if isinstance(values, SparseTensor):
             sp = values
             if sp.is_batched or sp.is_block:
@@ -1063,7 +1061,6 @@ class SparseFactorization:
                 raise ValueError(f"refactor() needs values on {self.device}, got {sp.device}")
             if not self._same_pattern(sp.row_indices, sp.col_indices):
                 raise ValueError("refactor() needs a matrix with the pattern of the factorised one")
-            new_row, new_col = sp.row_indices, sp.col_indices
             values = sp.values
         if not isinstance(values, torch.Tensor):
             raise TypeError(f"values must be a torch.Tensor or SparseTensor, got {type(values).__name__}")
@@ -1079,23 +1076,9 @@ class SparseFactorization:
         self._relative_residual = float("nan")
         self._core.refactor(values)
         self._values = values if values.requires_grad else None
-        if new_row is not None:
-            self._remember_pattern(new_row, new_col)
         return self
 
-    def _remember_pattern(self, row, col):
-        if _nvb._is_inference(row) or _nvb._is_inference(col):
-            self._row_ref = self._col_ref = None
-            self._row_version = self._col_version = None
-        else:
-            self._row_ref, self._col_ref = weakref.ref(row), weakref.ref(col)
-            self._row_version, self._col_version = row._version, col._version
-
     def _same_pattern(self, row, col):
-        if (self._row_ref is not None and not _nvb._is_inference(row) and not _nvb._is_inference(col)
-                and self._row_ref() is row and self._col_ref() is col
-                and row._version == self._row_version and col._version == self._col_version):
-            return True
         core = self._core
         if not (isinstance(row, torch.Tensor) and isinstance(col, torch.Tensor)):
             return False
@@ -1105,8 +1088,9 @@ class SparseFactorization:
             return False                       # bool and floating-point indices included
         if row.device != core.device or col.device != core.device:
             return False
-        return bool(torch.equal(row.to(torch.int64), core.row)
-                    and torch.equal(col.to(torch.int64), core.col))
+        with torch.no_grad():
+            return bool(torch.equal(row.to(torch.int64), core.row)
+                        and torch.equal(col.to(torch.int64), core.col))
 
     # ------------------------------------------------------------------ #
     def free(self):

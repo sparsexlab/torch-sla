@@ -326,6 +326,42 @@ def test_refactor():
     assert fac.generation == 5 and not fac.freed
 
 
+@pytest.mark.parametrize("edit_kind", ["dot_data", "dot_data_reassign", "numpy"])
+def test_refactor_rejects_non_versioned_index_edits(edit_kind):
+    """Mutating row/col through ``.data`` or a shared NumPy buffer does not move
+    ``_version``; ``refactor(SparseTensor)`` must still compare contents and
+    reject the changed sparsity pattern."""
+    A, _ = _matrix("real_general", n=6)
+    row = A.row_indices.clone()
+    if edit_kind == "numpy":
+        col_np = A.col_indices.numpy().copy()
+        col = torch.from_numpy(col_np)
+    else:
+        col = A.col_indices.clone()
+        col_np = None
+
+    A0 = SparseTensor(A.values.clone(), row, col, (6, 6))
+    fac = A0.factorize()
+    try:
+        # Find an entry whose column index can be moved to another valid column.
+        k = 0
+        new_col_val = (int(col[k].item()) + 1) % 6
+        if edit_kind == "dot_data":
+            col.data[k] = new_col_val
+        elif edit_kind == "dot_data_reassign":
+            c_new = col.detach().clone()
+            c_new[k] = new_col_val
+            col.data = c_new
+        else:
+            col_np[k] = new_col_val
+
+        A_mut = SparseTensor(A.values.clone(), row, col, (6, 6))
+        with pytest.raises(ValueError, match="pattern"):
+            fac.refactor(A_mut)
+    finally:
+        fac.free()
+
+
 def test_a_failing_refactor_frees_the_object():
     A, _ = _matrix("real_general", n=6)
     fac = A.factorize()
