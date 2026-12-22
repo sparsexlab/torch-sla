@@ -103,46 +103,14 @@ SpMV。这使每个 rank 的内存和计算都正比于它在矩阵中所占的�
 槽位(虚线)。虚线的跨 rank 箭头就是 halo 交换:每个 rank 把自己拥有的边界值
 发出去,填满邻居的幽灵槽,之后两个 rank 都跑一次完全本地的 SpMV。
 
-.. graphviz::
-   :alt: Halo exchange between two ranks before a distributed SpMV
-   :caption: Halo exchange: boundary values are sent to fill the neighbor's
-             ghost slots, then each rank runs a local SpMV.
+.. figure:: ../../images/halo_exchange.svg
+   :alt: 两个 rank 之间的 halo 交换：各自把边界行发给邻居的 ghost 槽，再跑本地 SpMV。
+   :align: center
+   :width: 92%
 
-   digraph halo {
-       rankdir=LR;
-       node [shape=circle, fontsize=10, fixedsize=true, width=0.45];
-       edge [fontsize=9];
-
-       subgraph cluster_r0 {
-           label="rank 0  (owns rows 0..k)";
-           style=rounded; color="#3b6ea5"; fontcolor="#3b6ea5";
-           o0a [label="0", style=filled, fillcolor="#cfe2f3"];
-           o0b [label="1", style=filled, fillcolor="#cfe2f3"];
-           o0bnd [label="k", style=filled, fillcolor="#9fc5e8"];
-           g0 [label="ghost", style="dashed,filled", fillcolor="#f4f4f4"];
-           o0a -> o0b -> o0bnd [style=invis];
-       }
-
-       subgraph cluster_r1 {
-           label="rank 1  (owns rows k+1..n)";
-           style=rounded; color="#a55b3b"; fontcolor="#a55b3b";
-           o1bnd [label="k+1", style=filled, fillcolor="#f9cb9c"];
-           o1a [label="...", style=filled, fillcolor="#fce5cd"];
-           o1b [label="n", style=filled, fillcolor="#fce5cd"];
-           g1 [label="ghost", style="dashed,filled", fillcolor="#f4f4f4"];
-           o1bnd -> o1a -> o1b [style=invis];
-       }
-
-       // halo exchange: boundary owned value -> neighbor's ghost slot
-       o0bnd -> g1 [label="send boundary", color="#3b6ea5",
-                    style=dashed, constraint=false];
-       o1bnd -> g0 [label="send boundary", color="#a55b3b",
-                    style=dashed, constraint=false];
-
-       // local SpMV consumes the now-filled ghost
-       g0 -> o0bnd [label="local SpMV", color="#888888", style=dotted];
-       g1 -> o1bnd [label="local SpMV", color="#888888", style=dotted];
-   }
+   Halo 交换。每个 rank 拥有一块连续的行；\ **虚线**\ 箭头把边界行发到邻居的
+   **ghost** 槽，\ **点线**\ 箭头再把填好的 ghost 喂给该 rank 的本地 SpMV。
+   只通信细薄的边界（halo），从不通信内部。
 
 运算目录
 --------
