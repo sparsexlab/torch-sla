@@ -7,18 +7,18 @@ against the single-process baseline so any drift fails the example.
 
 Run::
 
-    torchrun --standalone --nproc_per_node=4 distributed_matvec.py
+    # macOS: GLOO_SOCKET_IFNAME=lo0, Linux: GLOO_SOCKET_IFNAME=lo
+    GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 \
+        --nproc_per_node=4 distributed_matvec.py
 """
 
+import gc
+import time
 import torch
 import torch.distributed as dist
 
 
-def main():
-    dist.init_process_group(backend="gloo")
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-
+def _run(rank: int, world_size: int) -> None:
     if rank == 0:
         print(f"{'=' * 60}\nDistributed Matvec: y = A @ x  (world={world_size})\n{'=' * 60}")
 
@@ -51,8 +51,21 @@ def main():
         assert err < 1e-12, f"distributed matvec diverged ({err:.2e})"
         print(f"\nDistributed matvec completed. global nnz={global_nnz}")
 
-    dist.barrier()
-    dist.destroy_process_group()
+
+def main():
+    dist.init_process_group(backend="gloo")
+    ok = False
+    try:
+        _run(dist.get_rank(), dist.get_world_size())
+        ok = True
+    finally:
+        if ok:
+            dist.barrier()
+        dist.destroy_process_group()
+        gc.collect()
+        # Give surviving Gloo runLoop threads a brief GIL-free window to park
+        # before interpreter exit (pytorch/pytorch#179238).
+        time.sleep(0.05)
 
 
 if __name__ == "__main__":

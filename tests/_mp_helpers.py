@@ -3,13 +3,15 @@
 Centralises four invariants that every single-machine distributed test needs:
 
 1. **Loopback transport pinning.** ``MASTER_ADDR=127.0.0.1`` only governs the
-   rendezvous store; Gloo resolves ``socket.gethostname()`` for its data-plane
-   sockets unless ``GLOO_SOCKET_IFNAME`` is set. On macOS with the Application
-   Firewall enabled (and an ad-hoc/unsigned Python binary such as ``uv`` or
-   ``conda`` Python), incoming traffic on non-loopback interfaces (LAN, VPN,
-   Tailscale) stalls after TCP connect, hanging ``init_process_group``
-   indefinitely. Pinning ``GLOO_SOCKET_IFNAME`` to the host loopback interface
-   (``lo0`` on macOS, ``lo`` on Linux) keeps all traffic on loopback.
+   rendezvous store; when ``GLOO_SOCKET_IFNAME`` is unset, Gloo binds the first
+   address returned by ``getaddrinfo(socket.gethostname())``, which can be a
+   non-loopback interface (and whose address order can change across network
+   states). On macOS with the Application Firewall enabled, incoming peer
+   traffic on non-loopback interfaces stalls after TCP connect for unsigned or
+   ad-hoc-signed Python builds (such as ``uv``-managed Python), hanging
+   ``init_process_group`` indefinitely. Pinning ``GLOO_SOCKET_IFNAME`` to the
+   host loopback interface (``lo0`` on macOS, ``lo`` on Linux) keeps all
+   transport traffic on loopback.
 2. **Per-run isolated rendezvous.** Each run uses a fresh ``FileStore`` inside
    its own :class:`tempfile.TemporaryDirectory`, eliminating hardcoded port
    clashes between tests and between concurrent pytest invocations.
@@ -17,18 +19,29 @@ Centralises four invariants that every single-machine distributed test needs:
    wall-clock deadline, fast-fail if any rank exits non-zero, and are always
    terminated and then SIGKILLed in ``finally`` (with queue join threads
    cancelled) so a failed rendezvous never hangs pytest or leaks orphans.
-4. **Orderly Gloo teardown.** Runs the worker body in a nested frame so local
-   ``DeviceMesh`` / ``DSparseTensor`` / ``DTensor`` references drop before
-   teardown, synchronises peers with ``dist.barrier()``, waits for Gloo's
-   ``runLoop`` thread to destroy its final ``AsyncWork`` (and captured Python
-   context), destroys the process group, and yields the GIL briefly so
-   ``pt_gloo_runloop`` threads cannot race with ``Py_FinalizeEx`` and trigger
-   ``terminate called without an active exception`` / ``SIGABRT``
-   (PyTorch issue #179238).
+4. **Teardown that avoids the upstream Gloo exit abort.** On PyTorch 2.10--2.16
+   with Python < 3.14, ``ProcessGroupGloo`` does not override
+   ``Backend::shutdown()`` (``pytorch/pytorch#179238``, fix pending in
+   ``pytorch/pytorch#205282``) and PyTorch's ``DTensor`` internals retain
+   references to the ``ProcessGroup`` past ``dist.destroy_process_group()``, so
+   both ``pt_gloo_runloop`` background threads remain alive into
+   ``Py_FinalizeEx``. If a background thread tries to acquire the GIL during
+   interpreter finalisation, CPython calls ``pthread_exit()``, whose forced
+   unwind crosses C++ ``noexcept`` destructors and triggers ``std::terminate``
+   (``SIGABRT``, exit code ``-6``). After running the worker body in its own
+   frame, synchronising peers with ``dist.barrier()``, calling
+   ``dist.destroy_process_group()`` and ``gc.collect()``, putting the result or
+   traceback on ``out_queue``, flushing the queue (``close()`` +
+   ``join_thread()``), and flushing ``stdout`` / ``stderr``, each spawned test
+   child exits with ``os._exit(code)`` so ``Py_FinalizeEx`` never runs in the
+   child. Skipping interpreter finalisation is intentional and safe here
+   because the parent process owns and cleans up the ``FileStore`` temporary
+   directory, all IPC and stdio buffers are explicitly flushed before exiting,
+   and ``atexit`` hooks or coverage flushers are not required in these
+   short-lived test children.
 """
 from __future__ import annotations
 
-import contextvars
 import gc
 import multiprocessing as mp
 import os
@@ -39,20 +52,10 @@ import sys
 import tempfile
 import time
 import traceback
-import weakref
 from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import torch.distributed as dist
-
-
-class _DrainToken:
-    """Weakref-trackable sentinel bound into a fresh ContextVar for teardown."""
-
-
-_DRAIN_CTX_VAR: contextvars.ContextVar[Optional[_DrainToken]] = (
-    contextvars.ContextVar("_torch_sla_gloo_drain", default=None)
-)
 
 
 def loopback_interface() -> str:
@@ -81,47 +84,20 @@ def configure_loopback_env(*, overwrite: bool = False) -> str:
     return ifname
 
 
-def destroy_process_group_cleanly(
-    *,
-    barrier: bool = True,
-    drain_timeout: float = 2.0,
-    settle_s: float = 0.05,
-) -> None:
-    """Tear down the active Gloo process group without racing interpreter exit.
-
-    When ``barrier`` is True, all ranks synchronise inside a fresh
-    :class:`contextvars.Context` carrying a weakref-tracked sentinel so we can
-    observe Gloo's ``runLoop`` thread dropping the final ``AsyncWork`` before
-    calling :func:`torch.distributed.destroy_process_group`.
-    """
+def destroy_process_group_cleanly(*, barrier: bool = True) -> None:
+    """Synchronise peers (when ``barrier=True``), destroy the process group,
+    and run garbage collection to release local Python references."""
     if not (dist.is_available() and dist.is_initialized()):
         return
     try:
         if barrier:
-            tok = _DrainToken()
-            w_tok = weakref.ref(tok)
-            ctx = contextvars.copy_context()
-            ctx.run(_DRAIN_CTX_VAR.set, tok)
-            del tok
-            try:
-                ctx.run(dist.barrier)
-            finally:
-                del ctx
-            deadline = time.monotonic() + drain_timeout
-            while w_tok() is not None and time.monotonic() < deadline:
-                time.sleep(0.002)
+            dist.barrier()
     finally:
         try:
             if dist.is_initialized():
                 dist.destroy_process_group()
         finally:
             gc.collect()
-            if settle_s > 0:
-                # Release the GIL briefly so any remaining pt_gloo_runloop
-                # thread (Gloo uses 2 worker threads and ProcessGroupGloo does
-                # not override Backend::shutdown() on PyTorch <= 2.16) finishes
-                # its AsyncWork destructor and parks before Py_FinalizeEx.
-                time.sleep(settle_s)
 
 
 def _format_exitcode(code: Optional[int]) -> str:
@@ -134,6 +110,15 @@ def _format_exitcode(code: Optional[int]) -> str:
         except ValueError:
             return str(code)
     return str(code)
+
+
+def _flush_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
 
 
 def _rank_entrypoint(
@@ -176,7 +161,6 @@ def _rank_entrypoint(
     except BaseException:
         err_tb = traceback.format_exc()
     finally:
-        # Clear any exception frame references before destroying the group.
         try:
             destroy_process_group_cleanly(barrier=succeeded)
         except BaseException:
@@ -184,14 +168,25 @@ def _rank_entrypoint(
                 err_tb = traceback.format_exc()
                 succeeded = False
 
-    if succeeded:
-        out_queue.put(("ok", rank, payload))
-    else:
-        try:
+    try:
+        if succeeded:
+            out_queue.put(("ok", rank, payload))
+        else:
             out_queue.put(("err", rank, err_tb))
-        except Exception:
-            pass
-        sys.exit(1)
+    except Exception:
+        pass
+
+    # Flush the multiprocessing.Queue feeder thread and stdio buffers, then
+    # terminate the short-lived test child via os._exit so CPython's
+    # Py_FinalizeEx never runs while PyTorch's surviving pt_gloo_runloop
+    # threads are still alive (pytorch/pytorch#179238).
+    try:
+        out_queue.close()
+        out_queue.join_thread()
+    except Exception:
+        pass
+    _flush_stdio()
+    os._exit(0 if succeeded else 1)
 
 
 def _terminate_and_kill(procs: Sequence[Any], grace: float = 3.0) -> None:
@@ -248,11 +243,13 @@ def run_multiprocess(
 
     Guarantees:
     * Unique ``FileStore`` directory per call (safe for concurrent runs).
-    * Loopback ``GLOO_SOCKET_IFNAME`` by default (no LAN/firewall hangs).
+    * Loopback ``GLOO_SOCKET_IFNAME`` by default (no non-loopback/firewall hangs).
     * Single shared wall-clock ``timeout`` across all ranks with fast-fail if
       any rank exits non-zero.
     * Guaranteed ``terminate()`` -> ``kill()`` cleanup in ``finally`` so no
       child process can be orphaned.
+    * Queue and stdio flush followed by ``os._exit`` in test children so
+      ``Py_FinalizeEx`` cannot race with surviving Gloo ``runLoop`` threads.
     """
     if init_timeout is None:
         init_timeout = min(timeout, 60.0)
