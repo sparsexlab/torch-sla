@@ -61,11 +61,11 @@
 
 .. note::
 
-   两个**原生（编译型）后端** —— ``torch-amgx``（NVIDIA AmgX）与
-   ``torch-strumpack``（STRUMPACK）—— **不在 PyPI 上**，也**不是 pip extras**。
-   特别地，``torch-sla[all]`` **不会**把它们装进来。它们是 PyTorch 的
+   两个\ **原生（编译型）后端** —— ``torch-amgx``\ （NVIDIA AmgX）与
+   ``torch-strumpack``\ （STRUMPACK）—— **不在 PyPI 上**，也\ **不是 pip extras**。
+   特别地，``torch-sla[all]`` **不会**\ 把它们装进来。它们是 PyTorch 的
    C++/CUDA 扩展，以预编译 wheel 形式发布在 **GitHub Releases**。选 wheel 时
-   必须同时匹配你的 CUDA 版本*和*已安装的 PyTorch 版本 —— 见下方
+   必须同时匹配你的 CUDA 版本\ *和*\ 已安装的 PyTorch 版本 —— 见下方
    :ref:`prebuilt-native-wheels-zh`。
 
 .. _prebuilt-native-wheels-zh:
@@ -74,7 +74,7 @@
 预编译 wheel：torch-amgx 与 torch-strumpack
 -------------------------------------------
 
-``torch-amgx`` 与 ``torch-strumpack`` 是编译型 PyTorch 扩展，因此**没有 PyPI
+``torch-amgx`` 与 ``torch-strumpack`` 是编译型 PyTorch 扩展，因此\ **没有 PyPI
 包**。请从 GitHub Releases 下载与你环境匹配的 wheel：
 
 * **torch-amgx** —— https://github.com/sparsexlab/torch-amgx/releases ——
@@ -146,8 +146,8 @@
      - 来自 `torch-strumpack Releases
        <https://github.com/sparsexlab/torch-strumpack/releases>`_
        的预编译 wheel（见 :ref:`prebuilt-native-wheels-zh`）
-     - 可移植的多波前稀疏**直接**求解器（多波前 LU，实数 + 复数，完整
-       autograd）。可在 **CPU / CUDA / ROCm**（Linux）+ macOS arm64 上运行
+     - 可移植的多波前稀疏\ **直接**\ 求解器（多波前 LU，实数 + 复数，完整
+       autograd）。可在 **CPU / CUDA / ROCm**\ （Linux）+ macOS arm64 上运行
        —— 在 cuDSS 不可用的 AMD ROCm 上作为直接求解路径。**不在 PyPI 上。**
        支持 Windows（CPU）—— STRUMPACK 用 ``clang-cl`` + ``flang`` 编译；
        CI 预编译的 Windows wheel 正在添加中。
@@ -164,7 +164,7 @@
        版本的 ABI。
    * - ``pyamg``
      - ``pip install pyamg``
-     - CPU 端 AMG setup + 跨设备 V-cycle。在**所有**平台（包括 macOS）上可用；
+     - CPU 端 AMG setup + 跨设备 V-cycle。在\ **所有**\ 平台（包括 macOS）上可用；
        GPU V-cycle 使用 ``torch.sparse``。
    * - ``pardiso``
      - ``pip install mkl``\ （或 ``pip install torch-sla[pardiso]``）

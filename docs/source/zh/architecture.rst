@@ -27,11 +27,11 @@ torch-sla 的类层级与分布式模型,镜像了 PyTorch 自身
      - ``torch.distributed.tensor.DTensor``
      - :class:`~torch_sla.DSparseTensor`
    * - **每个 rank 的本地块**
-     - ``DTensor._local_tensor``(一个 ``torch.Tensor``)
-     - ``DSparseTensor._local_tensor``(一个 ``SparseTensor``)
+     - ``DTensor._local_tensor``\ (一个 ``torch.Tensor``)
+     - ``DSparseTensor._local_tensor``\ (一个 ``SparseTensor``)
    * - **分布式元数据**
-     - ``DTensor._spec``(``DTensorSpec``)
-     - ``DSparseTensor._spec``(``DSparseSpec``)
+     - ``DTensor._spec``\ (``DTensorSpec``)
+     - ``DSparseTensor._spec``\ (``DSparseSpec``)
    * - **分片 placement**
      - ``Shard(dim)``、``Replicate()``、``Partial(op)``
      - :class:`~torch_sla.SparseShard(axis)`、:class:`~torch_sla.Replicated`
@@ -55,13 +55,13 @@ torch-sla 的类层级与分布式模型,镜像了 PyTorch 自身
            └──dense───┘   └sparse└──dense──┘
             leading        2 dims  trailing
 
-两个稀疏维度**永远**\ 是矩阵轴 ``M`` 和 ``N`` —— 它们不能移动。稠密轴分列其
+两个稀疏维度\ **永远**\ 是矩阵轴 ``M`` 和 ``N`` —— 它们不能移动。稠密轴分列其
 两侧:
 
 * ``batch_shape``\ (左)—— 用于批量 SpMV / 求解的稠密 batch 维。
 * ``block_shape``\ (右)—— 用于块稀疏格式(BSR / BCSC)的稠密块维。
 
-如果用户的张量里稀疏轴不在这个位置,``SparseTensor.permute(...)`` 会把它重排
+如果用户的张量里稀疏轴不在这个位置, ``SparseTensor.permute(...)`` 会把它重排
 成规范布局。该契约是按位置确定的,而非靠稀疏维元数据,因此每个算法
 (matvec、solve、eigsh 等)都知道该去哪里找。
 
