@@ -19,6 +19,30 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Wrong sign in sparse determinant (`scipy_det` / `SparseTensor.det()` and its
+  gradient) in v0.2.0 through v0.5.0.** `scipy_det` computed the permutation
+  parity from SuperLU's row permutation (`lu.perm_r`) alone and omitted the
+  column permutation (`lu.perm_c`) from SuperLU's factorization
+  `P_r A P_c = L U`. Every call routed through `scipy_det` returned `-det(A)`
+  (and the negated gradient `-det(A) * A^{-T}` via `DetAdjoint`) whenever
+  `sign(lu.perm_c) == -1` (~50% of sparse matrices of size `n >= 4` and ~26–39%
+  at `n = 3`, across SPD, symmetric indefinite, non-symmetric, and complex
+  matrices in `float32`, `float64`, `complex64`, and `complex128`). Affected
+  public calls in released versions **v0.2.0, v0.2.1, v0.3.1, v0.3.2, v0.3.3,
+  v0.4.0, v0.4.1, v0.4.2, and v0.5.0**: `SparseTensor.det()` (single, batched,
+  and disconnected-component paths on CPU, and on CUDA under the default
+  `DetConfig(cpu_fallback=True)`, whenever Cholesky via `scikit-sparse` is not
+  used), `SparseTensorList.det()`, `DSparseTensor.det()`, and direct
+  `scipy_det()` calls, together with gradients backpropagated through
+  `DetAdjoint` (CPU SuperLU, CUDA cuDSS, and CUDA dense-inverse fallback).
+  Unaffected: block-sparse `SparseTensor.det()`, CUDA `SparseTensor.det()` with
+  `DetConfig(cpu_fallback=False)`, SPD `det()` when `scikit-sparse` CHOLMOD
+  succeeds, and `logdet()` (which takes `abs(det)` or uses Cholesky/Hutchinson).
+  `scipy_det` now multiplies by both `_permutation_sign(lu.perm_r)` and
+  `_permutation_sign(lu.perm_c)` (keeping every magnitude and every previously
+  correct result bitwise identical), handles `0×0` matrices explicitly (`1`),
+  and returns `0` for exactly singular matrices (matching `torch.linalg.det`
+  instead of raising SuperLU's `RuntimeError: Factor is exactly singular`).
 - **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
   clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
   Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values

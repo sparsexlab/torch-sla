@@ -1094,7 +1094,7 @@ This is computed efficiently using the adjoint method with :math:`O(1)` graph no
 
 - Determinants can overflow/underflow for large matrices
 - For numerical stability, consider using log-determinant
-- Singular matrices (det ≈ 0) may cause LU decomposition to fail
+- Singular matrices return ``0`` (matching ``torch.linalg.det``)
 - Use ``torch.float64`` for better numerical precision
 
 **Performance:**
