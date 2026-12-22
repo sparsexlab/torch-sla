@@ -19,6 +19,32 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
+  clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
+  Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values
+  (with duplicates across files), left `GLOO_SOCKET_IFNAME` unset (allowing
+  Gloo to bind the first address returned by `getaddrinfo(socket.gethostname())`,
+  which can be a non-loopback interface where the macOS Application Firewall
+  stalls incoming traffic after TCP connect for unsigned or ad-hoc-signed
+  Python builds such as `uv`-managed Python), omitted `SIGKILL` escalation on
+  timeout (leaving orphaned ranks that blocked `pytest` in `Py_FinalizeEx`),
+  and let test child processes run `Py_FinalizeEx` while PyTorch's
+  `ProcessGroupGloo` background `runLoop` threads were still alive past
+  `dist.destroy_process_group()` due to retained `DTensor` references
+  (`pytorch/pytorch#179238`, fix pending in `pytorch/pytorch#205282`), causing
+  intermittent `SIGABRT` (`-6`, `terminate called without an active exception`)
+  on Linux with PyTorch 2.10–2.16 and Python < 3.14. All 20 multi-process
+  distributed test modules now share `tests/_mp_helpers.py`: loopback
+  `GLOO_SOCKET_IFNAME` (`lo0`/`lo`), per-run isolated `FileStore` directories,
+  a shared hard deadline with fast-fail and guaranteed `terminate()`/`kill()`
+  cleanup, and orderly `dist.barrier()` + `dist.destroy_process_group()` +
+  `gc.collect()` followed by IPC queue / stdio flush and `os._exit()` in
+  spawned test children so `Py_FinalizeEx` never races surviving Gloo threads.
+  Updated `examples/distributed/launch.sh` and the distributed scaling guides
+  (EN/ZH) to use explicit loopback `--master_addr=127.0.0.1 --master_port=...`
+  with loopback `GLOO_SOCKET_IFNAME` (replacing `torchrun --standalone`, which
+  already hung on macOS when `socket.getfqdn()` did not resolve) and to
+  document the upstream Linux Gloo teardown caveat honestly.
 - Updated legacy `DSparseTensor(val, row, col, ..., num_partitions=...)` and
   `solve_all` / `scatter_local` / `gather_global` / `halo_exchange_local`
   examples in `introduction.rst` and `examples.rst` (EN and zh) to the

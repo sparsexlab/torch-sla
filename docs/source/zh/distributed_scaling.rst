@@ -71,6 +71,41 @@
 
 ``--standalone`` 会在本地一个空闲端口上做单节点 rendezvous;无需配置任何地址。
 
+在单节点 **CPU / gloo** 运行时,建议显式指定回环 rendezvous
+(``--master_addr=127.0.0.1 --master_port=<port>``)而不是 ``--standalone``
+(``--standalone`` 会把 ``socket.getfqdn()`` 传给 ``c10d``,在 FQDN 无法解析到
+回环地址的主机上会一直挂起),并将 ``GLOO_SOCKET_IFNAME`` 固定到本机回环网卡。
+未设置 ``GLOO_SOCKET_IFNAME`` 时,Gloo 会绑定 ``getaddrinfo(socket.gethostname())``
+返回的第一个地址,该地址可能是非回环网卡(且返回顺序会随网络状态变化);在开启
+应用防火墙的 macOS 上,未签名或 ad-hoc 签名的 Python 可执行文件(例如 ``uv``
+管理的 Python)在非回环网卡上的入站数据会在 TCP 建连后被静默挂起,导致
+``init_process_group`` 永久卡死:
+
+.. code-block:: bash
+
+   # macOS
+   GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 \
+       --nproc_per_node=4 ...
+   # Linux
+   GLOO_SOCKET_IFNAME=lo  torchrun --master_addr=127.0.0.1 --master_port=29500 \
+       --nproc_per_node=4 ...
+
+退出前请先调用 ``dist.barrier()`` 再调用 ``dist.destroy_process_group()``,确保
+所有 rank 完成集合通信后再清理进程组。需要注意,在 Linux 的 PyTorch 2.10--2.16
+(Python < 3.14)环境下,使用 ``DTensor`` 与 Gloo 时,即使计算已正确完成,某个 rank
+在进程退出阶段仍可能偶发 ``SIGABRT`` (``-6``, ``terminate called without an
+active exception``):这是上游 PyTorch 的缺陷(``pytorch/pytorch#179238``,修复
+见 ``pytorch/pytorch#205282``)——当 ``DTensor`` 缓存仍持有进程组引用时,
+``ProcessGroupGloo`` 不会在 ``destroy_process_group()`` 中停止后台 ``runLoop``
+线程,导致线程在 ``Py_FinalizeEx`` 期间竞争 GIL 触发中止。单独调用
+``dist.barrier()`` 只负责 rank 同步,并不能消除该上游问题;释放局部分布式对象
+(``DSparseTensor``、``DTensor``、``DeviceMesh``)、调用
+``dist.destroy_process_group()``、执行 ``gc.collect()`` 并在退出前短暂让出
+GIL(如 ``time.sleep(0.05)``)可以降低触发概率,但并非绝对保证。(对短生命周期的
+worker 进程,在刷新 ``stdout``/``stderr`` 后调用 ``os._exit(0)`` 可跳过
+``Py_FinalizeEx`` 从而彻底避免该中止,但代价是会跳过 ``atexit`` 回调、覆盖率/
+性能分析钩子和 Python 终结器。)
+
 多节点
 ~~~~~~
 

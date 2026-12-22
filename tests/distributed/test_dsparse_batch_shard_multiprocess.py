@@ -14,10 +14,10 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
 def _build_batched_A(B: int = 4, n: int = 12) -> "SparseTensor":
@@ -36,64 +36,43 @@ def _build_batched_A(B: int = 4, n: int = 12) -> "SparseTensor":
     return SparseTensor(val, row, col, shape=(B, n, n))
 
 
-def _batch_matvec_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import DSparseTensor
+def _batch_matvec_worker(rank: int, world: int):
+    from torch_sla import DSparseTensor
 
-        B, n = 4, 12
-        A = _build_batched_A(B, n)
-        D = DSparseTensor.partition_batch(A, mesh=None, axis=0)
+    B, n = 4, 12
+    A = _build_batched_A(B, n)
+    D = DSparseTensor.partition_batch(A, mesh=None, axis=0)
 
-        torch.manual_seed(0)
-        x_full = torch.randn(B, n, dtype=torch.float64)
-        y_local = D @ x_full              # zero-comm, per-batch slice
+    torch.manual_seed(0)
+    x_full = torch.randn(B, n, dtype=torch.float64)
+    y_local = D @ x_full              # zero-comm, per-batch slice
 
-        # Allgather the per-rank batch slices to reproduce the global y.
-        local_size = y_local.shape[0]
-        sizes = [torch.zeros(1, dtype=torch.long) for _ in range(world)]
-        dist.all_gather(sizes, torch.tensor([local_size]))
-        sizes = [int(s.item()) for s in sizes]
+    # Allgather the per-rank batch slices to reproduce the global y.
+    local_size = y_local.shape[0]
+    sizes = [torch.zeros(1, dtype=torch.long) for _ in range(world)]
+    dist.all_gather(sizes, torch.tensor([local_size]))
+    sizes = [int(s.item()) for s in sizes]
 
-        max_size = max(sizes)
-        pad = torch.zeros(max_size - local_size, n, dtype=torch.float64)
-        y_padded = torch.cat([y_local, pad], dim=0)
-        all_y = [torch.zeros_like(y_padded) for _ in range(world)]
-        dist.all_gather(all_y, y_padded)
-        y_global = torch.cat(
-            [g[:sz] for g, sz in zip(all_y, sizes)], dim=0,
-        )
+    max_size = max(sizes)
+    pad = torch.zeros(max_size - local_size, n, dtype=torch.float64)
+    y_padded = torch.cat([y_local, pad], dim=0)
+    all_y = [torch.zeros_like(y_padded) for _ in range(world)]
+    dist.all_gather(all_y, y_padded)
+    y_global = torch.cat(
+        [g[:sz] for g, sz in zip(all_y, sizes)], dim=0,
+    )
 
-        y_ref = A @ x_full
-        err = float((y_global - y_ref).abs().max().item())
-        q.put({"rank": rank, "err": err,
-               "local_batch": (D._spec.placement.start,
-                               D._spec.placement.end)})
-    finally:
-        dist.destroy_process_group()
+    y_ref = A @ x_full
+    err = float((y_global - y_ref).abs().max().item())
+    return {"rank": rank, "err": err,
+            "local_batch": (D._spec.placement.start,
+                            D._spec.placement.end)}
 
 
 @pytest.mark.skipif(not dist.is_available(),
                     reason="torch.distributed not available")
 def test_batch_shard_matvec_2procs():
-    world_size = 2
-    port = 29710
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_batch_matvec_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=120)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_batch_matvec_worker, world_size=2, timeout=120.0)
 
     for r in results:
         assert r["err"] == 0.0, \
@@ -126,87 +105,66 @@ def test_batch_shard_rejects_unbatched():
         DSparseTensor.partition_batch(A, mesh=None, axis=0)
 
 
-def _full_op_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import SparseTensor, DSparseTensor
+def _full_op_worker(rank: int, world: int):
+    from torch_sla import SparseTensor, DSparseTensor
 
-        B, n = 4, 12
-        A = _build_batched_A(B, n)
-        D = DSparseTensor.partition_batch(A, mesh=None, axis=0)
+    B, n = 4, 12
+    A = _build_batched_A(B, n)
+    D = DSparseTensor.partition_batch(A, mesh=None, axis=0)
 
-        # full_tensor allgather
-        full = D.full_tensor()
-        full_match = bool(torch.allclose(full.values, A.values))
+    # full_tensor allgather
+    full = D.full_tensor()
+    full_match = bool(torch.allclose(full.values, A.values))
 
-        # Cross-rank reductions
-        sum_d = float(D.sum().item())
-        sum_ref = float(A.sum().item())
+    # Cross-rank reductions
+    sum_d = float(D.sum().item())
+    sum_ref = float(A.sum().item())
 
-        mean_d = float(D.mean().item())
-        mean_ref = float(A.mean().item())
+    mean_d = float(D.mean().item())
+    mean_ref = float(A.mean().item())
 
-        max_d = float(D.max().item())
-        max_ref = float(A.max().item())
+    max_d = float(D.max().item())
+    max_ref = float(A.max().item())
 
-        norm_d = float(D.norm("fro").item())
-        norm_ref = float((A.norm("fro") ** 2).sum().sqrt().item())
+    norm_d = float(D.norm("fro").item())
+    norm_ref = float((A.norm("fro") ** 2).sum().sqrt().item())
 
-        # Per-batch eigsh on local slice
-        evals_local, _ = D.eigsh(k=3, which="LM")
-        evals_ref, _ = A.eigsh(k=3, which="LM")
-        evals_local_first = evals_local[0].tolist()
-        evals_ref_first = evals_ref[D._spec.placement.start].tolist()
+    # Per-batch eigsh on local slice
+    evals_local, _ = D.eigsh(k=3, which="LM")
+    evals_ref, _ = A.eigsh(k=3, which="LM")
+    evals_local_first = evals_local[0].tolist()
+    evals_ref_first = evals_ref[D._spec.placement.start].tolist()
 
-        # solve_batch_shard parity vs single-process solve_batch
-        torch.manual_seed(0)
-        b = torch.randn(B, n, dtype=torch.float64)
-        x_local = D.solve_batch_shard(b)
-        # Reference: use SparseTensor.solve_batch on the full A
-        from torch_sla import SparseTensor as _ST
-        ref_template = _ST(A.values[0], A.row_indices, A.col_indices, (n, n))
-        x_ref = ref_template.solve_batch(A.values, b)
-        local_slice = x_ref.narrow(0, D._spec.placement.start,
-                                    D._spec.placement.end - D._spec.placement.start)
-        solve_err = float((x_local - local_slice).abs().max().item())
+    # solve_batch_shard parity vs single-process solve_batch
+    torch.manual_seed(0)
+    b = torch.randn(B, n, dtype=torch.float64)
+    x_local = D.solve_batch_shard(b)
+    # Reference: use SparseTensor.solve_batch on the full A
+    from torch_sla import SparseTensor as _ST
+    ref_template = _ST(A.values[0], A.row_indices, A.col_indices, (n, n))
+    x_ref = ref_template.solve_batch(A.values, b)
+    local_slice = x_ref.narrow(0, D._spec.placement.start,
+                                D._spec.placement.end - D._spec.placement.start)
+    solve_err = float((x_local - local_slice).abs().max().item())
 
-        q.put({
-            "rank": rank,
-            "full_match": full_match,
-            "sum_diff": abs(sum_d - sum_ref),
-            "mean_diff": abs(mean_d - mean_ref),
-            "max_diff": abs(max_d - max_ref),
-            "norm_diff": abs(norm_d - norm_ref),
-            "evals_local_first": evals_local_first,
-            "evals_ref_first": evals_ref_first,
-            "solve_err": solve_err,
-        })
-    finally:
-        dist.destroy_process_group()
+    return {
+        "rank": rank,
+        "full_match": full_match,
+        "sum_diff": abs(sum_d - sum_ref),
+        "mean_diff": abs(mean_d - mean_ref),
+        "max_diff": abs(max_d - max_ref),
+        "norm_diff": abs(norm_d - norm_ref),
+        "evals_local_first": evals_local_first,
+        "evals_ref_first": evals_ref_first,
+        "solve_err": solve_err,
+    }
 
 
 @pytest.mark.skipif(not dist.is_available(),
                     reason="torch.distributed not available")
 def test_batch_shard_full_op_2procs():
     """End-to-end on 2 procs: full_tensor + reductions + eigsh + solve_batch."""
-    world_size = 2
-    port = 29712
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_full_op_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_full_op_worker, world_size=2, timeout=180.0)
 
     for r in results:
         assert r["full_match"]

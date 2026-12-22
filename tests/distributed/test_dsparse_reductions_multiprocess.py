@@ -15,61 +15,53 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _reduction_worker(rank: int, world_size: int, port: int,
-                      out_queue: mp.Queue) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo",
-                            rank=rank, world_size=world_size)
-    try:
-        from torch_sla import SparseTensor
-        from torch_sla.datasets import Synthetic
+def _reduction_worker(rank: int, world_size: int) -> dict:
+    from torch_sla import SparseTensor
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world_size)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world_size)
 
-        # Distributed reductions (each rank gets the global answer).
-        d_sum = float(D.sum().item())
-        d_mean = float(D.mean().item())
-        d_prod = float(D.prod().item())
-        d_max = float(D.max().item())
-        d_min = float(D.min().item())
-        d_fro = float(D.norm("fro").item())
-        d_l1 = float(D.norm(1).item())
-        d_linf = float(D.norm(float("inf")).item())
+    # Distributed reductions (each rank gets the global answer).
+    d_sum = float(D.sum().item())
+    d_mean = float(D.mean().item())
+    d_prod = float(D.prod().item())
+    d_max = float(D.max().item())
+    d_min = float(D.min().item())
+    d_fro = float(D.norm("fro").item())
+    d_l1 = float(D.norm(1).item())
+    d_linf = float(D.norm(float("inf")).item())
 
-        # Vector reductions: axis=0 (col sums), axis=1 (row sums)
-        col_sums = D.sum(axis=0)
-        row_sums = D.sum(axis=1)
-        col_means = D.mean(axis=0)
-        row_means = D.mean(axis=1)
+    # Vector reductions: axis=0 (col sums), axis=1 (row sums)
+    col_sums = D.sum(axis=0)
+    row_sums = D.sum(axis=1)
+    col_means = D.mean(axis=0)
+    row_means = D.mean(axis=1)
 
-        out_queue.put({
-            "rank": rank,
-            "sum": d_sum,
-            "mean": d_mean,
-            "prod": d_prod,
-            "max": d_max,
-            "min": d_min,
-            "fro": d_fro,
-            "l1": d_l1,
-            "linf": d_linf,
-            "col_sums_first10": col_sums[:10].tolist(),
-            "row_sums_first10": row_sums[:10].tolist(),
-            "col_means_first10": col_means[:10].tolist(),
-            "row_means_first10": row_means[:10].tolist(),
-            "col_sums_shape": tuple(col_sums.shape),
-            "row_sums_shape": tuple(row_sums.shape),
-        })
-    finally:
-        dist.destroy_process_group()
+    return {
+        "rank": rank,
+        "sum": d_sum,
+        "mean": d_mean,
+        "prod": d_prod,
+        "max": d_max,
+        "min": d_min,
+        "fro": d_fro,
+        "l1": d_l1,
+        "linf": d_linf,
+        "col_sums_first10": col_sums[:10].tolist(),
+        "row_sums_first10": row_sums[:10].tolist(),
+        "col_means_first10": col_means[:10].tolist(),
+        "row_means_first10": row_means[:10].tolist(),
+        "col_sums_shape": tuple(col_sums.shape),
+        "row_sums_shape": tuple(row_sums.shape),
+    }
 
 
 @pytest.mark.skipif(
@@ -97,22 +89,7 @@ def test_dsparse_reductions_2procs():
     ref_col_sums = A.sum(axis=0)
     ref_row_sums = A.sum(axis=1)
 
-    world_size = 2
-    port = 29610
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_reduction_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=120)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_reduction_worker, world_size=2, timeout=120.0)
 
     for r in results:
         for key in ["sum", "max", "min", "fro"]:
