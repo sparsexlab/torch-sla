@@ -91,9 +91,11 @@ behaviour for existing callers:
   future release). `amg_strength` now defaults to `None` (the default
   strength of the coarsening, as in `torch_sla.amg`: 0.25 for classical, 0
   for smoothed aggregation) instead of `0.25`. The default coarsening and
-  strength (classical, 0.25) are unchanged. `amg_options()` rejects an
-  `amg_strength` that is not a non-negative number with `ValueError`, also
-  when PyAMG is missing and `solve` falls back to its two-level AMG.
+  strength (classical, 0.25) are unchanged. `amg_options()` now raises
+  `ValueError` for an unknown `amg_coarsening` or `amg_smoother` string or an
+  `amg_strength` that is not a non-negative number (all silently ignored in
+  0.4.2), also when PyAMG is missing and `solve` falls back to its two-level
+  AMG.
   *Previous behaviour*: pass
   `PreconditionerConfig(kind="amg", amg_smoother="jacobi", amg_strength=0.25)`
   to match 0.4.2 CG+AMG to `~1e-15` relative on nonsingular SPD matrices
@@ -111,13 +113,16 @@ behaviour for existing callers:
 - **`SolveInfo.iter_count` is now real and `SolveInfo.converged` is the
   solver loop's verdict**, while `SolveInfo.residual` remains the true
   residual `||b - A x||_2` computed after the solve. For the PyTorch
-  backend's iterative methods (except LSQR / LSMR), PyAMG, and SciPy's
-  Krylov methods, `iter_count` now reports the loop's iteration count (it was
-  always `0` in 0.4.2) and `converged` comes from the loop itself (for
-  SciPy's Krylov methods, `info == 0` at SciPy's default relative tolerance
-  `1e-5`, instead of comparing `residual < max(atol, rtol * ||b||)` with
-  `solve`'s `rtol`, default `1e-6`, which could mark a converged SciPy solve
-  as not converged).
+  backend's iterative methods, PyAMG, and SciPy's Krylov methods,
+  `iter_count` now reports the loop's iteration count (it was always `0` in
+  0.4.2); `converged` likewise comes from the loop itself, except for
+  PyTorch's `lsqr` and `lsmr` (which still use the post-hoc residual check).
+  For SciPy's Krylov methods `converged` is SciPy's `info == 0` (`cg`,
+  `bicgstab`, `gmres`, `lgmres`, and `qmr` stop at SciPy's default relative
+  tolerance `1e-5`, while `minres` receives `rtol=atol`, default `1e-10`),
+  instead of comparing `residual < max(atol, rtol * ||b||)` with `solve`'s
+  `rtol` (default `1e-6`), which could mark a converged SciPy solve as not
+  converged.
   *Previous behaviour*: evaluate
   `info.residual == info.residual and info.residual < max(atol, rtol * b.norm().item())`
   (using `rtol = 1e-6` when omitted) to reproduce the exact 0.4.2 boolean
@@ -135,10 +140,12 @@ behaviour for existing callers:
   the terms through the adjoint solve (50–100 % off). The backward pass of
   the PyTorch backend and of PyAMG now solves the adjoint system with its own
   differentiable solve, so second derivatives come from the adjoint method
-  for every method and preconditioner (in 0.4.2 the PyTorch backend's were
-  taken through the iterations -- right for BiCGStab and MINRES, an internal
-  `RuntimeError` for CG and for GMRES with respect to the matrix values --
-  and PyAMG's left out the terms through the matrix values, 30–60 % off). At
+  for every method and preconditioner (in 0.4.2 the PyTorch backend
+  differentiated through the solver iterations -- raising an internal
+  `RuntimeError` for CG and for GMRES with respect to the matrix values, and
+  producing inaccurate second derivatives for MINRES on ill-conditioned
+  matrices -- while PyAMG's left out the terms through the matrix values,
+  30–60 % off). At
   a stationary point of the loss (`dL/dx = 0`, as at the minimum of a
   least-squares loss) and for zero columns of an `[n, K]` right-hand side,
   second derivatives were zero and third derivatives NaN because the
@@ -189,6 +196,12 @@ behaviour for existing callers:
     `line_search` (bitwise identical to 0.4.2; integer flags such as `1`
     cannot be restored), and call `SparseTensor.solve` for batched tensors
     (bitwise identical; `AssertionError` cannot be restored).
+
+Further behaviour fixes -- PyTorch breakdown and `b = 0` handling (no longer
+returning NaN), non-convergence warnings for PyAMG forward solves and PyTorch
+/ PyAMG / SciPy-Krylov adjoint solves, and `ValueError` for negative
+`PyAMGHierarchy` smoothing sweep counts -- are listed under `Changed` and
+`Fixed` below.
 
 ### Added
 
