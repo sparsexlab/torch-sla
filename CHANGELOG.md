@@ -108,6 +108,39 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   numbered component by component is accepted but gives a poor hierarchy
   (3-D elasticity: 32 and 50 iterations against 24 and 26 at 1944 and
   13 872 unknowns); the documentation says to permute it first.
+- **A preconditioner given as a callable** `r -> z` in `solve` and `spsolve`
+  (an AMG cycle, an auxiliary-space preconditioner, ...) for the PyTorch
+  backend's `"cg"` and `"minres"` (a symmetric / Hermitian positive definite
+  map; the symmetry is not checked) and `"bicgstab"` and `"gmres"` (any
+  nonsingular map, applied as a right preconditioner); `backend="auto"` then
+  means the PyTorch backend. The map is applied to one `[n]` vector at a time
+  without a graph (it is not differentiated through), and the adjoint solve of
+  the backward pass uses the same map (BiCGStab and GMRES apply it as it is,
+  not its adjoint: the same gradients if the adjoint solve converges, which can
+  take longer or stall, see `SolveInfo.adjoint_converged`). Another backend or
+  method raises `ValueError`.
+- **Iteration counts from the loop**: `SolveInfo.iter_count` (always `0`
+  before) and `converged` are those of the loops of the PyTorch backend's
+  methods, of PyAMG and of SciPy's Krylov methods. PyAMG's `converged`, forward
+  and adjoint, also needs the solution to meet the tolerance with the given
+  matrix (`||b - A x|| < atol ||b||` for every right-hand side; one more sparse
+  product per solve), and warns when it does not although the cycles stopped
+  as converged: the cycles measure the residual with the matrix of the cached
+  multigrid hierarchy, which can belong to another matrix with the same
+  sampled values. New `SolveInfo` fields:
+  `breakdown` (why an iteration stopped early) and `adjoint_iter_count`,
+  `adjoint_converged`, `adjoint_breakdown`, filled in by the backward pass. The
+  `info` dict of `spsolve` gets the same keys.
+- `spsolve` takes `rtol` and `x0` (the PyTorch backend's iterative methods).
+- `adjoint_rtol` in `solve`, `spsolve` and `SolverConfig`: the relative
+  tolerance of the PyTorch backend's adjoint solve, instead of
+  `max(atol, rtol)` relative to `||dL/dx||` (the default, unchanged). The
+  absolute `atol` of the forward solve has the units of `b`; with
+  `||b|| = 1e8`, `atol = 1e-4` and `rtol = 1e-12` the default stopped the
+  adjoint CG after 19 iterations and the gradients were 8e-5 off, with
+  `adjoint_rtol=1e-12` after 39 and 3e-13.
+- `SolveInfo.residual_norms`: the residual norms of the iterations of the
+  PyTorch backend's CG (one right-hand side).
 
 ### Changed
 
@@ -157,6 +190,35 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in 3-D (29 791 and 1331 unknowns); now 13, 34 and 28 iterations (RTX 4090,
   float64). Explicit `method`, `tol`, `maxiter` or `preconditioner` arguments
   and configuration strings give what they gave before.
+- `solve(..., rtol=...)` and `SolverConfig(rtol=...)` are used by the PyTorch
+  backend (they were replaced by `1e-10`, which stays the default), and
+  `solve(..., x0=...)` by its iterative methods (it was ignored; it must have
+  the shape of `b`).
+- The PyTorch backend's iterations stop instead of returning NaN: PCG stops
+  before a step that would divide by zero or by a non-finite number (`p^H A p`,
+  `r^H z`) or once the residual is not finite, BiCGStab, GMRES (at the first
+  vector `A M v` that is not finite) and MINRES likewise, with the last
+  iterate, a warning and `SolveInfo.breakdown`. A callable preconditioner of CG
+  must keep `r^H z > 0` and `p^H A p > 0` (a map or a matrix that is not
+  positive definite stops it). MINRES stops when `r^H z = 0` for `r != 0` (it
+  reported convergence, at `x = 0` when it was the first residual) and warns
+  when it stops on its estimate of `cond(A)` (it stopped without a warning).
+  `b = 0` gives `x = 0` without iterating, whatever `x0` (PCG returned NaN for
+  `atol=0`; BiCGStab warned twice). BiCGStab returns an initial iterate whose
+  residual is below the tolerance as it is (it took a step, or reported a
+  breakdown for a zero residual), and PCG counts an exact solve on its last
+  step as converged when `atol = rtol = 0`.
+- `solve` and `spsolve` raise `ValueError` for a batched `SparseTensor` (more
+  than one matrix), pointing to `SparseTensor.solve`; it was an
+  `AssertionError` on the dimension of the values.
+- `SolveInfo.converged` of SciPy's Krylov methods is their own verdict (they
+  stop at SciPy's default relative tolerance, `1e-5`); it compared the final
+  residual with `1e-6 * ||b||` and could report a converged solve as not
+  converged.
+- An adjoint solve that does not converge warns as such ("the adjoint solve of
+  the backward pass ... did not converge"), on the PyTorch backend, PyAMG
+  (which did not warn at all) and SciPy's Krylov methods; PyAMG warns as well
+  when its forward solve does not converge.
 
 ### Deprecated
 
@@ -238,6 +300,27 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `backend="pyamg"` and `backend="amgx"` solves): the same matrix on a second
   GPU got the setup of the first, which lives on the first GPU. (AmgX 2.5
   itself works on one GPU per process: the documentation says so.)
+- **Second derivatives** (the gradients differentiated again,
+  `create_graph=True`). The backward pass of the PyTorch backend and of PyAMG
+  solves the adjoint system with its own differentiable solve, so the second
+  derivatives come from the adjoint method as well and are right for every
+  method and preconditioner. The PyTorch backend's were taken through the
+  iterations: right for BiCGStab and MINRES, an internal `RuntimeError` for CG
+  (and for GMRES with respect to the matrix values); PyAMG's left out the terms
+  through the matrix values (30-60 % off). At a stationary point of the loss
+  (`dL/dx = 0`, as at the minimum of a least-squares loss) they were zero and
+  the third derivatives NaN, and so were those through a zero column of an
+  `[n, K]` right-hand side: the unit-norm scaling of the adjoint's right-hand
+  side (0.3.3) was differentiated with it. The scale is now a constant; first
+  derivatives are unchanged. The SciPy backend, whose adjoint
+  solve runs outside the graph, raises `RuntimeError` instead of second
+  derivatives without the terms through that solve (50-100 % off). The other
+  backends (cuDSS, AmgX, STRUMPACK) do not support second derivatives yet.
+- `spsolve(..., backend="pyamg")` with a `[n, K]` right-hand side (it raised).
+- The PyTorch backend no longer warns that float64 is recommended for a
+  complex128 matrix.
+- The documented preconditioned solve in the operations guide
+  (`SparseTensor.solve` has no `preconditioner`; `torch_sla.solve` does).
 
 ## [0.4.2] - 2026-12-02
 

@@ -61,7 +61,11 @@ from .backends import (
     MethodType,
 )
 from .backends.scipy_backend import scipy_solve
-from .backends.pytorch_backend import pytorch_solve
+from .backends.pytorch_backend import (
+    pytorch_solve,
+    is_callable_preconditioner,
+    CALLABLE_PRECONDITIONER_METHODS,
+)
 from .backends import nvmath_backend as _nvmath
 
 
@@ -94,15 +98,59 @@ def _adjoint_solve(solve_fn, gradu, dim=0):
     no-op in exact arithmetic for the direct backends that share this path.
 
     A 2-D gradient is normalised per solution vector, so one large vector cannot
-    mask a small one; an all-zero vector stays zero. ``dim`` is the axis the
-    solution vector runs along -- 0 for the ``[n, nrhs]`` multi-RHS layout used
-    here, 1 for the ``[batch, n]`` layout in :mod:`torch_sla.batch_solve`.
+    mask a small one. ``dim`` is the axis the solution vector runs along -- 0
+    for the ``[n, nrhs]`` multi-RHS layout used here, 1 for the ``[batch, n]``
+    layout in :mod:`torch_sla.batch_solve`.
+
+    The scale is a constant (detached), so the result is linear in ``dL/dx``,
+    as the adjoint is. When the backward pass is itself differentiated
+    (``create_graph=True``, with a differentiable ``solve_fn``), the derivative
+    with respect to ``dL/dx`` is therefore the adjoint solve, also where
+    ``dL/dx = 0``: at a stationary point of the loss, or in a zero column of a
+    multi-RHS gradient. Were the scale differentiated, the result would be a
+    product with ``||dL/dx||``, whose derivative is zero there: the second
+    derivatives would silently vanish at the minimum of a least-squares loss.
     """
-    scale = gradu.norm() if gradu.dim() == 1 else gradu.norm(dim=dim, keepdim=True)
-    # Guard the divide. A zero right-hand side must give a zero adjoint, which
-    # the ``* scale`` below restores without branching on a device scalar.
+    g = gradu.detach()
+    scale = g.norm() if g.dim() == 1 else g.norm(dim=dim, keepdim=True)
+    # Guard the divide without branching on a device scalar. A zero vector is
+    # solved as it is: the solvers return zero for a zero right-hand side.
     safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-    return solve_fn(gradu / safe) * scale
+    return solve_fn(gradu / safe) * safe
+
+
+class _FirstDerivativeOnly(Function):
+    """``out`` (a copy) with a derivative that raises; see
+    :func:`_first_derivative_only`."""
+
+    @staticmethod
+    def forward(ctx, what, out, *deps):
+        ctx.what = what
+        return out.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        raise RuntimeError(
+            f"{ctx.what} can be differentiated once only: its backward pass solves the adjoint "
+            "system outside the autograd graph, so a second derivative (create_graph=True) "
+            "would leave the terms through that solve out. backend='pytorch' and "
+            "backend='pyamg' give second derivatives.")
+
+
+def _first_derivative_only(what, out, *deps):
+    """``out``, a result of a backward pass computed without a graph, made to
+    raise when it is differentiated (``create_graph=True``).
+
+    ``deps`` are the tensors it was computed from. The error node is connected
+    to them, so ``torch.autograd.grad`` with respect to any input reaches it.
+    ``@once_differentiable`` hangs its error node off detached copies, which
+    only ``.backward()`` reaches: ``torch.autograd.grad`` then leaves the terms
+    through the solve out without an error (or returns ``None`` with
+    ``allow_unused=True``).
+    """
+    if not torch.is_grad_enabled() or not any(d.requires_grad for d in deps):
+        return out
+    return _FirstDerivativeOnly.apply(what, out, *deps)
 
 
 # ============================================================================
@@ -111,16 +159,28 @@ def _adjoint_solve(solve_fn, gradu, dim=0):
 
 
 class SparseLinearSolveScipySuperLU(Function):
-    """SciPy SuperLU solver with gradient support"""
+    """SciPy solver (SuperLU, UMFPACK or a Krylov method) with gradient support.
+
+    ``report``, a dict or ``None``, receives what the loop of an iterative
+    method reports (``iter_count``, ``converged``) for the forward solve and,
+    when a backward pass runs, for the adjoint solve (``adjoint_iter_count``,
+    ``adjoint_converged``); an adjoint solve that does not converge warns.
+
+    Differentiable once: the adjoint solve runs in SciPy, outside the graph, so
+    differentiating the gradients again (``create_graph=True``) raises instead
+    of leaving out the terms that pass through it.
+    """
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b, method, atol, maxiter):
-        u = scipy_solve(val, row, col, shape, b, method=method, atol=atol, maxiter=maxiter)
+    def forward(ctx, val, row, col, shape, b, method, atol, maxiter, report=None):
+        u = scipy_solve(val, row, col, shape, b, method=method, atol=atol, maxiter=maxiter,
+                        report=report)
         ctx.save_for_backward(val, row, col, u)
         ctx.shape = shape
         ctx.method = method
         ctx.atol = atol
         ctx.maxiter = maxiter
+        ctx.report = report
         return u
 
     @staticmethod
@@ -134,15 +194,23 @@ class SparseLinearSolveScipySuperLU(Function):
         # Solve the adjoint system A^H * gradb = gradu (conjugate transpose,
         # not just A^T). For real matrices .conj() is a no-op; for complex it
         # makes the Wirtinger gradient correct.
-        gradb = _adjoint_solve(
-            lambda rhs: scipy_solve(torch.conj_physical(val), col, row,
-                                    (shape[1], shape[0]), rhs,
-                                    method=method, atol=atol, maxiter=maxiter),
-            gradu)
-        gradval = -gradb[row] * torch.conj_physical(u[col])
-        if gradval.dim() == 2:
-            gradval = gradval.sum(-1)
-        return gradval, None, None, None, gradb, None, None, None
+        adjoint = {}
+        with torch.no_grad():
+            gradb = _adjoint_solve(
+                lambda rhs: scipy_solve(torch.conj_physical(val), col, row,
+                                        (shape[1], shape[0]), rhs,
+                                        method=method, atol=atol, maxiter=maxiter,
+                                        report=adjoint, warn=False),
+                gradu)
+            gradval = -gradb[row] * torch.conj_physical(u[col])
+            if gradval.dim() == 2:
+                gradval = gradval.sum(-1)
+        _report_adjoint(ctx.report, adjoint, f"SciPy {method}",
+                        f"atol {atol:.1e} and SciPy's default rtol, maxiter {maxiter}")
+        what = f"A solve with backend='scipy' (method '{method}')"
+        gradval = _first_derivative_only(what, gradval, val, gradu, u)
+        gradb = _first_derivative_only(what, gradb, val, gradu)
+        return gradval, None, None, None, gradb, None, None, None, None
 
 
 class SparseLinearSolveAmgX(Function):
@@ -194,18 +262,47 @@ class SparseLinearSolvePyAMG(Function):
     iterations on whatever device the inputs live on.  Backward: same
     AMG hierarchy on the transpose (real symmetric -> reuse; complex
     or non-symmetric -> rebuild on the conjugate transpose).
+
+    ``report``, a dict or ``None``, receives the cycle count and convergence of
+    the forward solve (``iter_count``, ``converged``) and of the adjoint solve
+    (``adjoint_iter_count``, ``adjoint_converged``). A solve has converged when
+    its cycles stopped as converged and its solution meets the same tolerance
+    with the given matrix (see :func:`_pyamg_columns`). A solve, forward or
+    adjoint, that has not converged warns (``warn=False``: the adjoint solve,
+    which warns as such).
+
+    Second derivatives: with ``create_graph=True`` the adjoint solve is this
+    Function, so the gradients are differentiable with respect to the values
+    and ``b`` by the same adjoint method (the cycles are not differentiated).
     """
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b, tol, maxiter, method):
+    def forward(ctx, val, row, col, shape, b, tol, maxiter, method, report=None, warn=True):
         from .backends.pyamg_backend import pyamg_solve
-        u = pyamg_solve(val, row, col, shape, b,
-                        tol=tol, maxiter=maxiter, method=method)
+        u, out = _pyamg_columns(pyamg_solve, val, row, col, shape, b, tol, maxiter, method)
+        if report is not None:
+            report.update(iter_count=out["iter_count"], converged=out["converged"],
+                          breakdown=None)
+            if not warn:
+                # the adjoint solve: its residual and the loop's verdict go
+                # into the warning of the backward pass
+                report.update(residual=out["relative_residual"],
+                              cycles_converged=out["cycles_converged"])
+        if warn and not out["converged"]:
+            if out["cycles_converged"]:
+                warnings.warn(f"PyAMG's solution does not reach the tolerance on the given "
+                              f"matrix: relative residual ||b - A x|| / ||b|| = "
+                              f"{out['relative_residual']:.2e}, tolerance {tol:.1e} (its cycles "
+                              f"had stopped as converged)")
+            else:
+                warnings.warn(f"PyAMG did not converge in {maxiter} cycles (relative residual "
+                              f"{out['relative_residual']:.2e}, tolerance {tol:.1e})")
         ctx.save_for_backward(val, row, col, u)
         ctx.shape = shape
         ctx.tol = tol
         ctx.maxiter = maxiter
         ctx.method = method
+        ctx.report = report
         return u
 
     @staticmethod
@@ -213,16 +310,71 @@ class SparseLinearSolvePyAMG(Function):
         from .backends.pyamg_backend import pyamg_solve
         val, row, col, u = ctx.saved_tensors
         shape = ctx.shape
-        gradb = _adjoint_solve(
-            lambda rhs: pyamg_solve(torch.conj_physical(val), col, row,
-                                    (shape[1], shape[0]), rhs,
-                                    tol=ctx.tol, maxiter=ctx.maxiter,
-                                    method=ctx.method),
-            gradu)
+        adjoint = {}
+
+        if torch.is_grad_enabled():
+            # create_graph=True: a solve that is differentiable again
+            def solve_adjoint(rhs):
+                return SparseLinearSolvePyAMG.apply(
+                    torch.conj_physical(val), col, row, (shape[1], shape[0]), rhs, ctx.tol,
+                    ctx.maxiter, ctx.method, adjoint, False)
+        else:
+            def solve_adjoint(rhs):
+                x, out = _pyamg_columns(pyamg_solve, torch.conj_physical(val), col, row,
+                                        (shape[1], shape[0]), rhs, ctx.tol, ctx.maxiter,
+                                        ctx.method)
+                adjoint.update(iter_count=out["iter_count"], converged=out["converged"],
+                               residual=out["relative_residual"],
+                               cycles_converged=out["cycles_converged"])
+                return x
+
+        gradb = _adjoint_solve(solve_adjoint, gradu)
+        _report_adjoint(ctx.report, adjoint, f"PyAMG {ctx.method}",
+                        f"relative tolerance {ctx.tol:.1e}, maxiter {ctx.maxiter}")
         gradval = -gradb[row] * torch.conj_physical(u[col])
         if gradval.dim() == 2:
             gradval = gradval.sum(-1)
-        return gradval, None, None, None, gradb, None, None, None
+        return gradval, None, None, None, gradb, None, None, None, None, None
+
+
+def _pyamg_columns(pyamg_solve, val, row, col, shape, b, tol, maxiter, method):
+    """``pyamg_solve`` of ``[n]`` or ``[n, K]`` right-hand sides (one column at a
+    time) and its report: the largest cycle count (``iter_count``), whether
+    every column converged (``converged``), whether the cycles stopped as
+    converged for every column (``cycles_converged``, the loop's verdict), and
+    the largest relative residual ``||b - A x|| / ||b||`` of a column with the
+    given matrix (``relative_residual``).
+
+    A column has converged when its cycles stopped as converged *and* its
+    solution meets the loop's own rule, ``||b - A x|| / ||b|| < tol`` (``||b||``
+    taken as 1 for a zero column), with the matrix given here. That costs one
+    sparse product.
+    """
+    columns = [b] if b.dim() == 1 else [b[:, k] for k in range(b.shape[1])]
+    xs, counts, stopped = [], [], []
+    for rhs in columns:
+        x, out = pyamg_solve(val, row, col, shape, rhs, tol=tol, maxiter=maxiter, method=method,
+                             return_info=True)
+        xs.append(x)
+        counts.append(int(out["iter_count"]))
+        stopped.append(bool(out["converged"]))
+    x = xs[0] if b.dim() == 1 else torch.stack(xs, dim=1)
+    # The loop measures its residual with the finest matrix of its hierarchy,
+    # which the solver cache finds by a sample of the values: a matrix that
+    # differs from a cached one only outside the sample (in the imaginary parts,
+    # say) is solved with the other matrix's hierarchy, and the loop reports
+    # convergence to the other matrix's solution. Hence the residual with the
+    # matrix given here. The check can be dropped once the hierarchy cache
+    # compares all values.
+    with torch.no_grad():
+        B = _acc.as_rows(b)
+        R = B - _acc.apply_coo(row, col, val, _acc.as_rows(x), shape[0])
+        b_norm = B.norm(dim=1)
+        rel = (R.norm(dim=1) / torch.where(b_norm > 0, b_norm, torch.ones_like(b_norm))).tolist()
+    worst = float("nan") if any(r != r for r in rel) else max(rel)
+    return x, {"iter_count": max(counts),
+               "converged": all(s and r < tol for s, r in zip(stopped, rel)),
+               "cycles_converged": all(stopped), "relative_residual": worst}
 
 
 def _cudss_backward(val, row, col, shape, u, gradu, matrix_type, config=None):
@@ -336,12 +488,39 @@ class SparseLinearSolveCuDSSLDLT(Function):
 
 
 class SparseLinearSolvePyTorch(Function):
-    """PyTorch-native iterative solver with gradient support (works on CPU & CUDA)"""
+    """PyTorch-native iterative solver with gradient support (works on CPU & CUDA).
+
+    ``preconditioner`` is a name or a map ``r -> z`` (applied without a graph);
+    the backward pass solves ``A^H lambda = dL/dx`` with the same method,
+    tolerances and preconditioner (the map as it is: for CG and MINRES it is
+    self-adjoint, for BiCGStab and GMRES it is applied as a right preconditioner
+    of ``A^H``, which changes the rate of convergence, and not the solution if
+    the adjoint solve converges).
+    ``x0`` is the initial guess of the forward solve. ``report``, a dict or
+    ``None``, receives the forward loop's ``iter_count``, ``converged``,
+    ``residual`` and ``breakdown`` (CG: ``residual_norms`` too), and, when a
+    backward pass runs, the adjoint solve's as ``adjoint_iter_count``,
+    ``adjoint_converged`` and ``adjoint_breakdown``. An adjoint solve that does
+    not converge warns. The adjoint solve stops at ``max(atol, rtol)``
+    relative to ``||dL/dx||``, or at ``adjoint_rtol`` when it is given.
+    ``warn=False`` leaves the warnings of the loop out (the adjoint solve, which
+    warns as such).
+
+    Second derivatives: with ``create_graph=True`` the adjoint solve is this
+    Function, so the gradients are differentiable with respect to the values
+    and ``b`` by the same adjoint method (the iterations, which update their
+    vectors in place, are not differentiated).
+    """
 
     @staticmethod
-    def forward(ctx, val, row, col, shape, b, method, atol, rtol, maxiter, preconditioner, mixed_precision):
+    def forward(ctx, val, row, col, shape, b, method, atol, rtol, maxiter, preconditioner,
+                mixed_precision, x0=None, report=None, adjoint_rtol=None, warn=True):
+        loop = {} if report is not None else None
         u = pytorch_solve(val, row, col, shape, b, method=method, atol=atol, rtol=rtol,
-                          maxiter=maxiter, preconditioner=preconditioner, mixed_precision=mixed_precision)
+                          maxiter=maxiter, x0=x0, preconditioner=preconditioner,
+                          mixed_precision=mixed_precision, report=loop, warn=warn)
+        if loop is not None:
+            report.update(loop)
         # Convert back to input dtype if mixed precision was used
         if mixed_precision and u.dtype != val.dtype:
             u = u.to(val.dtype)
@@ -353,6 +532,8 @@ class SparseLinearSolvePyTorch(Function):
         ctx.maxiter = maxiter
         ctx.preconditioner = preconditioner
         ctx.mixed_precision = mixed_precision
+        ctx.report = report
+        ctx.adjoint_rtol = adjoint_rtol
         return u
 
     @staticmethod
@@ -368,19 +549,66 @@ class SparseLinearSolvePyTorch(Function):
 
         # Solve the adjoint system A^H * gradb = gradu (conjugate transpose);
         # .conj is a no-op for real, correct Wirtinger gradient for complex.
-        gradb = _adjoint_solve(
-            lambda rhs: pytorch_solve(torch.conj_physical(val), col, row,
-                                      (shape[1], shape[0]), rhs,
-                                      method=method, atol=atol, rtol=rtol,
-                                      maxiter=maxiter, preconditioner=preconditioner,
-                                      mixed_precision=mixed_precision),
-            gradu)
+        # The loop does not warn: a solve that does not converge is reported
+        # below, as the adjoint solve it is.
+        # Its right-hand side has norm 1 (_adjoint_solve): it stops at
+        # max(atol, rtol), or at adjoint_rtol when that is given.
+        if ctx.adjoint_rtol is not None:
+            atol, rtol = 0.0, ctx.adjoint_rtol
+            limits = f"adjoint_rtol {rtol:.1e}, maxiter {maxiter}"
+        else:
+            limits = f"atol {atol:.1e}, rtol {rtol:.1e}, maxiter {maxiter}"
+        adjoint = {}
+        if torch.is_grad_enabled():
+            # create_graph=True: a solve that is differentiable again
+            def solve_adjoint(rhs):
+                return SparseLinearSolvePyTorch.apply(
+                    torch.conj_physical(val), col, row, (shape[1], shape[0]), rhs, method,
+                    atol, rtol, maxiter, preconditioner, mixed_precision, None, adjoint, None,
+                    False)
+        else:
+            def solve_adjoint(rhs):
+                return pytorch_solve(torch.conj_physical(val), col, row, (shape[1], shape[0]),
+                                     rhs, method=method, atol=atol, rtol=rtol, maxiter=maxiter,
+                                     preconditioner=preconditioner,
+                                     mixed_precision=mixed_precision, report=adjoint, warn=False)
+        gradb = _adjoint_solve(solve_adjoint, gradu)
+        _report_adjoint(ctx.report, adjoint, method, limits)
         if gradb.dtype != val.dtype:
             gradb = gradb.to(val.dtype)
         gradval = -gradb[row] * torch.conj_physical(u[col])
         if gradval.dim() == 2:
             gradval = gradval.sum(-1)
-        return gradval, None, None, None, gradb, None, None, None, None, None, None
+        return (gradval, None, None, None, gradb, None, None, None, None, None, None, None, None,
+                None, None)
+
+
+def _report_adjoint(report, adjoint, what, limits):
+    """Publish what the loop of an adjoint solve reported (``adjoint_*`` keys of
+    ``report``, when given) and warn when it did not converge.
+
+    ``what`` names the solver, ``limits`` its tolerances and iteration limit.
+    """
+    if report is not None and "iter_count" in adjoint:
+        report["adjoint_iter_count"] = adjoint["iter_count"]
+        if "converged" in adjoint:
+            report["adjoint_converged"] = adjoint["converged"]
+            report["adjoint_breakdown"] = adjoint.get("breakdown")
+    if adjoint.get("converged", True):
+        return
+    what = f"the adjoint solve of the backward pass ({what} on A^H lambda = dL/dx)"
+    if adjoint.get("breakdown"):
+        warnings.warn(f"{what} broke down after {adjoint['iter_count']} iterations: "
+                      f"{adjoint['breakdown']}; the gradients are not accurate")
+    elif adjoint.get("cycles_converged"):
+        # PyAMG: the cycles stopped as converged, the residual with A^H did not
+        warnings.warn(f"{what} does not reach the tolerance on the given matrix (residual "
+                      f"{adjoint.get('residual', float('nan')):.2e} for dL/dx scaled to norm 1; "
+                      f"{limits}); the gradients are not accurate")
+    else:
+        warnings.warn(f"{what} did not converge in {adjoint['iter_count']} iterations "
+                      f"(residual {adjoint.get('residual', float('nan')):.2e} for dL/dx scaled to "
+                      f"norm 1; {limits}); the gradients are not accurate")
 
 
 class SparseLinearSolveStrumpack(Function):
@@ -451,6 +679,9 @@ def spsolve(
     check_residual: Optional[float] = None,
     on_failure: str = "raise",
     info: Optional[dict] = None,
+    rtol: Optional[float] = None,
+    x0: Optional[torch.Tensor] = None,
+    adjoint_rtol: Optional[float] = None,
 ) -> torch.Tensor:
     """
     Solve the Sparse Linear Equation Ax = b with gradient support.
@@ -485,7 +716,8 @@ def spsolve(
         - 'cholesky', 'ldlt': Direct solvers (cudss)
         - 'cg', 'cgs', 'bicgstab', 'gmres': Iterative solvers
     atol : float, optional
-        Absolute tolerance for iterative solvers, by default 1e-10
+        Absolute tolerance for iterative solvers, by default 1e-10. The
+        PyTorch backend stops at ``||r||_2 < max(atol, rtol * ||b||_2)``.
     maxiter : int, optional
         Maximum iterations for iterative solvers, by default 10000
     tol : float, optional
@@ -501,6 +733,26 @@ def spsolve(
         Hint that matrix is symmetric (for auto method selection)
     is_spd : bool, optional
         Hint that matrix is symmetric positive definite
+    preconditioner : str or callable, optional
+        Preconditioner of the iterative methods: a name (PyTorch backend:
+        ``"jacobi"`` (default), ``"ssor"``, ``"ic0"``, ``"amg"``, ``"none"``,
+        ...; AmgX: its preconditioners), or a callable ``r -> z``, a linear map
+        on vectors of ``b``'s dtype and device applied to one ``[n]`` vector at a
+        time without a graph (it is not differentiated through). A callable is
+        used by the PyTorch backend's ``"cg"`` and ``"minres"`` (the map must be
+        symmetric -- Hermitian -- positive definite; CG stops when
+        ``r^H z <= 0`` or ``p^H A p <= 0`` shows that the map or ``A`` is not,
+        MINRES when ``r^H z = 0`` for ``r != 0``, but the symmetry is not
+        checked) and ``"bicgstab"`` and ``"gmres"`` (right preconditioning, any
+        nonsingular map); ``backend="auto"`` then means ``"pytorch"``. The
+        backward pass applies the same map to the adjoint system ``A^H lambda
+        = dL/dx``: exact for CG and MINRES, whose map is self-adjoint; for
+        BiCGStab and GMRES the map is not conjugate-transposed (it cannot be,
+        being a callable), which changes how fast the adjoint solve converges
+        -- it can stall -- and not its solution if it converges (the
+        ``adjoint_converged`` entry of ``info``; one that does not converge
+        warns). Any other backend or method raises ``ValueError``, as does
+        ``mixed_precision=True``.
     cudss_options : CudssOptions, optional
         Named cuDSS settings (iterative refinement, pivoting, reordering, host
         threads, ...) for the cuDSS backend, applied to the forward and the
@@ -536,6 +788,37 @@ def spsolve(
         ``relative_residual`` (``max_j rho_j`` of the check, NaN when none ran)
         and ``npivots`` (cuDSS's count of perturbed pivots, read only when
         ``info`` is given; ``None`` on other backends and after a fallback).
+        The PyTorch backend adds what its loop reports: ``iter_count`` (for
+        ``[n, K]`` the largest over the columns), ``converged``, ``residual``
+        (the final ``||r||_2`` of the iteration) and ``breakdown`` (``None``, or
+        why the iteration stopped early: a residual that is not finite, a step
+        that would divide by zero, ``r^H z <= 0`` / ``p^H A p <= 0`` with a
+        callable preconditioner, ...; LSQR / LSMR report ``iter_count`` only);
+        CG with one right-hand side adds ``residual_norms``, the list
+        ``||r_0||_2, ..., ||r_k||_2`` of its (recursively updated) residuals.
+        PyAMG and SciPy's iterative methods add ``iter_count`` and
+        ``converged`` (and ``breakdown=None``). When a backward pass runs, its
+        adjoint solve adds
+        ``adjoint_iter_count``, ``adjoint_converged`` and ``adjoint_breakdown``
+        to the same dict (a later backward pass overwrites them). Forward and
+        adjoint solves that do not converge or break down warn
+        (``UserWarning``).
+    rtol : float, optional
+        Relative tolerance of the PyTorch backend's iterative methods; default
+        ``None``: ``1e-10`` (as before this argument existed). Other backends
+        ignore it. The adjoint solve of the backward pass uses ``atol``,
+        ``rtol`` and ``maxiter`` too, for ``dL/dx`` scaled to norm 1 (so that
+        the gradients do not depend on the scale of the loss), so it stops at
+        ``max(atol, rtol)`` relative to ``||dL/dx||``.
+    x0 : torch.Tensor, optional
+        Initial guess of the PyTorch backend's iterative methods, of the shape
+        of ``b`` (default zero). Other backends ignore it. The solution does
+        not depend on it (no gradient flows to it).
+    adjoint_rtol : float, optional
+        Relative tolerance of the adjoint solve of the PyTorch backend: it then
+        stops at ``||r||_2 < adjoint_rtol * ||dL/dx||_2``, whatever ``atol``
+        (whose units are those of ``b``, not of ``dL/dx``). Default ``None``:
+        ``max(atol, rtol)``, as above. Other backends ignore it.
 
     Returns
     -------
@@ -548,7 +831,8 @@ def spsolve(
         ``cudss_options`` that is not ``None`` or a ``CudssOptions``.
     ValueError
         ``check_residual`` that is not ``None`` or a finite number ``>= 0``, an
-        unknown ``on_failure`` (both before any work).
+        unknown ``on_failure`` (both before any work); ``val`` of more than one
+        dimension (a batch of matrices).
     SolveAccuracyError
         The check failed with ``on_failure="raise"`` (or the result of a fallback
         failed it).
@@ -585,7 +869,11 @@ def spsolve(
         raise TypeError(f"info must be None or a dict, got {type(info).__name__}")
 
     # Input validation
-    assert val.dim() == 1, f"val must be 1D tensor, got {val.dim()}"
+    if val.dim() != 1:
+        raise ValueError(
+            f"spsolve and solve take one matrix, values of shape [nnz]; got values of shape "
+            f"{tuple(val.shape)}: solve a batched SparseTensor with A.solve(b), which loops "
+            f"over the batch, or one matrix at a time")
     assert row.dim() == 1, f"row must be 1D tensor, got {row.dim()}"
     assert col.dim() == 1, f"col must be 1D tensor, got {col.dim()}"
     assert b.dim() in (1, 2), f"b must be 1D or 2D tensor, got {b.dim()}"
@@ -598,6 +886,25 @@ def spsolve(
 
     device = val.device
     n = shape[0]  # Problem size (DOF)
+
+    if x0 is not None:
+        if not isinstance(x0, torch.Tensor) or tuple(x0.shape) != tuple(b.shape):
+            raise ValueError(
+                f"x0 must be a tensor of the shape of b {tuple(b.shape)}, got "
+                f"{tuple(x0.shape) if isinstance(x0, torch.Tensor) else type(x0).__name__}")
+        x0 = x0.detach().to(dtype=b.dtype, device=b.device)
+    if adjoint_rtol is not None:
+        try:
+            adjoint_rtol = float(adjoint_rtol)
+        except (TypeError, ValueError):
+            adjoint_rtol = float("nan")
+        if not (adjoint_rtol >= 0.0 and adjoint_rtol != float("inf")):
+            raise ValueError("adjoint_rtol must be None or a finite number >= 0")
+
+    user_preconditioner = is_callable_preconditioner(preconditioner)
+    if user_preconditioner and backend == "auto":
+        # Only the PyTorch backend's Krylov methods take a map.
+        backend = "pytorch"
 
     # Parse combined backend_method strings (e.g., "cudss_lu" → backend="cudss", method="lu")
     if backend == "auto" and method != "auto":
@@ -629,6 +936,15 @@ def spsolve(
     if method not in valid_methods and method != "auto":
         raise ValueError(f"Method '{method}' not supported by backend '{backend}'. "
                         f"Available methods: {valid_methods}")
+    if user_preconditioner and (backend != "pytorch"
+                                or method not in CALLABLE_PRECONDITIONER_METHODS):
+        raise ValueError(
+            "a preconditioner given as a callable is used by the PyTorch backend's methods "
+            f"{', '.join(CALLABLE_PRECONDITIONER_METHODS)}; got backend={backend!r}, "
+            f"method={method!r}")
+    if user_preconditioner and mixed_precision:
+        raise ValueError("a preconditioner given as a callable cannot be combined with "
+                         "mixed_precision=True")
 
     # The generic cuDSS solve (method still "auto") factorises with the matrix
     # type: the verbose line and ``info`` name that factorisation.
@@ -754,7 +1070,7 @@ def spsolve(
             raise RuntimeError("SciPy is not available. Install with: pip install scipy")
 
         x = SparseLinearSolveScipySuperLU.apply(
-            val, row, col, shape, b, method, atol, maxiter
+            val, row, col, shape, b, method, atol, maxiter, info
         )
 
     # ========================================================================
@@ -762,11 +1078,14 @@ def spsolve(
     # ========================================================================
     elif backend == "pytorch":
         # PyTorch-native iterative solvers work on both CPU and CUDA
-        if val.dtype != torch.float64:
+        if val.dtype not in (torch.float64, torch.complex128):
             warnings.warn("Using float64 is recommended for good precision with iterative solvers")
 
-        rtol = 1e-10  # Relative tolerance (stricter for better accuracy)
-        x = SparseLinearSolvePyTorch.apply(val, row, col, shape, b, method, atol, rtol, maxiter, preconditioner, mixed_precision)
+        if rtol is None:
+            rtol = 1e-10  # Relative tolerance (stricter for better accuracy)
+        x = SparseLinearSolvePyTorch.apply(val, row, col, shape, b, method, atol, float(rtol),
+                                           maxiter, preconditioner, mixed_precision, x0, info,
+                                           adjoint_rtol)
 
     # ========================================================================
     # AmgX backend (Linux + Windows + NVIDIA CUDA only)
@@ -810,7 +1129,7 @@ def spsolve(
             amg_method = "smoothed_aggregation"
         report["method"] = amg_method
         x = SparseLinearSolvePyAMG.apply(val, row, col, shape, b,
-                                         atol, maxiter, amg_method)
+                                         atol, maxiter, amg_method, info)
 
     # ========================================================================
     # STRUMPACK backend (sparse direct; CPU / CUDA / ROCm via torch-strumpack)

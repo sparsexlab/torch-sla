@@ -77,6 +77,7 @@ solve
 .. code-block:: python
 
    import torch
+   import torch_sla
    from torch_sla import SparseTensor
 
    dense = torch.tensor([[ 4.0, -1.0,  0.0],
@@ -86,7 +87,8 @@ solve
    b = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
 
    x = A.solve(b)                      # auto: scipy+lu on CPU, cudss on GPU
-   x = A.solve(b, backend='pytorch', method='cg', preconditioner='jacobi')
+   x = torch_sla.solve(A, b, backend='pytorch', method='cg',
+                       preconditioner='jacobi')    # or a callable r -> z
    x = A.solve(b, matrix_type='spd')   # 已知 A 是 SPD:不做任何检查
 
 ``method='auto'`` 会检查矩阵(:ref:`对称性与正定性 <op-predicates>`)来选择方法。已知矩阵是
