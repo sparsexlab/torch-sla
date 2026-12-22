@@ -19,6 +19,39 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Behaviour change — `spsolve_batch_same_layout`, `spsolve_batch_different_layout`,
+  and `ParallelBatchSolver.solve` now accept and forward `rtol` (default `1e-10`,
+  matching single-solve `spsolve` on the PyTorch backend).** Previously `rtol` was
+  not accepted or forwarded to `batched_cg_same_pattern` or `pytorch_solve`, so
+  their internal default `rtol=1e-6` silently overrode a tighter `atol` whenever
+  `1e-6 * ||b||_2 > atol`. On a 200×200 SPD tridiagonal batch (`diag=2.01`,
+  `off=-1.0`, `||b||_2 ≈ 1.40e4`) with `method="cg", atol=1e-12`, the final
+  residual `||Ax - b||_2` drops from `1.24e-2` / `4.76e-3` (relative `8.86e-7` /
+  `3.39e-7`) to `3.65e-8` / `6.38e-7` (relative `2.60e-12` / `4.54e-11`) under the
+  new default `rtol=1e-10`, and to `3.44e-10` / `2.24e-10` (relative `2.45e-14` /
+  `1.60e-14`) with `rtol=0.0`. Callers relying on the looser `1e-6` stop can pass
+  `rtol=1e-6` explicitly. Also handles `b = 0` in 0 iterations in
+  `batched_cg_same_pattern`.
+- **Behaviour change — `SparseTensor.logdet()` now returns a real scalar across
+  all methods and is differentiable for `method="lu"` and `method="cholesky"`.**
+  Previously `method="cholesky"` returned a complex tensor (`complex64`/`complex128`)
+  for complex Hermitian positive definite inputs while `method="lu"` returned real
+  (`float32`/`float64`), and `method="lu"` / `method="cholesky"` silently returned
+  detached tensors (no gradient) and routed through `det().abs().log()` (overflowing
+  to `inf` on large matrices). Direct `logdet` (`lu` / `cholesky`) now always
+  returns the matching real dtype (`torch.linalg.slogdet` convention), sums
+  `log|diag(U)|` directly in log-space without overflow, and backpropagates exact
+  gradients `(A^{-1})^H` via `_LogDetDirectAdjoint`.
+- **Behaviour change — STRUMPACK backend now refuses complex inputs with
+  `ValueError` and avoids double factorization in batched backward.** The
+  `torch-strumpack` extension instantiates real `double` precision only
+  (`StrumpackSparseSolver<double, int>`) and casts inputs to `float64` (silently
+  discarding imaginary parts). `torch-sla` now raises `ValueError` for complex
+  matrix values or right-hand sides on `backend="strumpack"` / `method="strumpack"`
+  and updates the backend documentation (EN/zh). In `BatchSparseLinearSolveSameLayout.backward`,
+  the STRUMPACK path now transposes in COO `(col, row)`, factors `A^T` once, and
+  calls `solve` (matching `SparseLinearSolveStrumpack.backward` instead of
+  factoring `A` and lazily re-factoring `A^T` inside `solve_transpose`).
 - **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
   clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
   Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values

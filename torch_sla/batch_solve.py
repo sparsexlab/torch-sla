@@ -73,7 +73,8 @@ class BatchSparseLinearSolveSameLayout(Function):
                 method: str,
                 atol: float,
                 maxiter: int,
-                config=None):              # frozen cuDSS configuration (cudss_* only)
+                config=None,               # frozen cuDSS configuration (cudss_* only)
+                rtol: float = 1e-10):
         ctx.config = config
 
         batch_size = val_batch.size(0)
@@ -84,13 +85,20 @@ class BatchSparseLinearSolveSameLayout(Function):
         if method == 'cg':
             from .backends.pytorch_backend import batched_cg_same_pattern
             u_batch = batched_cg_same_pattern(
-                val_batch, row, col, (m, n), b_batch, atol=atol, maxiter=maxiter)
+                val_batch, row, col, (m, n), b_batch,
+                atol=atol, rtol=rtol, maxiter=maxiter)
             ctx.save_for_backward(val_batch, row, col, u_batch)
             ctx.A_shape = shape
             ctx.method = method
             ctx.atol = atol
+            ctx.rtol = rtol
             ctx.maxiter = maxiter
             return u_batch
+
+        if method == 'strumpack':
+            from .backends import strumpack_backend as _sp
+            _sp._check_real(val_batch, "val_batch")
+            _sp._check_real(b_batch, "b_batch")
 
         # Other methods: solve each system independently (no batched kernel yet).
         results = []
@@ -101,7 +109,9 @@ class BatchSparseLinearSolveSameLayout(Function):
             if method in _PYTORCH_METHODS:
                 # device-agnostic: CPU / CUDA / ROCm
                 from .backends.pytorch_backend import pytorch_solve
-                x = pytorch_solve(val, row, col, (m, n), b, method=method, atol=atol, maxiter=maxiter)
+                x = pytorch_solve(
+                    val, row, col, (m, n), b,
+                    method=method, atol=atol, rtol=rtol, maxiter=maxiter)
             elif method == 'strumpack':
                 # multifrontal direct, device-agnostic (CPU / CUDA / ROCm)
                 from .backends import strumpack_backend as _sp
@@ -121,6 +131,7 @@ class BatchSparseLinearSolveSameLayout(Function):
         ctx.A_shape = shape
         ctx.method = method
         ctx.atol = atol
+        ctx.rtol = rtol
         ctx.maxiter = maxiter
         
         return u_batch
@@ -131,6 +142,7 @@ class BatchSparseLinearSolveSameLayout(Function):
         m, n = ctx.A_shape
         method = ctx.method
         atol = ctx.atol
+        rtol = ctx.rtol
         maxiter = ctx.maxiter
         
         batch_size = val_batch.size(0)
@@ -142,10 +154,11 @@ class BatchSparseLinearSolveSameLayout(Function):
             from .backends.pytorch_backend import batched_cg_same_pattern
             gradb_batch = _adjoint_solve(
                 lambda rhs: batched_cg_same_pattern(
-                    val_batch, col, row, (n, m), rhs, atol=atol, maxiter=maxiter),
+                    val_batch, col, row, (n, m), rhs,
+                    atol=atol, rtol=rtol, maxiter=maxiter),
                 gradu_batch, dim=1)
             gradval_batch = -gradb_batch[:, row] * u_batch[:, col]
-            return gradval_batch, None, None, None, gradb_batch, None, None, None, None
+            return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
 
         gradval_list = []
         gradb_list = []
@@ -165,13 +178,17 @@ class BatchSparseLinearSolveSameLayout(Function):
                 from .backends.pytorch_backend import pytorch_solve
                 gradb = _adjoint_solve(
                     lambda rhs: pytorch_solve(val.conj(), col, row, (n, m), rhs,
-                                              method=method, atol=atol, maxiter=maxiter),
+                                              method=method, atol=atol, rtol=rtol,
+                                              maxiter=maxiter),
                     gradu)
             elif method == 'strumpack':
+                # Match single solve (SparseLinearSolveStrumpack.backward): build
+                # A^T directly in COO by swapping (col, row), factor once, and solve.
                 from .backends import strumpack_backend as _sp
-                crow, ccol, cval = _sp._coo_to_csr(val.conj(), row, col, (m, n))
-                fac_h = _sp.factor(crow, ccol, cval, n)
-                gradb = _adjoint_solve(lambda rhs: _sp.solve_transpose(fac_h, rhs), gradu)
+                crow, ccol, cval = _sp._coo_to_csr(
+                    torch.conj_physical(val), col, row, (n, m))
+                fac_t = _sp.factor(crow, ccol, cval, n)
+                gradb = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), gradu)
             elif method in _CUDSS_MATRIX_TYPES:
                 mtype = _CUDSS_MATRIX_TYPES[method]
                 gradb = _adjoint_solve(
@@ -188,7 +205,7 @@ class BatchSparseLinearSolveSameLayout(Function):
         gradval_batch = torch.stack(gradval_list, dim=0)
         gradb_batch = torch.stack(gradb_list, dim=0)
 
-        return gradval_batch, None, None, None, gradb_batch, None, None, None, None
+        return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
 
 
 def spsolve_batch_same_layout(
@@ -201,6 +218,7 @@ def spsolve_batch_same_layout(
     atol: float = 1e-10,
     maxiter: int = 10000,
     cudss_options=None,
+    rtol: Optional[float] = None,
 ) -> torch.Tensor:
     """
     Batch solve sparse linear systems with the SAME sparsity pattern.
@@ -237,6 +255,11 @@ def spsolve_batch_same_layout(
     cudss_options : CudssOptions, optional
         Named cuDSS settings of the ``cudss_*`` methods (forward and adjoint
         solves); ignored by the other methods.
+    rtol : float, optional
+        Relative tolerance for PyTorch iterative solvers. Defaults to ``1e-10``
+        (matching :func:`~torch_sla.spsolve` on the PyTorch backend), stopping
+        at ``||r||_2 <= max(atol, rtol * ||b||_2)``. Pass ``rtol=0.0`` to stop
+        on ``atol`` alone.
 
     Returns
     -------
@@ -281,8 +304,14 @@ def spsolve_batch_same_layout(
                 raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
         config = cudss_options.to_config() if cudss_options is not None else None
 
+    if method == "strumpack":
+        from .backends import strumpack_backend as _sp
+        _sp._check_real(val_batch, "val_batch")
+        _sp._check_real(b_batch, "b_batch")
+
+    eff_rtol = 1e-10 if rtol is None else float(rtol)
     return BatchSparseLinearSolveSameLayout.apply(
-        val_batch, row, col, shape, b_batch, method, atol, maxiter, config
+        val_batch, row, col, shape, b_batch, method, atol, maxiter, config, eff_rtol
     )
 
 
@@ -293,6 +322,7 @@ def spsolve_batch_different_layout(
     atol: float = 1e-10,
     maxiter: int = 10000,
     cudss_options=None,
+    rtol: Optional[float] = None,
 ) -> List[torch.Tensor]:
     """
     Batch solve sparse linear systems with DIFFERENT sparsity patterns.
@@ -352,7 +382,7 @@ def spsolve_batch_different_layout(
     results = []
     for (val, row, col, shape), b in zip(matrices, b_list):
         x = spsolve(val, row, col, shape, b, method=method, atol=atol, maxiter=maxiter,
-                    cudss_options=cudss_options)
+                    cudss_options=cudss_options, rtol=rtol)
         results.append(x)
     
     return results
@@ -490,7 +520,8 @@ class ParallelBatchSolver:
         val_batch: torch.Tensor,
         b_batch: torch.Tensor,
         atol: float = 1e-10,
-        maxiter: int = 10000
+        maxiter: int = 10000,
+        rtol: Optional[float] = None,
     ) -> torch.Tensor:
         """
         Solve batch of linear systems.
@@ -502,9 +533,11 @@ class ParallelBatchSolver:
         b_batch : torch.Tensor
             [batch_size, m] Right-hand side vectors
         atol : float
-            Tolerance for iterative solvers
+            Absolute tolerance for iterative solvers
         maxiter : int
             Maximum iterations
+        rtol : float, optional
+            Relative tolerance for iterative solvers (default ``1e-10``).
             
         Returns
         -------
@@ -516,7 +549,7 @@ class ParallelBatchSolver:
         
         return spsolve_batch_same_layout(
             val_batch, self.row, self.col, self.shape, b_batch,
-            method=self.method, atol=atol, maxiter=maxiter
+            method=self.method, atol=atol, maxiter=maxiter, rtol=rtol
         )
     
     def __call__(self, val_batch: torch.Tensor, b_batch: torch.Tensor, **kwargs) -> torch.Tensor:

@@ -48,7 +48,7 @@ dtype、问题规模以及已安装的可选依赖来选择。
      - ✔
      - LU (multifrontal)
      - --
-     - ✔
+     - --
      - --
      - --
      - ✔
@@ -115,8 +115,9 @@ STRUMPACK 后端
 
 ``backend="strumpack"`` 是一个\ **可移植的多波前稀疏直接求解器**。与 cuDSS
 (仅支持 NVIDIA CUDA)不同,STRUMPACK 用同一套 API 就能在 **CPU、CUDA 和
-AMD ROCm** 上运行,支持实数和复数矩阵,并提供多波前 LU 分解。它是完全可微的:
-梯度通过伴随(A\ :sup:`H`)求解流动,因此能像其他后端一样接入 autograd 流程。
+AMD ROCm** 上运行,支持实数矩阵(``torch-strumpack`` 仅编译了实双精度版本,
+复数输入会抛出 ``ValueError``),并提供多波前 LU 分解。它是完全可微的:
+梯度通过伴随(A\ :sup:`T`)求解流动,因此能像其他后端一样接入 autograd 流程。
 
 实践中,在 cuDSS 无法触及的硬件上要做 GPU **直接**\ 求解时,STRUMPACK 就是
 答案 —— 其中最重要的是 AMD ROCm GPU,那里没有 cuDSS。它需要可选的

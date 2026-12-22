@@ -3008,8 +3008,10 @@ def batched_cg_same_pattern(
     Z = D_inv * R
     P = Z.clone()
     rz_old = (R * Z).sum(dim=1)         # [B]
-    bnorm = torch.linalg.vector_norm(b_batch, dim=1).clamp_min(1e-30)
+    bnorm = torch.linalg.vector_norm(b_batch, dim=1)
     tol = torch.clamp(rtol * bnorm, min=atol)   # per-batch stopping threshold
+    if bool((bnorm <= tol).all()):
+        return X
 
     tiny = torch.tensor(1e-30, dtype=dtype, device=device)
     for _ in range(maxiter):

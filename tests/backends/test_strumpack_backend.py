@@ -39,12 +39,15 @@ def strumpack_stand_in(monkeypatch):
         def __init__(self, A_csc):
             self.lu = spla.splu(A_csc)
 
+    stats = {"factor": 0, "solve": 0, "solve_transpose": 0}
+
     def _np(t):
-        t = t.detach().cpu()
-        return t.to(torch.complex128).numpy() if torch.is_complex(t) \
-            else t.to(torch.float64).numpy()
+        return t.detach().cpu().to(torch.float64).numpy()
 
     def factor(crow, col, values, n):
+        import torch_sla.backends.strumpack_backend as spb
+        spb._check_real(values, "values")
+        stats["factor"] += 1
         A = sp.csr_matrix(
             (_np(values), col.detach().cpu().numpy(), crow.detach().cpu().numpy()),
             shape=(n, n),
@@ -52,10 +55,16 @@ def strumpack_stand_in(monkeypatch):
         return _Fac(A.tocsc())
 
     def solve(fac, b):
+        import torch_sla.backends.strumpack_backend as spb
+        spb._check_real(b, "b")
+        stats["solve"] += 1
         x = fac.lu.solve(_np(b))
         return torch.from_numpy(x).to(device=b.device, dtype=b.dtype)
 
     def solve_transpose(fac, b):
+        import torch_sla.backends.strumpack_backend as spb
+        spb._check_real(b, "b")
+        stats["solve_transpose"] += 1
         x = fac.lu.solve(_np(b), trans="T")
         return torch.from_numpy(x).to(device=b.device, dtype=b.dtype)
 
@@ -65,6 +74,7 @@ def strumpack_stand_in(monkeypatch):
     monkeypatch.setattr(spb, "solve", solve)
     monkeypatch.setattr(spb, "solve_transpose", solve_transpose)
     monkeypatch.setattr(ls, "is_strumpack_available", lambda: True)
+    return stats
 
 
 def test_strumpack_forward(strumpack_stand_in):
@@ -100,33 +110,96 @@ def test_strumpack_gradcheck(strumpack_stand_in, k):
     assert torch.autograd.gradcheck(f, (val, b), atol=1e-5, rtol=1e-3)
 
 
+def test_strumpack_batched_backward_factors_once_and_matches_single(strumpack_stand_in):
+    """Batched STRUMPACK backward uses the same transpose convention as single
+    solve: swaps (col, row), factors A^T once per system, and calls solve()
+    (never solve_transpose(), which would factor a second time)."""
+    from torch_sla import spsolve_batch_same_layout
+
+    g = torch.Generator().manual_seed(7)
+    n, B = 6, 2
+    # Nonsymmetric invertible matrices so A != A^T and wrong transpose would fail.
+    M0 = torch.randn(n, n, generator=g, dtype=torch.float64) + 4.0 * torch.eye(n, dtype=torch.float64)
+    M1 = torch.randn(n, n, generator=g, dtype=torch.float64) + 5.0 * torch.eye(n, dtype=torch.float64)
+    idx = torch.ones((n, n), dtype=torch.bool).nonzero(as_tuple=False).t()
+    row, col = idx[0], idx[1]
+    val_batch = torch.stack([M0[row, col], M1[row, col]]).requires_grad_(True)
+    b_batch = torch.randn(B, n, generator=g, dtype=torch.float64, requires_grad=True)
+
+    strumpack_stand_in["factor"] = 0
+    strumpack_stand_in["solve"] = 0
+    strumpack_stand_in["solve_transpose"] = 0
+
+    x_batch = spsolve_batch_same_layout(
+        val_batch, row, col, (n, n), b_batch, method="strumpack"
+    )
+    assert strumpack_stand_in["factor"] == B
+    assert strumpack_stand_in["solve"] == B
+    assert strumpack_stand_in["solve_transpose"] == 0
+
+    w = torch.randn(B, n, generator=g, dtype=torch.float64)
+    (x_batch * w).sum().backward()
+    # Backward must factor A^T exactly once per batch element and never call solve_transpose.
+    assert strumpack_stand_in["factor"] == 2 * B
+    assert strumpack_stand_in["solve"] == 2 * B
+    assert strumpack_stand_in["solve_transpose"] == 0
+
+    # Compare against dense autograd reference (validates A^T convention on nonsymmetric A).
+    A_dense = torch.stack([M0, M1]).clone().requires_grad_(True)
+    b_ref = b_batch.detach().clone().requires_grad_(True)
+    x_ref = torch.linalg.solve(A_dense, b_ref)
+    (x_ref * w).sum().backward()
+    torch.testing.assert_close(x_batch.detach(), x_ref.detach(), rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(b_batch.grad, b_ref.grad, rtol=1e-10, atol=1e-12)
+    g_ref = torch.stack([A_dense.grad[0, row, col], A_dense.grad[1, row, col]])
+    torch.testing.assert_close(val_batch.grad, g_ref, rtol=1e-10, atol=1e-12)
+
+
 def _hpd(n, seed=0):
     g = torch.Generator().manual_seed(seed)
     M = torch.randn(n, n, generator=g, dtype=torch.complex128)
     return M @ M.conj().t() + n * torch.eye(n, dtype=torch.complex128)
 
 
-def test_strumpack_complex_forward(strumpack_stand_in):
-    n = 8
-    A = _hpd(n)
-    b = torch.randn(n, dtype=torch.complex128)
-    x = solve(SparseTensor.from_dense(A), b, backend="strumpack")
-    assert torch.allclose(x, torch.linalg.solve(A, b), atol=1e-9)
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_strumpack_refuses_complex_inputs(strumpack_stand_in, dtype):
+    """STRUMPACK backend refuses complex inputs rather than silently dropping
+    imaginary parts inside torch-strumpack."""
+    from torch_sla import spsolve, spsolve_batch_same_layout
+    from torch_sla.backends import strumpack_backend as spb
 
-
-def test_strumpack_complex_gradcheck(strumpack_stand_in):
-    """Complex adjoint (A^H + conj) must match dense autograd."""
     n = 5
-    A = _hpd(n, seed=1)
+    A = _hpd(n).to(dtype)
     idx = A.nonzero(as_tuple=False).t()
     row, col = idx[0], idx[1]
-    val = A[row, col].clone().requires_grad_(True)
-    b = torch.randn(n, dtype=torch.complex128, requires_grad=True)
+    val = A[row, col]
+    b = torch.randn(n, dtype=dtype)
+    real_val = val.real.clone()
+    real_b = b.real.clone()
 
-    def f(v, b_):
-        return solve(SparseTensor(v, row, col, (n, n)), b_, backend="strumpack")
+    # Single solve: complex A & b
+    with pytest.raises(ValueError, match="complex"):
+        solve(SparseTensor(val, row, col, (n, n)), b, backend="strumpack")
+    with pytest.raises(ValueError, match="complex"):
+        spsolve(val, row, col, (n, n), b, backend="strumpack", method="lu")
 
-    assert torch.autograd.gradcheck(f, (val, b), atol=1e-4, rtol=1e-3)
+    # Batched solve: complex A or complex b
+    with pytest.raises(ValueError, match="complex"):
+        spsolve_batch_same_layout(val[None], row, col, (n, n), b[None], method="strumpack")
+    with pytest.raises(ValueError, match="complex"):
+        spsolve_batch_same_layout(real_val[None], row, col, (n, n), b[None], method="strumpack")
+    with pytest.raises(ValueError, match="complex"):
+        spsolve_batch_same_layout(val[None], row, col, (n, n), real_b[None], method="strumpack")
+
+    # Direct backend helpers refuse complex values or complex RHS
+    with pytest.raises(ValueError, match="complex"):
+        spb._coo_to_csr(val, row, col, (n, n))
+    crow, ccol, cvals = spb._coo_to_csr(real_val, row, col, (n, n))
+    fac = spb.factor(crow, ccol, cvals, n)
+    with pytest.raises(ValueError, match="complex"):
+        spb.solve(fac, b)
+    with pytest.raises(ValueError, match="complex"):
+        spb.solve_transpose(fac, b)
 
 
 # --------------------------------------------------------------------------- #

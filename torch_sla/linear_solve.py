@@ -582,18 +582,20 @@ class SparseLinearSolveStrumpack(Function):
     """STRUMPACK sparse direct solver (CPU / CUDA / ROCm) with gradient support.
 
     Forward factors the (coalesced) matrix once via torch-strumpack's
-    multifrontal LU and solves. Backward reuses the cached factorization for
-    the transpose solve ``A^T grad_b = grad_u`` and assembles the adjoint
-    ``grad_val[k] = -grad_b[row[k]] * u[col[k]]`` on the original COO pattern.
+    multifrontal LU and solves. Backward factors ``A^T`` once directly from
+    swapped COO indices ``(col, row)`` and solves ``A^T grad_b = grad_u``,
+    then assembles ``grad_val[k] = -grad_b[row[k]] * u[col[k]]``.
 
-    Real float64 and complex128 (STRUMPACK builds both ``double`` and
-    ``complex<double>``); this is torch-sla's portable direct path on AMD ROCm
-    where cuDSS (NVIDIA-only) is unavailable.
+    Real precision only (``torch-strumpack`` only instantiates real
+    ``double``); complex inputs raise ``ValueError``. This is torch-sla's
+    portable direct path on AMD ROCm where cuDSS (NVIDIA-only) is unavailable.
     """
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b):
         from .backends import strumpack_backend as _sp
+        _sp._check_real(val, "val")
+        _sp._check_real(b, "b")
         crow, ccol, cvals = _sp._coo_to_csr(val, row, col, shape)
         fac = _sp.factor(crow, ccol, cvals, shape[0])
         u = _sp.solve(fac, b)
@@ -1102,6 +1104,9 @@ def spsolve(
     # STRUMPACK backend (sparse direct; CPU / CUDA / ROCm via torch-strumpack)
     # ========================================================================
     elif backend == "strumpack":
+        from .backends import strumpack_backend as _sp
+        _sp._check_real(val, "val")
+        _sp._check_real(b, "b")
         if not is_strumpack_available():
             raise RuntimeError(
                 "STRUMPACK backend is not available. Install with: "

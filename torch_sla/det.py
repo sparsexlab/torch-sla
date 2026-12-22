@@ -441,9 +441,207 @@ def _det_cholesky(self, opts: dict) -> torch.Tensor:
 # ====================================================================== #
 # logdet entry point                                                     #
 # ====================================================================== #
+def _real_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Matching real floating dtype for a real or complex tensor dtype."""
+    if dtype == torch.complex64:
+        return torch.float32
+    if dtype == torch.complex128:
+        return torch.float64
+    return dtype
+
+
+def _logdet_lu_forward(
+    val: torch.Tensor,
+    row: torch.Tensor,
+    col: torch.Tensor,
+    shape: tuple[int, int],
+    device: torch.device,
+    is_cuda: bool,
+    cpu_fallback: bool,
+) -> torch.Tensor:
+    """Compute ``log|det(A)|`` directly in log-space (no overflow)."""
+    rdtype = _real_dtype(val.dtype)
+    if shape[0] == 0:
+        return torch.zeros((), dtype=rdtype, device=device)
+
+    if is_cuda and not cpu_fallback:
+        indices = torch.stack([row, col])
+        coo = torch.sparse_coo_tensor(indices, val.detach(), shape)
+        _, logabsdet = torch.linalg.slogdet(coo.to_dense())
+        return logabsdet.to(dtype=rdtype, device=device)
+
+    import numpy as np
+    import scipy.sparse.linalg as spla
+    from .backends.scipy_backend import torch_coo_to_scipy_csr
+
+    v_cpu = val.detach().cpu() if is_cuda else val.detach()
+    r_cpu = row.cpu() if is_cuda else row
+    c_cpu = col.cpu() if is_cuda else col
+    A_csc = torch_coo_to_scipy_csr(v_cpu, r_cpu, c_cpu, shape).tocsc()
+    try:
+        lu = spla.splu(A_csc)
+    except RuntimeError as exc:
+        if "singular" in str(exc).lower():
+            return torch.tensor(float("-inf"), dtype=rdtype, device=device)
+        raise
+    diag_abs = np.abs(lu.U.diagonal())
+    if np.any(diag_abs == 0):
+        return torch.tensor(float("-inf"), dtype=rdtype, device=device)
+    log_det = float(np.sum(np.log(diag_abs)))
+    return torch.tensor(log_det, dtype=rdtype, device=device)
+
+
+def _logdet_cholesky_forward(
+    val: torch.Tensor,
+    row: torch.Tensor,
+    col: torch.Tensor,
+    shape: tuple[int, int],
+    device: torch.device,
+    is_cuda: bool,
+    cpu_fallback: bool,
+) -> torch.Tensor:
+    """Compute ``log|det(A)|`` via CHOLMOD (always real dtype); fall back to LU."""
+    rdtype = _real_dtype(val.dtype)
+    if shape[0] == 0:
+        return torch.zeros((), dtype=rdtype, device=device)
+    try:
+        from sksparse.cholmod import cholesky as cholmod_cholesky
+    except ImportError:
+        return _logdet_lu_forward(val, row, col, shape, device, is_cuda, cpu_fallback)
+    from .backends.scipy_backend import torch_coo_to_scipy_csr
+
+    v_cpu = val.detach().cpu() if is_cuda else val.detach()
+    r_cpu = row.cpu() if is_cuda else row
+    c_cpu = col.cpu() if is_cuda else col
+    A_csc = torch_coo_to_scipy_csr(v_cpu, r_cpu, c_cpu, shape).tocsc()
+    try:
+        log_det = float(cholmod_cholesky(A_csc).logdet())
+    except Exception:
+        warnings.warn(
+            "CHOLMOD failed (matrix not SPD/HPD?); falling back to LU",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+        return _logdet_lu_forward(val, row, col, shape, device, is_cuda, cpu_fallback)
+    return torch.tensor(log_det, dtype=rdtype, device=device)
+
+
+class _LogDetDirectAdjoint(torch.autograd.Function):
+    """Differentiable direct ``log|det(A)|`` (LU or Cholesky).
+
+    Forward runs in log-space (no determinant overflow) and always returns a
+    real scalar tensor (``float32`` for ``complex64``, ``float64`` for
+    ``complex128``).
+
+    Backward uses ``d log|det(A)| / d A_ij = (A^{-1})_ji^*`` (PyTorch Wirtinger
+    convention for complex, plain transpose ``(A^{-1})_ji`` for real), solved
+    through the same chunked sparse adjoint path as :class:`DetAdjoint`.
+    """
+
+    @staticmethod
+    def forward(ctx, val, row, col, shape, device, is_cuda, method, cpu_fallback):
+        if method == "cholesky":
+            log_det = _logdet_cholesky_forward(
+                val, row, col, shape, device, is_cuda, cpu_fallback
+            )
+        else:
+            log_det = _logdet_lu_forward(
+                val, row, col, shape, device, is_cuda, cpu_fallback
+            )
+        ctx.save_for_backward(val, row, col, log_det)
+        ctx.shape = shape
+        ctx.device = device
+        ctx.is_cuda = is_cuda
+        return log_det
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        val, row, col, log_det = ctx.saved_tensors
+        shape = ctx.shape
+        device = ctx.device
+        is_cuda = ctx.is_cuda
+
+        if shape[0] == 0 or not torch.isfinite(log_det):
+            return torch.zeros_like(val), None, None, None, None, None, None, None
+
+        if is_cuda:
+            from .sparse_tensor.autograd import _det_backward_cuda_cudss
+
+            one = torch.ones((), dtype=val.dtype, device=device)
+            try:
+                grad_val = _det_backward_cuda_cudss(
+                    val, row, col, shape, one, grad_output
+                )
+                return grad_val, None, None, None, None, None, None, None
+            except Exception:
+                warnings.warn(
+                    "LogDetDirectAdjoint CUDA backward: cuDSS path unavailable, "
+                    "falling back to dense torch.linalg.inv. Install "
+                    "nvmath-python (with cuDSS) to avoid the (n,n) alloc.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                indices = torch.stack([row, col], dim=0).to(device)
+                sparse_coo = torch.sparse_coo_tensor(
+                    indices, val, shape, device=device
+                )
+                A_inv = torch.linalg.inv(sparse_coo.to_dense())
+                grad_val = (
+                    A_inv[col.to(torch.int64), row.to(torch.int64)].conj()
+                    * grad_output
+                )
+                return grad_val, None, None, None, None, None, None, None
+
+        import numpy as np
+        import scipy.sparse.linalg as spla
+        from .backends.scipy_backend import torch_coo_to_scipy_csr
+
+        A_T_csc = torch_coo_to_scipy_csr(val, row, col, shape).T.tocsc()
+        unique_cols, col_inv = torch.unique(col, return_inverse=True)
+        unique_cols_np = unique_cols.cpu().numpy()
+        n_uc = int(unique_cols_np.shape[0])
+        N = int(shape[0])
+        np_dtype = val.detach().cpu().numpy().dtype
+
+        CHUNK_BYTES = 64 * 1024 * 1024
+        bytes_per_col = N * 8 * 2
+        chunk_cols = max(1, min(n_uc, CHUNK_BYTES // max(1, bytes_per_col)))
+
+        lu = spla.splu(A_T_csc)
+        row_np = row.cpu().numpy().astype(np.int64)
+        col_inv_np = col_inv.cpu().numpy().astype(np.int64)
+
+        order = np.argsort(col_inv_np, kind="stable")
+        col_inv_sorted = col_inv_np[order]
+        row_sorted = row_np[order]
+        gathered_np = np.empty(row_np.shape[0], dtype=np_dtype)
+
+        nnz_starts = np.searchsorted(col_inv_sorted, np.arange(n_uc))
+        nnz_starts = np.concatenate([nnz_starts, [row_np.shape[0]]])
+
+        E_buf = np.zeros((N, chunk_cols), dtype=np_dtype)
+        for c0 in range(0, n_uc, chunk_cols):
+            c1 = min(c0 + chunk_cols, n_uc)
+            width = c1 - c0
+            E = E_buf[:, :width]
+            E.fill(0.0)
+            E[unique_cols_np[c0:c1], np.arange(width)] = 1.0
+            Y = lu.solve(E)
+            nnz_lo = nnz_starts[c0]
+            nnz_hi = nnz_starts[c1]
+            sub_inv = col_inv_sorted[nnz_lo:nnz_hi] - c0
+            sub_row = row_sorted[nnz_lo:nnz_hi]
+            gathered_np[order[nnz_lo:nnz_hi]] = Y[sub_row, sub_inv]
+
+        gathered = torch.from_numpy(gathered_np).to(dtype=val.dtype, device=device)
+        grad_val = gathered.conj() * grad_output
+        return grad_val, None, None, None, None, None, None, None
+
+
 def logdet(self, **explicit) -> torch.Tensor:
-    """Return ``log|det(A)|`` (sign is positive for SPD A, raw value
-    otherwise). Defaults to Hutchinson when matrix is SPD + large."""
+    """Return ``log|det(A)|`` (always a real scalar tensor, matching
+    ``torch.linalg.slogdet(A).logabsdet``). Defaults to Hutchinson when
+    matrix is SPD + large, and differentiable sparse LU / Cholesky otherwise."""
     opts = _resolve(**explicit)
     M, N = self.sparse_shape
     if M != N:
@@ -484,20 +682,15 @@ def logdet(self, **explicit) -> torch.Tensor:
             opts["num_probes"], opts["lanczos_iter"], opts["distribution"],
             opts.get("seed", 0), M, self.values.dtype, self.device,
         )
-    if method == "cholesky":
-        try:
-            from sksparse.cholmod import cholesky as cholmod_cholesky
-        except ImportError:
-            pass
-        else:
-            from .backends.scipy_backend import torch_coo_to_scipy_csr
-            val = self.values.detach().cpu() if self.is_cuda else self.values.detach()
-            row = self.row_indices.cpu() if self.is_cuda else self.row_indices
-            col = self.col_indices.cpu() if self.is_cuda else self.col_indices
-            A = torch_coo_to_scipy_csr(val, row, col, tuple(self.sparse_shape)).tocsc()
-            log_det = float(cholmod_cholesky(A).logdet())
-            return torch.tensor(log_det, dtype=self.values.dtype, device=self.device)
-        # fall through to LU
-    # method == "lu" (or fallthrough)
-    d = _det_lu(self, opts)
-    return d.abs().log()
+    if method in ("cholesky", "lu"):
+        return _LogDetDirectAdjoint.apply(
+            self.values,
+            self.row_indices,
+            self.col_indices,
+            (M, N),
+            self.device,
+            self.is_cuda,
+            method,
+            bool(opts.get("cpu_fallback", True)),
+        )
+    raise ValueError(f"unknown logdet method {method!r}")

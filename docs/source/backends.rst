@@ -49,7 +49,7 @@ The current backend lineup and what each supports:
      - ✔
      - LU (multifrontal)
      - --
-     - ✔
+     - --
      - --
      - --
      - ✔
@@ -118,9 +118,10 @@ The STRUMPACK backend
 
 ``backend="strumpack"`` is a **portable multifrontal sparse direct
 solver**. Unlike cuDSS (which is NVIDIA CUDA only), STRUMPACK runs on
-**CPU, CUDA, and AMD ROCm** from the same API, supports both real and
-complex matrices, and offers a multifrontal LU factorization. It is fully differentiable: gradients flow through the
-adjoint (A\ :sup:`H`) solve, so it drops into autograd pipelines like the
+**CPU, CUDA, and AMD ROCm** from the same API, supports real matrices
+(``torch-strumpack`` instantiates real double precision only; complex inputs
+raise ``ValueError``), and offers a multifrontal LU factorization. It is fully differentiable: gradients flow through the
+adjoint (A\ :sup:`T`) solve, so it drops into autograd pipelines like the
 other backends.
 
 In practice STRUMPACK is the answer for a GPU **direct** solve on
