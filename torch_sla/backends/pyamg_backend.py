@@ -780,14 +780,12 @@ def _build_or_lookup_hierarchy(
     the user-facing API. Callers who genuinely need to force a rebuild
     (testing, benchmarking, deliberate invalidation) reach for one of:
 
-    * :meth:`SOLVER_CACHE.clear` -- nuke everything
+    * :meth:`SOLVER_CACHE.clear` -- drop all cached entries
     * pass an explicit ``hierarchy=...`` kwarg to bypass setup entirely
-    * shrink the cache via ``SOLVER_CACHE.set_max_size(0)`` -- evicts
-      everything and continues with insertions that immediately spill
     """
     from ..solver_cache import SOLVER_CACHE, make_key
-    # The levels live on the device of ``val``: the key has its index (the
-    # sparsity key leaves it out).
+    # The levels live on the device of ``val``: include ``val.device.index``
+    # explicitly as well (matches test stubs that replace ``make_key``).
     key = ("pyamg-hierarchy", make_key(val, row, col, shape), val.device.index,
            method, tuple(sorted(kwargs.items())))
     return SOLVER_CACHE.get_or_build(
@@ -894,4 +892,3 @@ def pyamg_preconditioner(val: Tensor, row: Tensor, col: Tensor,
     return _build_or_lookup_hierarchy(
         val, row, col, shape, method=method, kwargs=kwargs,
     )
-    return PyAMGHierarchy.from_coo(val, row, col, shape, **kwargs)

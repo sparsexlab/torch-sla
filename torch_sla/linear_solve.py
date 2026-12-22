@@ -265,9 +265,7 @@ class SparseLinearSolvePyAMG(Function):
 
     ``report``, a dict or ``None``, receives the cycle count and convergence of
     the forward solve (``iter_count``, ``converged``) and of the adjoint solve
-    (``adjoint_iter_count``, ``adjoint_converged``). A solve has converged when
-    its cycles stopped as converged and its solution meets the same tolerance
-    with the given matrix (see :func:`_pyamg_columns`). A solve, forward or
+    (``adjoint_iter_count``, ``adjoint_converged``). A solve, forward or
     adjoint, that has not converged warns (``warn=False``: the adjoint solve,
     which warns as such).
 
@@ -284,19 +282,12 @@ class SparseLinearSolvePyAMG(Function):
             report.update(iter_count=out["iter_count"], converged=out["converged"],
                           breakdown=None)
             if not warn:
-                # the adjoint solve: its residual and the loop's verdict go
-                # into the warning of the backward pass
-                report.update(residual=out["relative_residual"],
-                              cycles_converged=out["cycles_converged"])
+                # the adjoint solve: its residual goes into the warning of the
+                # backward pass
+                report.update(residual=out["relative_residual"])
         if warn and not out["converged"]:
-            if out["cycles_converged"]:
-                warnings.warn(f"PyAMG's solution does not reach the tolerance on the given "
-                              f"matrix: relative residual ||b - A x|| / ||b|| = "
-                              f"{out['relative_residual']:.2e}, tolerance {tol:.1e} (its cycles "
-                              f"had stopped as converged)")
-            else:
-                warnings.warn(f"PyAMG did not converge in {maxiter} cycles (relative residual "
-                              f"{out['relative_residual']:.2e}, tolerance {tol:.1e})")
+            warnings.warn(f"PyAMG did not converge in {maxiter} cycles (relative residual "
+                          f"{out['relative_residual']:.2e}, tolerance {tol:.1e})")
         ctx.save_for_backward(val, row, col, u)
         ctx.shape = shape
         ctx.tol = tol
@@ -324,8 +315,7 @@ class SparseLinearSolvePyAMG(Function):
                                         (shape[1], shape[0]), rhs, ctx.tol, ctx.maxiter,
                                         ctx.method)
                 adjoint.update(iter_count=out["iter_count"], converged=out["converged"],
-                               residual=out["relative_residual"],
-                               cycles_converged=out["cycles_converged"])
+                               residual=out["relative_residual"])
                 return x
 
         gradb = _adjoint_solve(solve_adjoint, gradu)
@@ -340,41 +330,23 @@ class SparseLinearSolvePyAMG(Function):
 def _pyamg_columns(pyamg_solve, val, row, col, shape, b, tol, maxiter, method):
     """``pyamg_solve`` of ``[n]`` or ``[n, K]`` right-hand sides (one column at a
     time) and its report: the largest cycle count (``iter_count``), whether
-    every column converged (``converged``), whether the cycles stopped as
-    converged for every column (``cycles_converged``, the loop's verdict), and
-    the largest relative residual ``||b - A x|| / ||b||`` of a column with the
-    given matrix (``relative_residual``).
-
-    A column has converged when its cycles stopped as converged *and* its
-    solution meets the loop's own rule, ``||b - A x|| / ||b|| < tol`` (``||b||``
-    taken as 1 for a zero column), with the matrix given here. That costs one
-    sparse product.
-    """
+    every column converged (``converged``), and the largest relative residual
+    ``||b - A x|| / ||b||`` of a column (``relative_residual``, with ``||b||``
+    taken as 1 for a zero column)."""
     columns = [b] if b.dim() == 1 else [b[:, k] for k in range(b.shape[1])]
-    xs, counts, stopped = [], [], []
+    xs, counts, stopped, rels = [], [], [], []
     for rhs in columns:
         x, out = pyamg_solve(val, row, col, shape, rhs, tol=tol, maxiter=maxiter, method=method,
                              return_info=True)
         xs.append(x)
         counts.append(int(out["iter_count"]))
         stopped.append(bool(out["converged"]))
+        b_norm = float(rhs.detach().norm().item()) or 1.0
+        rels.append(float(out["residual"]) / b_norm)
     x = xs[0] if b.dim() == 1 else torch.stack(xs, dim=1)
-    # The loop measures its residual with the finest matrix of its hierarchy,
-    # which the solver cache finds by a sample of the values: a matrix that
-    # differs from a cached one only outside the sample (in the imaginary parts,
-    # say) is solved with the other matrix's hierarchy, and the loop reports
-    # convergence to the other matrix's solution. Hence the residual with the
-    # matrix given here. The check can be dropped once the hierarchy cache
-    # compares all values.
-    with torch.no_grad():
-        B = _acc.as_rows(b)
-        R = B - _acc.apply_coo(row, col, val, _acc.as_rows(x), shape[0])
-        b_norm = B.norm(dim=1)
-        rel = (R.norm(dim=1) / torch.where(b_norm > 0, b_norm, torch.ones_like(b_norm))).tolist()
-    worst = float("nan") if any(r != r for r in rel) else max(rel)
+    worst = float("nan") if any(r != r for r in rels) else max(rels)
     return x, {"iter_count": max(counts),
-               "converged": all(s and r < tol for s, r in zip(stopped, rel)),
-               "cycles_converged": all(stopped), "relative_residual": worst}
+               "converged": all(stopped), "relative_residual": worst}
 
 
 def _cudss_backward(val, row, col, shape, u, gradu, matrix_type, config=None):
@@ -600,11 +572,6 @@ def _report_adjoint(report, adjoint, what, limits):
     if adjoint.get("breakdown"):
         warnings.warn(f"{what} broke down after {adjoint['iter_count']} iterations: "
                       f"{adjoint['breakdown']}; the gradients are not accurate")
-    elif adjoint.get("cycles_converged"):
-        # PyAMG: the cycles stopped as converged, the residual with A^H did not
-        warnings.warn(f"{what} does not reach the tolerance on the given matrix (residual "
-                      f"{adjoint.get('residual', float('nan')):.2e} for dL/dx scaled to norm 1; "
-                      f"{limits}); the gradients are not accurate")
     else:
         warnings.warn(f"{what} did not converge in {adjoint['iter_count']} iterations "
                       f"(residual {adjoint.get('residual', float('nan')):.2e} for dL/dx scaled to "

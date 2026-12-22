@@ -26,9 +26,9 @@ Two entry points mirror the PyAMG-hybrid backend (PR #14):
   preconditioner.
 
 The :class:`AmgXSolver` itself is transparently cached via
-:data:`~torch_sla.solver_cache.SOLVER_CACHE` keyed on sparsity +
-config, so repeated solves on the same matrix reuse the GPU setup
-exactly like PyAMG does.
+:data:`~torch_sla.solver_cache.SOLVER_CACHE` keyed on the exact matrix
+(sparsity pattern and values) + config, so repeated solves on the same
+matrix reuse the GPU setup exactly like PyAMG does.
 
 Compared to the previous pyamgx-based implementation:
 
@@ -165,10 +165,9 @@ def _build_or_lookup_solver(val: Tensor, row: Tensor, col: Tensor,
                             shape: Tuple[int, int],
                             *, config_str: str) -> AmgXSolver:
     """Consult :data:`SOLVER_CACHE` for an :class:`AmgXSolver` matching
-    this matrix + config; build + insert on miss. Transparent like the
+    this exact matrix + config; build + insert on miss. Transparent like the
     PyAMG backend's hierarchy reuse. The solver is bound to the device of
-    ``val``, so the key has the device index (the sparsity key leaves it
-    out)."""
+    ``val``, so the key includes the device index explicitly as well."""
     from ..solver_cache import SOLVER_CACHE, make_key
     key = ("amgx-solver", make_key(val, row, col, shape), val.device.index, config_str)
     return SOLVER_CACHE.get_or_build(
