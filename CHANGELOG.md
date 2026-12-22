@@ -12,8 +12,38 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   second derivatives or raises a clear `RuntimeError` via
   `_first_derivative_only` through every differentiation route
   (`.backward()`, `torch.autograd.grad`, `allow_unused=True`, and losses
-  that also reach the inputs by another path). (Details updated in the
-  follow-up review-fix commit.)
+  that also reach the same inputs by another path).
+  - **Now second-differentiable**:
+    - Real `SparseTensor @ SparseTensor` (exact to arbitrary order in
+      `O(nnz)` memory, fixing the `aten::_coalesced_` error on quadratic and
+      nonlinear losses while keeping linear losses exact).
+    - `vi_solve` with an explicit differentiable `jacobian_fn` (or constant
+      Jacobian for a linear VI) and a built-in `linear_solver` backend (exact
+      for parameters, matrix values, lower/upper bounds, and fixed components
+      on both linear and nonlinear VIs; previously only linear-VI bound
+      derivatives worked while parameter and coupled derivatives were missing
+      or wrong).
+    - `spsolve_batch_same_layout` with PyTorch iterative methods (`cg`,
+      `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`), differentiating the
+      batched adjoint solve (exact across all inputs and stationary points).
+    - `backend="pytorch"`, `backend="pyamg"`, `backend="pardiso"`, and
+      `SparseTensor.factorize().solve()` across `scipy` / `cudss` / `pardiso`.
+  - **Behaviour change — now raises `RuntimeError` on `create_graph=True`
+    instead of silent wrong numbers, zeros, `None` or internal errors**:
+    `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or `"strumpack"`;
+    `SparseSolveFunction`; `spsolve_batch_same_layout` with `cudss_*` or
+    `strumpack`; `galerkin_product` (replaces `@once_differentiable`, which
+    left `torch.autograd.grad` gaps); complex `SparseTensor @ SparseTensor`;
+    `SparseTensor.det()` (when `grad_output != 0`; stationary points where
+    `grad_output == 0` stay exact); `logdet(method="hutchinson")` (outside
+    1x1 Rademacher stationary points); `SparseTensor.eigsh()` / `eigs()` (for
+    `n > 1`; 1x1 stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
+    `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn`
+    or with a callable `linear_solver`.
+  - Forward results and first derivatives (with `create_graph=False` and
+    `create_graph=True`) are bitwise unchanged.
+    `nonlinear_solve._solve_adjoint_system` now detaches its norm scale
+    outside the autograd graph.
 
 ## [0.5.0] - 2026-12-22
 

@@ -717,18 +717,33 @@ PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,�
    * - ``solve`` / ``spsolve`` ， ``backend="strumpack"``
      - 抛出 ``RuntimeError``
      - 伴随求解在计算图之外运行。
-   * - :func:`~torch_sla.spsolve_batch_same_layout`
+   * - :func:`~torch_sla.spsolve_batch_same_layout` （ ``cg`` 、 ``bicgstab`` 、 ``gmres`` 、 ``minres`` 、 ``lsqr`` 、 ``lsmr`` ）
+     - 支持
+     - 通过 ``BatchSparseLinearSolveSameLayout`` 对批量伴随求解求导。
+   * - :func:`~torch_sla.spsolve_batch_same_layout` （ ``cudss_*`` 、 ``strumpack`` ）
      - 抛出 ``RuntimeError``
-     - 伴随求解在计算图之外运行；需要二阶导数请使用支持二阶导数后端的 :meth:`SparseTensor.solve_batch` 。
-   * - :func:`~torch_sla.galerkin_product` 、 ``SparseTensor @ SparseTensor``
+     - 伴随求解在计算图之外运行；请改用 PyTorch 迭代方法，或使用 ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"`` 的 :meth:`SparseTensor.solve_batch` 。
+   * - ``SparseTensor @ SparseTensor`` （实数）
+     - 支持
+     - 递归稀疏-稀疏反向传播（任意阶精确， ``O(nnz)`` 内存）。
+   * - ``SparseTensor @ SparseTensor`` （复数）
+     - 抛出 ``RuntimeError``
+     - 复数稀疏-稀疏反向传播在计算图之外运行。
+   * - :func:`~torch_sla.galerkin_product`
      - 抛出 ``RuntimeError``
      - 稀疏-稀疏反向传播在计算图之外运行。
-   * - ``SparseTensor.det()`` 、 ``logdet(method="hutchinson")`` 、 ``eigsh()`` 、 ``eigs()`` 、 ``svd()``
+   * - :func:`~torch_sla.vi_solve` （显式可微 ``jacobian_fn`` 与内置 ``linear_solver`` ）
+     - 支持
+     - 在严格互补条件下对有效集隐函数伴随系统（含雅可比与线性求解）求导。
+   * - :func:`~torch_sla.vi_solve` （ ``jacobian_fn=None`` 或可调用 ``linear_solver`` ）
      - 抛出 ``RuntimeError``
-     - 仅支持一阶伴随导数（不对 ``A^{-T}`` / 特征向量 / 奇异向量求导）。
-   * - :func:`~torch_sla.nonlinear_solve` 、 ``SparseTensor.nonlinear_solve()`` 、 :func:`~torch_sla.vi_solve`
+     - 无矩阵 Krylov 或自定义可调用求解器的伴随在计算图之外运行。
+   * - :func:`~torch_sla.nonlinear_solve` 、 ``SparseTensor.nonlinear_solve()``
      - 抛出 ``RuntimeError``
      - 隐函数伴随求解在计算图之外运行。
+   * - ``SparseTensor.det()`` 、 ``logdet(method="hutchinson")`` 、 ``eigsh()`` 、 ``eigs()`` 、 ``svd()``
+     - 抛出 ``RuntimeError``
+     - 仅支持一阶伴随导数（不对 ``A^{-T}`` / 特征向量 / 奇异向量求导；在缺失项恒为零的 ``det()`` 驻点与 ``1x1`` ``eigsh()`` 处保持精确）。
    * - ``SparseTensor @ dense`` 、 ``dense @ SparseTensor`` 、逐元素运算与归约
      - 支持
      - 原生 PyTorch 自动求导。

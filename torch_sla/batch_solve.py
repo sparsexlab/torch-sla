@@ -135,10 +135,23 @@ class BatchSparseLinearSolveSameLayout(Function):
         
         batch_size = val_batch.size(0)
 
+        # Second derivatives for the PyTorch iterative methods: differentiate
+        # through a recursive BatchSparseLinearSolveSameLayout.apply on the
+        # adjoint system A_i^H gradb_i = gradu_i (same pattern as
+        # SparseLinearSolvePyTorch). When create_graph=False we stay on the
+        # no-grad path below so first derivatives are bitwise unchanged.
+        if torch.is_grad_enabled() and method in _PYTORCH_METHODS:
+            gradb_batch = _adjoint_solve(
+                lambda rhs: BatchSparseLinearSolveSameLayout.apply(
+                    val_batch.conj(), col, row, (n, m), rhs,
+                    method, atol, maxiter, None),
+                gradu_batch, dim=1)
+            gradval_batch = -gradb_batch[:, row] * u_batch[:, col].conj()
+            return gradval_batch, None, None, None, gradb_batch, None, None, None, None
+
         # Fast path: batched adjoint. Solve A_i^T gradb_i = gradu_i for all i at
         # once (transpose = swap row/col), then the COO-value gradient is a single
         # batched gather: dL/dval_i = -gradb_i[row] * u_i[col].
-        what = f"A batch solve with spsolve_batch_same_layout (method '{method}')"
         if method == 'cg':
             from .backends.pytorch_backend import batched_cg_same_pattern
             with torch.no_grad():
@@ -147,9 +160,6 @@ class BatchSparseLinearSolveSameLayout(Function):
                         val_batch, col, row, (n, m), rhs, atol=atol, maxiter=maxiter),
                     gradu_batch, dim=1)
                 gradval_batch = -gradb_batch[:, row] * u_batch[:, col]
-            gradval_batch = _first_derivative_only(
-                what, gradval_batch, val_batch, gradu_batch, u_batch)
-            gradb_batch = _first_derivative_only(what, gradb_batch, val_batch, gradu_batch)
             return gradval_batch, None, None, None, gradb_batch, None, None, None, None
 
         gradval_list = []
@@ -194,9 +204,19 @@ class BatchSparseLinearSolveSameLayout(Function):
             gradval_batch = torch.stack(gradval_list, dim=0)
             gradb_batch = torch.stack(gradb_list, dim=0)
 
-        gradval_batch = _first_derivative_only(
-            what, gradval_batch, val_batch, gradu_batch, u_batch)
-        gradb_batch = _first_derivative_only(what, gradb_batch, val_batch, gradu_batch)
+        if torch.is_grad_enabled():
+            what = f"A batch solve with spsolve_batch_same_layout (method '{method}')"
+            reason = (
+                "its backward pass solves the adjoint system outside the autograd graph, "
+                "so a second derivative (create_graph=True) would leave the terms through "
+                "that solve out. Use a PyTorch iterative method in spsolve_batch_same_layout "
+                "('cg', 'bicgstab', 'gmres', 'minres', 'lsqr', 'lsmr'), or "
+                "SparseTensor.solve_batch with backend='pytorch', 'pyamg', or 'pardiso'."
+            )
+            gradval_batch = _first_derivative_only(
+                what, gradval_batch, val_batch, gradu_batch, u_batch, reason=reason)
+            gradb_batch = _first_derivative_only(
+                what, gradb_batch, val_batch, gradu_batch, reason=reason)
         return gradval_batch, None, None, None, gradb_batch, None, None, None, None
 
 

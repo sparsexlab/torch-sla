@@ -144,6 +144,7 @@ class DetAdjoint(Function):
         is_cuda = ctx.is_cuda
 
         with torch.no_grad():
+            coeff = None
             if abs(det_val.item()) < 1e-15:
                 grad_val = torch.zeros_like(val)
             elif is_cuda:
@@ -153,6 +154,12 @@ class DetAdjoint(Function):
                 try:
                     grad_val = _det_backward_cuda_cudss(
                         val, row, col, shape, det_val, grad_output)
+                    if torch.is_grad_enabled():
+                        # Reuse the same geometric factor det * A^{-T} for the
+                        # grad_output == 0 check below without touching the
+                        # create_graph=False path.
+                        coeff = _det_backward_cuda_cudss(
+                            val, row, col, shape, det_val, torch.ones_like(grad_output))
                 except Exception:
                     # Fall back: dense inverse. Materialises (n, n) -- OK only
                     # at small n; warn so users notice.
@@ -168,8 +175,9 @@ class DetAdjoint(Function):
                         indices, val, shape, device=device)
                     dense = sparse_coo.to_dense()
                     A_inv = torch.linalg.inv(dense)
-                    grad_val = (det_val * A_inv[col.to(torch.int64),
-                                                row.to(torch.int64)]).conj() * grad_output
+                    coeff = (det_val * A_inv[col.to(torch.int64),
+                                             row.to(torch.int64)]).conj()
+                    grad_val = coeff * grad_output
             else:
                 # CPU sparse path -- single SuperLU, chunked batched solve.
                 #
@@ -226,14 +234,23 @@ class DetAdjoint(Function):
                 # ``.conj()`` on the geometric factor (det * A^{-T} entries) makes the
                 # adjoint correct for complex A; no-op on real. ``grad_output`` is not
                 # conjugated (PyTorch VJP convention).
-                grad_val = (det_val * gathered).conj() * grad_output
+                coeff = (det_val * gathered).conj()
+                grad_val = coeff * grad_output
 
         if torch.is_grad_enabled():
-            from ..linear_solve import _first_derivative_only
-            grad_val = _first_derivative_only(
-                "SparseTensor.det()", grad_val, val, grad_output, det_val,
-                reason="its backward pass computes A^{-T} outside the autograd graph, "
-                       "so a second derivative (create_graph=True) would be wrong.")
+            # By the chain rule, the only term containing d^2(det A)/dA^2 is
+            # multiplied by grad_output = dL/d(det A). When grad_output == 0
+            # (e.g. at a stationary point of 0.5 * (det A - target)^2), that
+            # missing term vanishes identically and differentiating through
+            # grad_output gives the exact Gauss-Newton second derivative.
+            if coeff is not None and bool((grad_output == 0).all()):
+                grad_val = coeff * grad_output
+            else:
+                from ..linear_solve import _first_derivative_only
+                grad_val = _first_derivative_only(
+                    "SparseTensor.det()", grad_val, val, grad_output, det_val,
+                    reason="its backward pass computes A^{-T} outside the autograd graph, "
+                           "so a second derivative (create_graph=True) would be wrong.")
         return grad_val, None, None, None, None, None
 
 
@@ -365,11 +382,16 @@ class EigshAdjoint(Function):
         # Handle eigenvector gradients if needed (more complex, skip for now)
         # The eigenvector gradient requires solving (A - λI) @ dv = ...
         if torch.is_grad_enabled():
-            from ..linear_solve import _first_derivative_only
-            grad_val = _first_derivative_only(
-                "SparseTensor.eigsh() / eigs()", grad_val, val, grad_eigenvalues,
-                reason="its backward pass differentiates eigenvalues only (not eigenvectors), "
-                       "so a second derivative (create_graph=True) would be wrong.")
+            if ctx.shape == (1, 1):
+                # For a 1x1 matrix the sole eigenvector is constant ([1]), so
+                # dv/dA == 0 and the eigenvalue is linear in val.
+                grad_val = grad_eigenvalues[0].to(val.dtype).expand_as(val).clone()
+            else:
+                from ..linear_solve import _first_derivative_only
+                grad_val = _first_derivative_only(
+                    "SparseTensor.eigsh() / eigs()", grad_val, val, grad_eigenvalues,
+                    reason="its backward pass differentiates eigenvalues only (not eigenvectors), "
+                           "so a second derivative (create_graph=True) would be wrong.")
         
         return grad_val, None, None, None, None, None, None, None
 
@@ -740,6 +762,28 @@ class SparseSparseMatmulFunction(Function):
         grad_val_a = None
         grad_val_b = None
 
+        is_complex = val_a.is_complex() or val_b.is_complex()
+        if torch.is_grad_enabled() and not is_complex:
+            # Differentiable sparse-sparse backward via recursive
+            # SparseSparseMatmulFunction.apply: gives exact derivatives of
+            # every order (2nd, 3rd, ...) for real sparse-sparse products,
+            # keeping memory O(nnz) and handling duplicates and empty products.
+            if ctx.needs_input_grad[0]:
+                ga_v, ga_r, ga_c = SparseSparseMatmulFunction.apply(
+                    grad_C_values, row_c, col_c, (M, N),
+                    val_b, col_b, row_b, (N, K),
+                )
+                grad_val_a = _gather_coo_at_coords(ga_r, ga_c, ga_v, row_a, col_a, K)
+
+            if ctx.needs_input_grad[4]:
+                gb_v, gb_r, gb_c = SparseSparseMatmulFunction.apply(
+                    val_a, col_a, row_a, (K, M),
+                    grad_C_values, row_c, col_c, (M, N),
+                )
+                grad_val_b = _gather_coo_at_coords(gb_r, gb_c, gb_v, row_b, col_b, N)
+
+            return grad_val_a, None, None, None, grad_val_b, None, None, None
+
         with torch.no_grad():
             if ctx.needs_input_grad[0]:
                 # grad_A = (grad_C @ B^T)[A_row, A_col]
@@ -762,10 +806,10 @@ class SparseSparseMatmulFunction(Function):
 
         if torch.is_grad_enabled():
             from ..linear_solve import _first_derivative_only
-            what = "SparseTensor @ SparseTensor"
+            what = "SparseTensor @ SparseTensor (complex)"
             reason = (
-                "its backward pass computes sparse-sparse products outside the autograd graph, "
-                "so a second derivative (create_graph=True) is not supported."
+                "complex sparse-sparse products do not support second derivatives "
+                "(create_graph=True); real sparse-sparse products do."
             )
             grad_val_a = _first_derivative_only(
                 what, grad_val_a, grad_C_values, val_b, reason=reason)
@@ -789,6 +833,24 @@ def _coalesced_coo(row, col, values, shape):
     return coo.coalesce()
 
 
+def _gather_coo_at_coords(i_c, j_c, v_c, row_q, col_q, n_cols):
+    """Differentiable gather from lexicographically sorted, duplicate-free COO
+    parts ``(i_c, j_c, v_c)`` at query positions ``(row_q, col_q)``."""
+    if v_c.numel() == 0:
+        return v_c.new_zeros(row_q.shape[0])
+
+    pos_c = i_c.to(torch.int64) * n_cols + j_c.to(torch.int64)
+    pos_q = row_q.to(torch.int64) * n_cols + col_q.to(torch.int64)
+
+    idx = torch.searchsorted(pos_c, pos_q)
+    idx_clamped = idx.clamp(max=pos_c.numel() - 1)
+    found = (idx < pos_c.numel()) & (pos_c[idx_clamped] == pos_q)
+    return torch.where(
+        found, v_c[idx_clamped],
+        v_c.new_zeros(row_q.shape[0]),
+    )
+
+
 def _gather_sparse_at_coords(C_sparse, row_q, col_q, n_cols):
     """Gather sparse tensor C at positions (row_q[i], col_q[i]).
 
@@ -799,24 +861,9 @@ def _gather_sparse_at_coords(C_sparse, row_q, col_q, n_cols):
     positions from the sparse product (grad_C @ B^T) / (A^T @ grad_C).
     """
     C_coo = C_sparse.coalesce()
-    i_c = C_coo.indices()[0].to(torch.int64)
-    j_c = C_coo.indices()[1].to(torch.int64)
-    v_c = C_coo.values()
-
-    if v_c.numel() == 0:
-        return torch.zeros(row_q.shape[0], dtype=v_c.dtype, device=v_c.device)
-
-    # Linearise (i, j) -> i * n_cols + j; coalesce() guarantees C's
-    # indices are lexicographically sorted, so no extra sort is needed.
-    pos_c = i_c * n_cols + j_c
-    pos_q = row_q.to(torch.int64) * n_cols + col_q.to(torch.int64)
-
-    idx = torch.searchsorted(pos_c, pos_q)
-    idx_clamped = idx.clamp(max=pos_c.numel() - 1)
-    found = (idx < pos_c.numel()) & (pos_c[idx_clamped] == pos_q)
-    return torch.where(
-        found, v_c[idx_clamped],
-        torch.zeros_like(pos_q, dtype=v_c.dtype),
+    return _gather_coo_at_coords(
+        C_coo.indices()[0], C_coo.indices()[1], C_coo.values(),
+        row_q, col_q, n_cols,
     )
 
 

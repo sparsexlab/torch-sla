@@ -691,27 +691,118 @@ def test_sparse_solve_function_refuses_second_derivatives():
 
 
 # =====================================================================
-# Refused batch solve: BatchSparseLinearSolveSameLayout
+# Batch solve: BatchSparseLinearSolveSameLayout
+#   - PyTorch iterative methods: exact second derivatives
+#   - cuDSS / STRUMPACK methods: refused cleanly across all routes
 # =====================================================================
 
 @pytest.mark.parametrize("method", ["cg", "bicgstab", "gmres", "minres", "lsqr", "lsmr"])
-def test_batch_same_layout_pytorch_refuses_second_derivatives(method):
+@pytest.mark.parametrize("loss_kind", ["linear", "quad", "stationary"])
+def test_batch_same_layout_pytorch_second_derivatives(method, loss_kind):
+    """PyTorch iterative methods in ``spsolve_batch_same_layout`` compute exact
+    second derivatives (including at stationary points) while keeping first
+    derivatives bitwise identical to ``create_graph=False``."""
+    symmetric = method in ("cg", "minres")
     row, col = _pattern()
-    d0, u0, b0 = _inputs(True)
-    v0 = _values(True, d0, u0)
+    base = _inputs(symmetric)
+    v0 = _values(symmetric, *base[:-1])
+    b0 = base[-1]
     vb0 = torch.stack([v0, v0 * 1.15])
     bb0 = torch.stack([b0, b0 * 0.8])
 
-    def run(create_graph, extra_path):
+    g = torch.Generator().manual_seed(31)
+    w = torch.randn(bb0.shape, generator=g, dtype=torch.float64)
+    dv = torch.randn(vb0.shape, generator=g, dtype=torch.float64)
+    db = torch.randn(bb0.shape, generator=g, dtype=torch.float64)
+
+    def dense_hvp():
         vb = vb0.clone().requires_grad_(True)
         bb = bb0.clone().requires_grad_(True)
-        x = spsolve_batch_same_layout(vb, row, col, (N, N), bb, method=method, atol=1e-12,
-                                      maxiter=500)
-        loss = 0.5 * (x ** 2).sum() + ((vb ** 3).sum() if extra_path else 0.0)
-        grads = torch.autograd.grad(loss, (vb, bb), create_graph=create_graph)
-        return (vb, bb), grads
+        xs = []
+        for k in range(2):
+            A = torch.zeros((N, N), dtype=torch.float64).index_put(
+                (row, col), vb[k], accumulate=True)
+            xs.append(torch.linalg.solve(A, bb[k]))
+        x = torch.stack(xs, dim=0)
+        if loss_kind == "linear":
+            loss = (w * x).sum()
+        elif loss_kind == "quad":
+            loss = 0.5 * (x ** 2).sum()
+        else:
+            loss = 0.5 * ((x - x.detach()) ** 2).sum()
+        gv, gb = torch.autograd.grad(loss, (vb, bb), create_graph=True)
+        return torch.autograd.grad((gv * dv).sum() + (gb * db).sum(), (vb, bb))
 
-    _assert_refuses_all_routes(run, r"spsolve_batch_same_layout.*differentiated once only")
+    hv_ref, hb_ref = dense_hvp()
+
+    vb_p = vb0.clone().requires_grad_(True)
+    bb_p = bb0.clone().requires_grad_(True)
+    x_p = spsolve_batch_same_layout(
+        vb_p, row, col, (N, N), bb_p, method=method, atol=1e-13, maxiter=500)
+    if loss_kind == "linear":
+        loss_p = (w * x_p).sum()
+    elif loss_kind == "quad":
+        loss_p = 0.5 * (x_p ** 2).sum()
+    else:
+        loss_p = 0.5 * ((x_p - x_p.detach()) ** 2).sum()
+    gv_plain, gb_plain = torch.autograd.grad(loss_p, (vb_p, bb_p), create_graph=False)
+
+    vb = vb0.clone().requires_grad_(True)
+    bb = bb0.clone().requires_grad_(True)
+    x = spsolve_batch_same_layout(
+        vb, row, col, (N, N), bb, method=method, atol=1e-13, maxiter=500)
+    if loss_kind == "linear":
+        loss = (w * x).sum()
+    elif loss_kind == "quad":
+        loss = 0.5 * (x ** 2).sum()
+    else:
+        loss = 0.5 * ((x - x.detach()) ** 2).sum()
+    gv, gb = torch.autograd.grad(loss, (vb, bb), create_graph=True)
+    torch.testing.assert_close(gv.detach(), gv_plain, rtol=0, atol=0)
+    torch.testing.assert_close(gb.detach(), gb_plain, rtol=0, atol=0)
+
+    hv, hb = torch.autograd.grad((gv * dv).sum() + (gb * db).sum(), (vb, bb))
+    # Default rtol=1e-6 in pytorch_solve / batched_cg_same_pattern sets the
+    # accuracy envelope for non-exact-termination Krylov methods.
+    torch.testing.assert_close(hv, hv_ref, rtol=5e-5, atol=1e-6)
+    torch.testing.assert_close(hb, hb_ref, rtol=5e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("method", ["bicgstab", "gmres", "lsqr", "lsmr"])
+def test_batch_same_layout_pytorch_complex_second_derivatives(method):
+    row, col = _pattern()
+    base = _inputs(False, dtype=torch.complex128)
+    v0 = _values(False, *base[:-1])
+    b0 = base[-1]
+    vb0 = torch.stack([v0, v0 * (1.1 + 0.15j)])
+    bb0 = torch.stack([b0, b0 * (0.8 - 0.1j)])
+
+    g = torch.Generator().manual_seed(37)
+    dv = (torch.randn(vb0.shape, generator=g, dtype=torch.float64)
+          + 1j * torch.randn(vb0.shape, generator=g, dtype=torch.float64))
+    db = (torch.randn(bb0.shape, generator=g, dtype=torch.float64)
+          + 1j * torch.randn(bb0.shape, generator=g, dtype=torch.float64))
+
+    vb_r = vb0.clone().requires_grad_(True)
+    bb_r = bb0.clone().requires_grad_(True)
+    x_r = torch.stack([
+        torch.linalg.solve(
+            torch.zeros((N, N), dtype=torch.complex128).index_put(
+                (row, col), vb_r[k], accumulate=True),
+            bb_r[k])
+        for k in range(2)
+    ])
+    gv_r, gb_r = torch.autograd.grad(0.5 * _dot(x_r, x_r), (vb_r, bb_r), create_graph=True)
+    hv_ref, hb_ref = torch.autograd.grad(_dot(gv_r, dv) + _dot(gb_r, db), (vb_r, bb_r))
+
+    vb = vb0.clone().requires_grad_(True)
+    bb = bb0.clone().requires_grad_(True)
+    x = spsolve_batch_same_layout(
+        vb, row, col, (N, N), bb, method=method, atol=1e-13, maxiter=500)
+    gv, gb = torch.autograd.grad(0.5 * _dot(x, x), (vb, bb), create_graph=True)
+    hv, hb = torch.autograd.grad(_dot(gv, dv) + _dot(gb, db), (vb, bb))
+    torch.testing.assert_close(hv, hv_ref, rtol=5e-5, atol=1e-6)
+    torch.testing.assert_close(hb, hb_ref, rtol=5e-5, atol=1e-6)
 
 
 @needs_scipy
@@ -731,7 +822,10 @@ def test_batch_same_layout_cudss_refuses_second_derivatives_standin(fake_cudss, 
         grads = torch.autograd.grad(loss, (vb, bb), create_graph=create_graph)
         return (vb, bb), grads
 
-    _assert_refuses_all_routes(run, r"spsolve_batch_same_layout.*differentiated once only")
+    _assert_refuses_all_routes(
+        run,
+        r"spsolve_batch_same_layout.*differentiated once only.*SparseTensor\.solve_batch",
+    )
 
 
 @needs_scipy
@@ -767,11 +861,16 @@ def test_batch_same_layout_strumpack_refuses_second_derivatives_mocked(monkeypat
         grads = torch.autograd.grad(loss, (vb, bb), create_graph=create_graph)
         return (vb, bb), grads
 
-    _assert_refuses_all_routes(run, r"spsolve_batch_same_layout.*differentiated once only")
+    _assert_refuses_all_routes(
+        run,
+        r"spsolve_batch_same_layout.*differentiated once only.*SparseTensor\.solve_batch",
+    )
 
 
 # =====================================================================
-# Refused sparse-tensor ops: galerkin_product, SparseTensor @ SparseTensor
+# Sparse-tensor ops: galerkin_product (refused), SparseTensor @ SparseTensor
+#   - Real SparseTensor @ SparseTensor: exact 2nd and 3rd derivatives
+#   - Complex SparseTensor @ SparseTensor: refused cleanly
 # =====================================================================
 
 @pytest.mark.parametrize("explicit_r", [False, True], ids=["PtAP", "RAP"])
@@ -814,29 +913,108 @@ def test_galerkin_product_refuses_second_derivatives(explicit_r, dtype):
         _assert_refuses_all_routes(run, r"galerkin_product.*differentiated once only")
 
 
-def test_sparse_sparse_matmul_refuses_second_derivatives():
-    """``SparseTensor @ SparseTensor`` refuses second derivatives cleanly
-    (replacing the internal ``aten::_coalesced_`` RuntimeError)."""
+def test_sparse_sparse_matmul_real_second_and_third_derivatives():
+    """Real ``SparseTensor @ SparseTensor`` computes exact 2nd and 3rd
+    derivatives across generic, rectangular+duplicate, ``nnz==1`` and empty
+    products, keeping first derivatives bitwise identical."""
+    # 1. Generic rectangular + duplicates in both A and B (gradgradcheck)
+    ra = torch.tensor([0, 0, 1, 2, 2])
+    ca = torch.tensor([0, 0, 1, 2, 0])
+    va = torch.tensor([1.2, 0.7, -0.5, 2.1, 0.4], dtype=torch.float64, requires_grad=True)
+    rb = torch.tensor([0, 1, 1, 2])
+    cb = torch.tensor([0, 1, 1, 0])
+    vb = torch.tensor([0.9, -1.3, 0.6, 1.5], dtype=torch.float64, requires_grad=True)
+    assert gradgradcheck(
+        lambda a, b: (SparseTensor(a, ra, ca, (3, 3)) @ SparseTensor(b, rb, cb, (3, 2))).values,
+        (va, vb),
+    )
+
+    # 2. 2nd AND 3rd derivatives against dense reference on N x N @ N x (N//2)
     row, col = _pattern()
-    d0, u0, _ = _inputs(True)
-    v0 = _values(True, d0, u0)
+    d0, u0, l0, _ = _inputs(False)
+    v0 = _values(False, d0, u0, l0)
     p_row = torch.arange(N)
     p_col = torch.arange(N) // 2
     p0 = torch.linspace(0.5, 1.5, N, dtype=torch.float64)
+    g = torch.Generator().manual_seed(41)
+    da = torch.randn(v0.shape, generator=g, dtype=torch.float64)
+    db = torch.randn(p0.shape, generator=g, dtype=torch.float64)
+
+    # Bitwise first-derivative equality between create_graph=False and True
+    av_f, pv_f = v0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    C_f = SparseTensor(av_f, row, col, (N, N)) @ SparseTensor(pv_f, p_row, p_col, (N, N // 2))
+    ga_f, gb_f = torch.autograd.grad((C_f.values ** 3).sum(), (av_f, pv_f), create_graph=False)
+
+    av, pv = v0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
+    ga, gb = torch.autograd.grad((C.values ** 3).sum(), (av, pv), create_graph=True)
+    torch.testing.assert_close(ga.detach(), ga_f, rtol=0, atol=0)
+    torch.testing.assert_close(gb.detach(), gb_f, rtol=0, atol=0)
+    ha, hb = torch.autograd.grad((ga * da).sum() + (gb * db).sum(), (av, pv), create_graph=True)
+    ta, tb = torch.autograd.grad((ha * da).sum() + (hb * db).sum(), (av, pv))
+
+    av_r, pv_r = v0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    Ad = torch.zeros((N, N), dtype=torch.float64).index_put((row, col), av_r, accumulate=True)
+    Pd = torch.zeros((N, N // 2), dtype=torch.float64).index_put((p_row, p_col), pv_r, accumulate=True)
+    Cd = (Ad @ Pd)[C.row_indices, C.col_indices]
+    ga_r, gb_r = torch.autograd.grad((Cd ** 3).sum(), (av_r, pv_r), create_graph=True)
+    ha_r, hb_r = torch.autograd.grad((ga_r * da).sum() + (gb_r * db).sum(), (av_r, pv_r), create_graph=True)
+    ta_r, tb_r = torch.autograd.grad((ha_r * da).sum() + (hb_r * db).sum(), (av_r, pv_r))
+    torch.testing.assert_close(ha, ha_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(hb, hb_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(ta, ta_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(tb, tb_r, rtol=1e-12, atol=1e-12)
+
+    # 3. Empty product (disjoint patterns) and empty operand (nnz == 0)
+    ra_e = torch.tensor([0])
+    ca_e = torch.tensor([0])
+    rb_e = torch.tensor([1])
+    cb_e = torch.tensor([0])
+    va_e = torch.tensor([2.0], dtype=torch.float64, requires_grad=True)
+    vb_e = torch.tensor([3.0], dtype=torch.float64, requires_grad=True)
+    assert gradgradcheck(
+        lambda a, b: (SparseTensor(a, ra_e, ca_e, (2, 2)) @ SparseTensor(b, rb_e, cb_e, (2, 2))).values.sum()
+                     + (a ** 2).sum() + (b ** 2).sum(),
+        (va_e, vb_e),
+    )
+    empty_idx = torch.empty(0, dtype=torch.long)
+    va_0 = torch.empty(0, dtype=torch.float64, requires_grad=True)
+    assert gradgradcheck(
+        lambda a, b: (SparseTensor(a, empty_idx, empty_idx, (2, 2)) @ SparseTensor(b, rb_e, cb_e, (2, 2))).values.sum()
+                     + (b ** 2).sum(),
+        (va_0, vb_e),
+    )
+
+
+def test_sparse_sparse_matmul_complex_refuses_second_derivatives():
+    """Complex ``SparseTensor @ SparseTensor`` refuses second derivatives
+    across all routes while leaving constant-first-derivative linear losses
+    unblocked."""
+    row, col = _pattern()
+    d0, u0, _ = _inputs(True, dtype=torch.complex128)
+    v0 = _values(True, d0, u0)
+    p_row = torch.arange(N)
+    p_col = torch.arange(N) // 2
+    p0 = torch.linspace(0.5, 1.5, N, dtype=torch.float64) + 0.3j * torch.linspace(-1.0, 1.0, N, dtype=torch.float64)
 
     def run(create_graph, extra_path):
         av = v0.clone().requires_grad_(True)
         pv = p0.clone().requires_grad_(True)
         C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
-        loss = 0.5 * (C.values ** 2).sum() + ((av ** 3).sum() if extra_path else 0.0)
+        loss = 0.5 * _dot(C.values, C.values) + ((av.real ** 3).sum() if extra_path else 0.0)
         grads = torch.autograd.grad(loss, (av, pv), create_graph=create_graph)
         return (av, pv), grads
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        _assert_refuses_all_routes(
-            run, r"SparseTensor @ SparseTensor.*differentiated once only"
-        )
+    _assert_refuses_all_routes(
+        run, r"SparseTensor @ SparseTensor \(complex\).*differentiated once only"
+    )
+
+    # Constant first derivative (A-only linear loss) does not fire a refusal
+    av_l = v0.clone().requires_grad_(True)
+    C_l = SparseTensor(av_l, row, col, (N, N)) @ SparseTensor(p0, p_row, p_col, (N, N // 2))
+    (ga_l,) = torch.autograd.grad(C_l.values.real.sum() + (av_l.real ** 3).sum(), (av_l,), create_graph=True)
+    (ha_l,) = torch.autograd.grad(ga_l.real.sum(), (av_l,))
+    torch.testing.assert_close(ha_l.real, 6.0 * av_l.detach().real)
 
 
 # =====================================================================
@@ -866,6 +1044,31 @@ def test_det_refuses_second_derivatives(near_singular):
         _assert_refuses_all_routes(run, r"SparseTensor\.det\(\).*differentiated once only")
 
 
+@needs_scipy
+def test_det_stationary_point_stays_exact():
+    """At a stationary point (``grad_output == 0``), the missing
+    ``grad_output * d(det A^{-T})/dA`` term vanishes identically so ``det()``
+    preserves exact Gauss-Newton second derivatives (matching ``main``)."""
+    row, col = _pattern()
+    d0, u0, _ = _inputs(True)
+    v0 = _values(True, d0, u0)
+    dv = torch.randn(v0.shape, generator=torch.Generator().manual_seed(51), dtype=torch.float64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        v = v0.clone().requires_grad_(True)
+        d = SparseTensor(v, row, col, (N, N)).det()
+        (gv,) = torch.autograd.grad(0.5 * (d - d.detach()) ** 2 + (v ** 3).sum(), (v,), create_graph=True)
+        (hv,) = torch.autograd.grad((gv * dv).sum(), (v,))
+
+        v_r = v0.clone().requires_grad_(True)
+        A_r = torch.zeros((N, N), dtype=torch.float64).index_put((row, col), v_r, accumulate=True)
+        d_r = torch.linalg.det(A_r)
+        (gv_r,) = torch.autograd.grad(0.5 * (d_r - d_r.detach()) ** 2 + (v_r ** 3).sum(), (v_r,), create_graph=True)
+        (hv_r,) = torch.autograd.grad((gv_r * dv).sum(), (v_r,))
+        torch.testing.assert_close(hv, hv_r, rtol=1e-11, atol=1e-11)
+
+
 @pytest.mark.parametrize("quadratic", [False, True], ids=["linear", "quadratic"])
 def test_hutchinson_logdet_refuses_second_derivatives(quadratic):
     row, col = _pattern()
@@ -888,6 +1091,17 @@ def test_hutchinson_logdet_refuses_second_derivatives(quadratic):
         )
 
 
+def test_hutchinson_logdet_1x1_stationary_stays_exact():
+    """On a 1x1 matrix with Rademacher probes at ``grad_output == 0``, both
+    probe variance and the missing ``d(1/a)/da`` term vanish."""
+    v = torch.tensor([4.5], dtype=torch.float64, requires_grad=True)
+    r = torch.tensor([0])
+    ld = SparseTensor(v, r, r, (1, 1)).logdet(method="hutchinson", num_probes=4, lanczos_iter=4)
+    (gv,) = torch.autograd.grad(0.5 * (ld - ld.detach()) ** 2, (v,), create_graph=True)
+    (hv,) = torch.autograd.grad(gv.sum(), (v,))
+    torch.testing.assert_close(hv, torch.tensor([1.0 / 4.5 ** 2], dtype=torch.float64))
+
+
 @pytest.mark.parametrize("quadratic", [False, True], ids=["linear", "quadratic"])
 def test_eigsh_refuses_second_derivatives(quadratic):
     row, col = _pattern()
@@ -906,6 +1120,14 @@ def test_eigsh_refuses_second_derivatives(quadratic):
     _assert_refuses_all_routes(
         run, r"SparseTensor\.eigsh\(\) / eigs\(\).*differentiated once only"
     )
+
+
+def test_eigsh_1x1_stays_exact():
+    """On a 1x1 matrix the sole eigenvector is constant, so ``eigsh`` has exact
+    second derivatives."""
+    v = torch.tensor([4.5], dtype=torch.float64, requires_grad=True)
+    r = torch.tensor([0])
+    assert gradgradcheck(lambda x: SparseTensor(x, r, r, (1, 1)).eigsh(k=1, which="LA")[0], (v,))
 
 
 @needs_scipy
@@ -1037,11 +1259,157 @@ def test_sparse_tensor_nonlinear_solve_refuses_second_derivatives(explicit_jac):
     )
 
 
-@pytest.mark.parametrize("explicit_jac", [False, True], ids=["jfree", "explicit-jac"])
+@pytest.mark.parametrize(
+    "linear_solver,linear_method",
+    [
+        ("pytorch", "cg"),
+        pytest.param("scipy", "lu", marks=needs_scipy),
+    ],
+    ids=["pytorch-cg", "scipy-lu"],
+)
+def test_vi_solve_exact_second_derivatives_linear_and_nonlinear(linear_solver, linear_method):
+    """``vi_solve`` with an explicit differentiable ``jacobian_fn`` and a
+    built-in ``linear_solver`` computes exact second derivatives w.r.t.
+    parameters, matrix values, lower/upper bounds, and fixed components."""
+    n = 5
+    idx = torch.arange(n)
+    row = torch.cat([idx, idx[:-1], idx[1:]])
+    col = torch.cat([idx, idx[1:], idx[:-1]])
+    val0 = torch.cat([
+        torch.full((n,), 4.0, dtype=torch.float64),
+        torch.full((2 * n - 2,), -0.6, dtype=torch.float64),
+    ])
+    A0 = SparseTensor(val0, row, col, (n, n))
+    b0 = torch.tensor([0.8, 1.1, 0.5, 1.3, 0.9], dtype=torch.float64)
+    u0 = torch.zeros(n, dtype=torch.float64)
+    u_free = solve(A0, b0, backend="pytorch", method="cg", **TIGHT)
+    lo0 = torch.full((n,), -10.0, dtype=torch.float64)
+    lo0[0] = u_free[0] + 0.08
+    up0 = torch.full((n,), 10.0, dtype=torch.float64)
+    up0[n - 1] = u_free[n - 1] - 0.08
+    lkw = TIGHT if linear_solver == "pytorch" else {}
+
+    # 1. Linear VI w.r.t. (b, lower, upper)
+    assert gradgradcheck(
+        lambda b, l, up: vi_solve(
+            lambda x, rhs: A0 @ x - rhs, u0, b, lower=l, upper=up,
+            jacobian_fn=lambda x, rhs: A0,
+            tol=1e-12, atol=1e-12,
+            linear_solver=linear_solver, linear_method=linear_method,
+            linear_kwargs=lkw,
+        ),
+        (b0.clone().requires_grad_(True), lo0.clone().requires_grad_(True),
+         up0.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-4,
+    )
+
+    # 2. Nonlinear VI w.r.t. (c, b, lower, upper) + bitwise 1st-deriv check
+    c0 = torch.tensor(0.35, dtype=torch.float64)
+
+    def nl_res(x, c, rhs):
+        return A0 @ x + c * x ** 3 - rhs
+
+    def nl_jac(x, c, rhs):
+        return SparseTensor(
+            torch.cat([val0, 3.0 * c * x ** 2]),
+            torch.cat([row, idx]), torch.cat([col, idx]), (n, n),
+        )
+
+    assert gradgradcheck(
+        lambda c, b, l, up: vi_solve(
+            nl_res, u0, c, b, lower=l, upper=up, jacobian_fn=nl_jac,
+            tol=1e-12, atol=1e-12,
+            linear_solver=linear_solver, linear_method=linear_method,
+            linear_kwargs=lkw,
+        ),
+        (c0.clone().requires_grad_(True), b0.clone().requires_grad_(True),
+         lo0.clone().requires_grad_(True), up0.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-4,
+    )
+
+    # Bitwise equality between create_graph=False and create_graph=True 1st derivs
+    inps_f = tuple(t.clone().requires_grad_(True) for t in (c0, b0, lo0, up0))
+    u_f = vi_solve(nl_res, u0, inps_f[0], inps_f[1], lower=inps_f[2], upper=inps_f[3],
+                   jacobian_fn=nl_jac, tol=1e-12, atol=1e-12,
+                   linear_solver=linear_solver, linear_method=linear_method,
+                   linear_kwargs=lkw)
+    g_false = torch.autograd.grad(0.5 * (u_f ** 2).sum(), inps_f, create_graph=False)
+    inps_t = tuple(t.clone().requires_grad_(True) for t in (c0, b0, lo0, up0))
+    u_t = vi_solve(nl_res, u0, inps_t[0], inps_t[1], lower=inps_t[2], upper=inps_t[3],
+                   jacobian_fn=nl_jac, tol=1e-12, atol=1e-12,
+                   linear_solver=linear_solver, linear_method=linear_method,
+                   linear_kwargs=lkw)
+    g_true = torch.autograd.grad(0.5 * (u_t ** 2).sum(), inps_t, create_graph=True)
+    for gf, gt in zip(g_false, g_true):
+        torch.testing.assert_close(gt.detach(), gf, rtol=0, atol=0)
+
+
+@needs_scipy
+def test_vi_solve_exact_second_derivatives_matrix_values_fixed_and_scalar_bound():
+    """``vi_solve`` second derivatives also work for differentiable matrix
+    values, fixed Dirichlet components (``lower == upper``), and scalar
+    broadcast bounds."""
+    n = 5
+    idx = torch.arange(n)
+    row = torch.cat([idx, idx[:-1], idx[1:]])
+    col = torch.cat([idx, idx[1:], idx[:-1]])
+    val0 = torch.cat([
+        torch.full((n,), 4.0, dtype=torch.float64),
+        torch.full((2 * n - 2,), -0.6, dtype=torch.float64),
+    ])
+    A0 = SparseTensor(val0, row, col, (n, n))
+    b0 = torch.tensor([0.8, 1.1, 0.5, 1.3, 0.9], dtype=torch.float64)
+    u0 = torch.zeros(n, dtype=torch.float64)
+    u_free = solve(A0, b0, backend="scipy", method="lu")
+    lo0 = torch.full((n,), -10.0, dtype=torch.float64)
+    lo0[0] = u_free[0] + 0.08
+
+    # Matrix values + b + lower
+    assert gradgradcheck(
+        lambda v, b, l: vi_solve(
+            lambda x, vv, rhs: SparseTensor(vv, row, col, (n, n)) @ x - rhs,
+            u0, v, b, lower=l,
+            jacobian_fn=lambda x, vv, rhs: SparseTensor(vv, row, col, (n, n)),
+            tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        ),
+        (val0.clone().requires_grad_(True), b0.clone().requires_grad_(True),
+         lo0.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-4,
+    )
+
+    # Fixed component (lower == upper == d_fix) and scalar broadcast lower
+    d_fix = torch.tensor(u_free[2].item() + 0.05, dtype=torch.float64, requires_grad=True)
+    up0 = torch.full((n,), 10.0, dtype=torch.float64)
+
+    def fn_fixed(d, b):
+        lo_ = torch.stack([lo0[0], lo0[1], d, lo0[3], lo0[4]])
+        up_ = torch.stack([up0[0], up0[1], d, up0[3], up0[4]])
+        return vi_solve(
+            lambda x, rhs: A0 @ x - rhs, u0, b, lower=lo_, upper=up_,
+            jacobian_fn=lambda x, rhs: A0,
+            tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        )
+
+    assert gradgradcheck(fn_fixed, (d_fix, b0.clone().requires_grad_(True)),
+                         eps=1e-6, atol=1e-5, rtol=1e-4)
+
+    lo_scalar = torch.tensor(u_free.min().item() + 0.03, dtype=torch.float64, requires_grad=True)
+    assert gradgradcheck(
+        lambda ls, b: vi_solve(
+            lambda x, rhs: A0 @ x - rhs, u0, b, lower=ls,
+            jacobian_fn=lambda x, rhs: A0,
+            tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        ),
+        (lo_scalar, b0.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-4,
+    )
+
+
+@pytest.mark.parametrize("mode", ["jfree", "callable-solver"])
 @pytest.mark.parametrize("only_bound", [False, True], ids=["params-and-bound", "only-bound"])
-def test_vi_solve_refuses_second_derivatives(explicit_jac, only_bound):
-    """``vi_solve`` refuses second derivatives across all routes (parameters
-    and active bounds)."""
+def test_vi_solve_refuses_second_derivatives_jfree_and_callable(mode, only_bound):
+    """``vi_solve`` refuses second derivatives across all routes when
+    ``jacobian_fn=None`` (matrix-free) or ``linear_solver`` is a callable."""
     row, col = _pattern()
     d0, u0, b0 = _inputs(True)
     v0 = _values(True, d0, u0)
@@ -1053,25 +1421,32 @@ def test_vi_solve_refuses_second_derivatives(explicit_jac, only_bound):
     def jac(u, rhs):
         return A_sp
 
+    def custom_solver(val, r, c, sh, rhs):
+        return spsolve(val.detach(), r, c, sh, rhs.detach(), backend="pytorch", method="cg", **TIGHT)
+
     def run(create_graph, extra_path):
         b = b0.clone().requires_grad_(not only_bound)
         lower = torch.full_like(b0, 0.25).requires_grad_(True)
         u = vi_solve(
             res, torch.zeros(N, dtype=torch.float64), b,
             lower=lower,
-            jacobian_fn=jac if explicit_jac else None,
-            linear_solver="pytorch", linear_method="cg",
+            jacobian_fn=None if mode == "jfree" else jac,
+            linear_solver=custom_solver if mode == "callable-solver" else "pytorch",
+            linear_method="cg",
         )
         inps = (lower,) if only_bound else (b, lower)
         loss = 0.5 * (u ** 2).sum() + ((inps[0] ** 3).sum() if extra_path else 0.0)
         grads = torch.autograd.grad(loss, inps, create_graph=create_graph)
         return inps, grads
 
-    _assert_refuses_all_routes(run, r"vi_solve.*differentiated once only")
+    pattern = (r"vi_solve without jacobian_fn.*differentiated once only"
+               if mode == "jfree"
+               else r"vi_solve with a callable linear_solver.*differentiated once only")
+    _assert_refuses_all_routes(run, pattern)
 
 
 # =====================================================================
-# CUDA tests (run on real GPU on Euler and in CI's simulated-GPU job)
+# CUDA tests (run on real CUDA GPUs and in CI's simulated-GPU job)
 # =====================================================================
 
 @needs_cuda
@@ -1099,7 +1474,9 @@ def test_second_derivatives_pytorch_backend_cuda(method, symmetric):
 
 @needs_cuda
 @pytest.mark.parametrize("method", ["cg", "bicgstab", "gmres"])
-def test_batch_same_layout_refuses_second_derivatives_cuda(method):
+def test_batch_same_layout_pytorch_second_derivatives_cuda(method):
+    """PyTorch iterative methods in ``spsolve_batch_same_layout`` compute exact
+    second derivatives on CUDA."""
     device = torch.device("cuda")
     row, col = (t.to(device) for t in _pattern())
     d0, u0, b0 = _inputs(True)
@@ -1107,24 +1484,36 @@ def test_batch_same_layout_refuses_second_derivatives_cuda(method):
     b0 = b0.to(device)
     vb0 = torch.stack([v0, v0 * 1.15])
     bb0 = torch.stack([b0, b0 * 0.8])
+    g = torch.Generator().manual_seed(43)
+    dv = torch.randn(vb0.shape, generator=g, dtype=torch.float64).to(device)
+    db = torch.randn(bb0.shape, generator=g, dtype=torch.float64).to(device)
 
-    def run(create_graph, extra_path):
-        vb = vb0.clone().requires_grad_(True)
-        bb = bb0.clone().requires_grad_(True)
-        x = spsolve_batch_same_layout(vb, row, col, (N, N), bb, method=method, atol=1e-12,
-                                      maxiter=500)
-        loss = 0.5 * (x ** 2).sum() + ((vb ** 3).sum() if extra_path else 0.0)
-        grads = torch.autograd.grad(loss, (vb, bb), create_graph=create_graph)
-        return (vb, bb), grads
+    vb_r = vb0.clone().requires_grad_(True)
+    bb_r = bb0.clone().requires_grad_(True)
+    x_r = torch.stack([
+        torch.linalg.solve(
+            torch.zeros((N, N), dtype=torch.float64, device=device).index_put(
+                (row, col), vb_r[k], accumulate=True),
+            bb_r[k])
+        for k in range(2)
+    ])
+    gv_r, gb_r = torch.autograd.grad(0.5 * (x_r ** 2).sum(), (vb_r, bb_r), create_graph=True)
+    hv_ref, hb_ref = torch.autograd.grad((gv_r * dv).sum() + (gb_r * db).sum(), (vb_r, bb_r))
 
-    _assert_refuses_all_routes(run, r"spsolve_batch_same_layout.*differentiated once only")
+    vb = vb0.clone().requires_grad_(True)
+    bb = bb0.clone().requires_grad_(True)
+    x = spsolve_batch_same_layout(
+        vb, row, col, (N, N), bb, method=method, atol=1e-13, maxiter=500)
+    gv, gb = torch.autograd.grad(0.5 * (x ** 2).sum(), (vb, bb), create_graph=True)
+    hv, hb = torch.autograd.grad((gv * dv).sum() + (gb * db).sum(), (vb, bb))
+    torch.testing.assert_close(hv, hv_ref, rtol=5e-5, atol=1e-6)
+    torch.testing.assert_close(hb, hb_ref, rtol=5e-5, atol=1e-6)
 
 
 @needs_cuda
-def test_sparse_ops_refuse_second_derivatives_cuda():
-    """``galerkin_product``, ``SparseTensor @ SparseTensor``, ``det``, ``logdet``
-    (Hutchinson), ``eigsh``, ``nonlinear_solve`` and ``vi_solve`` refuse second
-    derivatives on CUDA."""
+def test_sparse_sparse_matmul_and_vi_solve_second_derivatives_cuda():
+    """Real ``SparseTensor @ SparseTensor`` and explicit-Jacobian ``vi_solve``
+    compute exact second derivatives on CUDA."""
     device = torch.device("cuda")
     row, col = (t.to(device) for t in _pattern())
     d0, u0, b0 = _inputs(True)
@@ -1133,6 +1522,65 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
     p_row = torch.arange(N, device=device)
     p_col = torch.arange(N, device=device) // 2
     p0 = torch.linspace(0.5, 1.5, N, dtype=torch.float64, device=device)
+    g = torch.Generator().manual_seed(47)
+    da = torch.randn(v0.shape, generator=g, dtype=torch.float64).to(device)
+    dp = torch.randn(p0.shape, generator=g, dtype=torch.float64).to(device)
+
+    # SparseTensor @ SparseTensor (real) on CUDA
+    av = v0.clone().requires_grad_(True)
+    pv = p0.clone().requires_grad_(True)
+    C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
+    ga, gp = torch.autograd.grad((C.values ** 3).sum(), (av, pv), create_graph=True)
+    ha, hp = torch.autograd.grad((ga * da).sum() + (gp * dp).sum(), (av, pv))
+
+    av_r = v0.clone().requires_grad_(True)
+    pv_r = p0.clone().requires_grad_(True)
+    Ad = torch.zeros((N, N), dtype=torch.float64, device=device).index_put((row, col), av_r, accumulate=True)
+    Pd = torch.zeros((N, N // 2), dtype=torch.float64, device=device).index_put((p_row, p_col), pv_r, accumulate=True)
+    Cd = (Ad @ Pd)[C.row_indices, C.col_indices]
+    ga_r, gp_r = torch.autograd.grad((Cd ** 3).sum(), (av_r, pv_r), create_graph=True)
+    ha_r, hp_r = torch.autograd.grad((ga_r * da).sum() + (gp_r * dp).sum(), (av_r, pv_r))
+    torch.testing.assert_close(ha, ha_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(hp, hp_r, rtol=1e-12, atol=1e-12)
+
+    # vi_solve (explicit jacobian_fn, pytorch/cg) on CUDA
+    A_sp = SparseTensor(v0, row, col, (N, N))
+    u_free = solve(A_sp, b0, backend="pytorch", method="cg", **TIGHT)
+    lo0 = torch.full((N,), -10.0, dtype=torch.float64, device=device)
+    lo0[0] = u_free[0] + 0.08
+    b = b0.clone().requires_grad_(True)
+    lo = lo0.clone().requires_grad_(True)
+    u = vi_solve(
+        lambda x, rhs: A_sp @ x - rhs,
+        torch.zeros(N, dtype=torch.float64, device=device), b,
+        lower=lo, jacobian_fn=lambda x, rhs: A_sp,
+        tol=1e-12, atol=1e-12,
+        linear_solver="pytorch", linear_method="cg", linear_kwargs=TIGHT,
+    )
+    gb, gl = torch.autograd.grad(0.5 * (u ** 2).sum(), (b, lo), create_graph=True)
+    db = torch.randn(b0.shape, generator=g, dtype=torch.float64).to(device)
+    dl = torch.randn(lo0.shape, generator=g, dtype=torch.float64).to(device)
+    hb, hl = torch.autograd.grad((gb * db).sum() + (gl * dl).sum(), (b, lo))
+    assert torch.isfinite(hb).all() and torch.isfinite(hl).all() and hb.norm() > 0 and hl.norm() > 0
+
+
+@needs_cuda
+def test_sparse_ops_refuse_second_derivatives_cuda():
+    """``galerkin_product``, complex ``SparseTensor @ SparseTensor``, ``det``,
+    ``logdet`` (Hutchinson), ``eigsh``, ``nonlinear_solve`` and matrix-free
+    ``vi_solve`` refuse second derivatives on CUDA."""
+    device = torch.device("cuda")
+    row, col = (t.to(device) for t in _pattern())
+    d0, u0, b0 = _inputs(True)
+    v0 = _values(True, d0, u0).to(device)
+    b0 = b0.to(device)
+    p_row = torch.arange(N, device=device)
+    p_col = torch.arange(N, device=device) // 2
+    p0 = torch.linspace(0.5, 1.5, N, dtype=torch.float64, device=device)
+    dc0, uc0, _ = _inputs(True, dtype=torch.complex128)
+    vc0 = _values(True, dc0, uc0).to(device)
+    pc0 = (torch.linspace(0.5, 1.5, N, dtype=torch.float64)
+           + 0.3j * torch.linspace(-1.0, 1.0, N, dtype=torch.float64)).to(device)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1149,14 +1597,16 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
 
         _assert_refuses_all_routes(run_gal, r"galerkin_product.*differentiated once only")
 
-        def run_mm(cg, ep):
-            av = v0.clone().requires_grad_(True)
-            pv = p0.clone().requires_grad_(True)
+        def run_mm_complex(cg, ep):
+            av = vc0.clone().requires_grad_(True)
+            pv = pc0.clone().requires_grad_(True)
             C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
-            loss = 0.5 * (C.values ** 2).sum() + ((av ** 3).sum() if ep else 0.0)
+            loss = 0.5 * _dot(C.values, C.values) + ((av.real ** 3).sum() if ep else 0.0)
             return (av, pv), torch.autograd.grad(loss, (av, pv), create_graph=cg)
 
-        _assert_refuses_all_routes(run_mm, r"SparseTensor @ SparseTensor.*differentiated once only")
+        _assert_refuses_all_routes(
+            run_mm_complex, r"SparseTensor @ SparseTensor \(complex\).*differentiated once only"
+        )
 
         def run_det(cg, ep):
             v = v0.clone().requires_grad_(True)
@@ -1204,19 +1654,21 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
 
         _assert_refuses_all_routes(run_nl, r"nonlinear_solve.*differentiated once only")
 
-        def run_vi(cg, ep):
+        def run_vi_jfree(cg, ep):
             b = b0.clone().requires_grad_(True)
             lower = torch.full_like(b0, 0.25).requires_grad_(True)
             u = vi_solve(
                 lambda u_, rhs_: A_sp @ u_ - rhs_,
                 torch.zeros(N, dtype=torch.float64, device=device), b,
-                lower=lower, jacobian_fn=lambda u_, rhs_: A_sp,
+                lower=lower, jacobian_fn=None,
                 linear_solver="pytorch", linear_method="cg",
             )
             loss = 0.5 * (u ** 2).sum() + ((b ** 3).sum() if ep else 0.0)
             return (b, lower), torch.autograd.grad(loss, (b, lower), create_graph=cg)
 
-        _assert_refuses_all_routes(run_vi, r"vi_solve.*differentiated once only")
+        _assert_refuses_all_routes(
+            run_vi_jfree, r"vi_solve without jacobian_fn.*differentiated once only"
+        )
 
 
 @needs_cudss

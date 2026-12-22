@@ -850,18 +850,33 @@ succeed on every path.
    * - ``solve`` / ``spsolve``, ``backend="strumpack"``
      - Raises ``RuntimeError``
      - Adjoint solve runs outside the autograd graph.
-   * - :func:`~torch_sla.spsolve_batch_same_layout`
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg``, ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr``)
+     - Supported
+     - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout``.
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cudss_*``, ``strumpack``)
      - Raises ``RuntimeError``
-     - Adjoint solve runs outside the autograd graph; use :meth:`SparseTensor.solve_batch` with a second-differentiable backend.
-   * - :func:`~torch_sla.galerkin_product`, ``SparseTensor @ SparseTensor``
+     - Adjoint solve runs outside the autograd graph; use a PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
+   * - ``SparseTensor @ SparseTensor`` (real)
+     - Supported
+     - Recursive sparse-sparse backward (exact to arbitrary order, ``O(nnz)`` memory).
+   * - ``SparseTensor @ SparseTensor`` (complex)
+     - Raises ``RuntimeError``
+     - Complex sparse-sparse backward runs outside the autograd graph.
+   * - :func:`~torch_sla.galerkin_product`
      - Raises ``RuntimeError``
      - Sparse-sparse backward runs outside the autograd graph.
-   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``eigs()``, ``svd()``
+   * - :func:`~torch_sla.vi_solve` (explicit differentiable ``jacobian_fn`` and built-in ``linear_solver``)
+     - Supported
+     - Differentiates the active-set implicit-function adjoint through the Jacobian and linear solve (under strict complementarity).
+   * - :func:`~torch_sla.vi_solve` (``jacobian_fn=None`` or callable ``linear_solver``)
      - Raises ``RuntimeError``
-     - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated).
-   * - :func:`~torch_sla.nonlinear_solve`, ``SparseTensor.nonlinear_solve()``, :func:`~torch_sla.vi_solve`
+     - Matrix-free Krylov / custom callable adjoint runs outside the autograd graph.
+   * - :func:`~torch_sla.nonlinear_solve`, ``SparseTensor.nonlinear_solve()``
      - Raises ``RuntimeError``
      - Implicit-function adjoint runs outside the autograd graph.
+   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``eigs()``, ``svd()``
+     - Raises ``RuntimeError``
+     - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``det()`` at ``grad_output == 0`` and ``1x1`` ``eigsh()`` remain exact where the missing terms vanish).
    * - ``SparseTensor @ dense``, ``dense @ SparseTensor``, element-wise ops and reductions
      - Supported
      - Native PyTorch autograd.
