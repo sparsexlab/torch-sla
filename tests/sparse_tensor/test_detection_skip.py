@@ -901,7 +901,7 @@ def test_same_objects_hit_equal_copies_miss():
     val, row, col = _tridiagonal("spd")
     assert bool(SparseTensor(val, row, col, (N, N)).is_symmetric())
     assert (_PAIRING_CACHE.hits, _PAIRING_CACHE.misses, len(_PAIRING_CACHE)) == (0, 1, 1)
-    assert _PAIRING_CACHE.nbytes == 2 * row.numel() * 8
+    assert _PAIRING_CACHE.nbytes == 4 * row.numel() * 8
     assert bool(SparseTensor(2.0 * val, row, col, (N, N)).is_symmetric())   # new values
     assert (_PAIRING_CACHE.hits, _PAIRING_CACHE.misses) == (1, 1)
     row_copy, col_copy = row.clone(), col.clone()
@@ -921,7 +921,7 @@ def test_index_tensors_changed_in_place_miss():
     assert not bool(SparseTensor(val, row, col, (N, N)).is_symmetric())
     assert (_PAIRING_CACHE.hits, _PAIRING_CACHE.misses, len(_PAIRING_CACHE)) == (0, 2, 1)
     assert not bool(SparseTensor(val, row, col, (N, N)).is_symmetric())   # stored as such
-    assert (_PAIRING_CACHE.hits, _PAIRING_CACHE.nbytes) == (1, 0)
+    assert (_PAIRING_CACHE.hits, _PAIRING_CACHE.nbytes) == (1, 2 * row.numel() * 8)
     col[k] = 1                       # and back
     assert bool(SparseTensor(val, row, col, (N, N)).is_symmetric())
     assert (_PAIRING_CACHE.misses, len(_PAIRING_CACHE)) == (3, 1)
@@ -930,14 +930,15 @@ def test_index_tensors_changed_in_place_miss():
     assert bool(SparseTensor(val, row, col, (N, N)).is_symmetric()) == expected
 
 
-def test_a_change_through_data_needs_force_recompute():
-    """Documented limitation: a write through ``.data`` does not move the
-    version counter the cache checks; ``force_recompute=True`` recomputes."""
+def test_a_change_through_data_is_detected_automatically():
+    """Writes through ``.data`` do not move ``_version``, yet exact clone
+    verification detects the changed pattern automatically without needing
+    ``force_recompute=True``."""
     val, row, col = _tridiagonal("spd")
     assert bool(SparseTensor(val, row, col, (N, N)).is_symmetric())
     k = int(((row == 0) & (col == 1)).nonzero()[0])
     col.data[k] = 2
-    assert not bool(SparseTensor(val, row, col, (N, N)).is_symmetric(force_recompute=True))
+    assert not bool(SparseTensor(val, row, col, (N, N)).is_symmetric())
     assert not bool(SparseTensor(val, row, col, (N, N)).is_symmetric())   # entry refreshed
     assert len(_PAIRING_CACHE) == 1
 
@@ -945,7 +946,7 @@ def test_a_change_through_data_needs_force_recompute():
 def test_entries_go_with_their_index_tensors():
     val, row, col = _tridiagonal("spd")
     SparseTensor(val, row, col, (N, N)).is_symmetric()
-    entry_bytes = 2 * row.numel() * 8
+    entry_bytes = 4 * row.numel() * 8
     assert len(_PAIRING_CACHE) == 1 and _PAIRING_CACHE.nbytes == entry_bytes
     del row
     gc.collect()
@@ -954,23 +955,24 @@ def test_entries_go_with_their_index_tensors():
 
 def test_row_is_col_goes_once():
     """``eye`` / ``diag`` pass one tensor as rows and columns: both weak
-    references fire, the entry and its bytes go once."""
+    references fire, the entry and its bytes go once (one shared clone +
+    two order tensors = 3 * nnz * 8 bytes)."""
     A = SparseTensor.eye(N)
     assert A.row_indices is A.col_indices
     assert bool(A.is_symmetric())
     B = SparseTensor.diag(torch.arange(1.0, 5.0, dtype=torch.float64))
     assert bool(B.is_symmetric())
-    assert len(_PAIRING_CACHE) == 2 and _PAIRING_CACHE.nbytes == 2 * (N + 4) * 8
+    assert len(_PAIRING_CACHE) == 2 and _PAIRING_CACHE.nbytes == 3 * (N + 4) * 8
     del A
     gc.collect()
-    assert len(_PAIRING_CACHE) == 1 and _PAIRING_CACHE.nbytes == 2 * 4 * 8
+    assert len(_PAIRING_CACHE) == 1 and _PAIRING_CACHE.nbytes == 3 * 4 * 8
     del B
     gc.collect()
     assert len(_PAIRING_CACHE) == 0 and _PAIRING_CACHE.nbytes == 0
 
 
 def test_entry_limit_least_recently_used_first():
-    assert _PAIRING_CACHE.max_entries == 8 and _PAIRING_CACHE.max_bytes == 256 * 2**20
+    assert _PAIRING_CACHE.max_entries == 8 and _PAIRING_CACHE.max_bytes == 512 * 2**20
     mats = [_tridiagonal("spd", n=10 + k) for k in range(9)]
 
     def query(k):
@@ -990,7 +992,7 @@ def test_entry_limit_least_recently_used_first():
 
 def test_byte_limit():
     mats = [_tridiagonal("spd", n=20) for _ in range(3)]          # equal sizes, distinct objects
-    entry_bytes = 2 * mats[0][1].numel() * 8
+    entry_bytes = 4 * mats[0][1].numel() * 8
     _PAIRING_CACHE.max_bytes = 2 * entry_bytes + entry_bytes // 2  # two entries fit
     for val, row, col in mats:
         assert bool(SparseTensor(val, row, col, (20, 20)).is_symmetric())
@@ -1003,11 +1005,12 @@ def test_byte_limit():
     _PAIRING_CACHE.max_bytes = entry_bytes - 1
     assert bool(SparseTensor(val, row, col, (20, 20)).is_symmetric())
     assert len(_PAIRING_CACHE) == 0 and _PAIRING_CACHE.nbytes == 0
-    _PAIRING_CACHE.max_bytes = 0                                   # a non-symmetric pattern
-    row2 = row.clone()                                             # costs no bytes
+    clone_bytes = 2 * mats[0][1].numel() * 8                       # a non-symmetric pattern
+    _PAIRING_CACHE.max_bytes = clone_bytes                         # holds only index clones
+    row2 = row.clone()
     row2[-1] = 0
     assert not bool(SparseTensor(val, row2, col, (20, 20)).is_symmetric())
-    assert len(_PAIRING_CACHE) == 1 and _PAIRING_CACHE.nbytes == 0
+    assert len(_PAIRING_CACHE) == 1 and _PAIRING_CACHE.nbytes == clone_bytes
 
 
 def test_clear():
@@ -1111,7 +1114,7 @@ def test_threads_contend_for_one_key():
     """Eight threads look up and replace (``force_recompute``) the entry of one
     pattern at the same time: one entry, bytes counted once."""
     val, row, col = _tridiagonal("spd")
-    entry_bytes = 2 * row.numel() * 8
+    entry_bytes = 4 * row.numel() * 8
     start = threading.Barrier(8)
     errors = []
 
@@ -1372,7 +1375,7 @@ def test_pairing_cache_on_cuda():
             A = SparseTensor(val, row, col, (N, N))
             assert (bool(A.is_symmetric()), bool(A.is_hermitian())) == expected
             assert A.is_symmetric().device.type == "cuda"
-    assert _PAIRING_CACHE.misses == 4 and _PAIRING_CACHE.hits == 12
+    assert _PAIRING_CACHE.misses == 4 and _PAIRING_CACHE.hits == 20
     gc.collect()                         # the index tensors of the first three kinds are gone
     assert len(_PAIRING_CACHE) == 1
     orders = next(iter(_PAIRING_CACHE._entries.values())).orders

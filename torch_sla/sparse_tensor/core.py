@@ -242,9 +242,9 @@ class SparseTensor:
         self._shape = tuple(shape)
         self._sparse_dim = self._normalize_sparse_dim(sparse_dim, len(shape))
         
-        # Cache for computed properties
-        self._is_symmetric_cache = None
-        self._is_hermitian_cache = None
+        # Exact-verified cache for expensive dense positive-definiteness
+        # checks (method="cholesky" / "eigenvalue"); populated lazily only
+        # when those methods are called.
         self._is_positive_definite_cache = None
         
         self._validate()

@@ -42,6 +42,37 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   succeeds. `scipy_det` now multiplies by both `_permutation_sign(lu.perm_r)`
   and `_permutation_sign(lu.perm_c)`, keeping every magnitude and every
   previously right-signed result bitwise identical.
+- **Exact cache verification and invalidation across `SparseTensor`,
+  `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`**:
+  - `SparseTensor.is_symmetric`, `is_hermitian`, and the default O(nnz)
+    `"gershgorin"` mode of `is_positive_definite` no longer cache stale
+    per-instance verdicts across in-place value edits or differing tolerance /
+    method arguments (zero extra memory on `SparseTensor`, zero clone overhead
+    on fresh `SparseTensor` solves; passing `matrix_type=` or a named `method=`
+    still skips inspection entirely). The O(N^3) dense `"cholesky"` and
+    `"eigenvalue"` modes of `is_positive_definite` remain cached per method,
+    confirmed on every hit via exact `torch.equal` against detached contiguous
+    clones (`24 B/nnz` for `float64` + `int64`, allocated only when those dense
+    modes are called).
+  - Pattern caches (`structural._PAIRING_CACHE`, `SparseFactorization._same_pattern`,
+    and `CUDSS_CACHE`) now confirm `(row, col)` element-wise via `torch.equal`
+    against stored index clones on every lookup instead of accepting on object
+    identity / `_version` alone, detecting edits through `.data` and shared
+    NumPy buffers (`SparseFactorization` and `CUDSS_CACHE` reuse their existing
+    index copies with zero extra memory; `_PAIRING_CACHE` keeps index clones
+    under an updated `512 MiB` default byte budget and frees them with the
+    index tensors via weakref).
+  - `SolverCache.get_or_build` now checks each non-inference tensor's
+    `_version` individually after `build()`, closing an ABA-edit gap when
+    normal and inference tensors are mixed in one matrix key.
+  - `torch_sla.distributed.invalidate_precond_cache(D)` (now also re-exported
+    from `torch_sla.distributed`) now clears **every** per-instance cache on
+    `DSparseTensor`: local CSR / transposed-CSR matvec caches
+    (`_local_csr_cache`, `_local_csrT_cache`), scratch / halo buffers,
+    preconditioner caches (`_owned_block_cache`, `_amg_hierarchy_cache`,
+    `_amgx_solver_cache`), collective global-view caches (`_full_tensor_cache`,
+    `_global_nnz_cache`), and any cached dense positive-definiteness verdict on
+    `D._local_tensor`.
 - **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
   clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
   Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values
