@@ -800,7 +800,7 @@ mirrored across the diagonal.
 :meth:`~torch_sla.SparseTensor.is_positive_definite`,
 :meth:`~torch_sla.SparseTensor.is_hermitian`.
 
-**Scaling** Scaling plot coming soon (these are O(nnz) checks).
+**Scaling** O(nnz) checks.
 
 ----
 
