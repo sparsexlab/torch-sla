@@ -448,7 +448,6 @@ def scipy_det(
     - For large matrices, the determinant can overflow/underflow
     - Consider using log-determinant for numerical stability
     - This uses LU decomposition via SuperLU
-    - Singular matrices return ``0`` (matching ``torch.linalg.det``)
     """
     if not SCIPY_AVAILABLE:
         raise ImportError("SciPy is required for determinant computation")
@@ -464,12 +463,7 @@ def scipy_det(
     A_csc = A.tocsc()
     
     # Compute LU decomposition: P_r @ A @ P_c = L @ U
-    try:
-        lu = spla.splu(A_csc)
-    except RuntimeError as exc:
-        if "singular" in str(exc).lower():
-            return torch.zeros((), dtype=val.dtype, device=val.device)
-        raise
+    lu = spla.splu(A_csc)
     
     # Determinant from LU factorization:
     # P_r A P_c = L U  =>  det(A) = det(P_r) * det(P_c) * det(L) * det(U)

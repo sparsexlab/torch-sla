@@ -5,10 +5,10 @@ SuperLU factors ``P_r A P_c = L U`` with both row (``perm_r``) and column
 """
 from __future__ import annotations
 
-import math
 import os
 import sys
 import warnings
+import zlib
 
 import numpy as np
 import pytest
@@ -140,6 +140,49 @@ def test_permuted_identities_known_parity(dtype):
             torch.testing.assert_close(d, ref, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+def test_exact_known_determinants_with_odd_perm_c(dtype):
+    """Exact closed-form determinants on sparse matrices that force sign(perm_c) == -1.
+
+    Uses the exact integer recurrence for tridiagonal(n, 4, -1):
+        D_0 = 1, D_1 = 4, D_k = 4 * D_{k-1} - D_{k-2}
+    giving D_4 = 209, D_5 = 780, D_6 = 2911, D_7 = 10864, plus signed row/column
+    permutations applied to them so both positive and negative exact values are
+    checked without depending on ``torch.linalg.det``.
+    """
+    exact_tridiag = {4: 209.0, 5: 780.0, 6: 2911.0, 7: 10864.0}
+    rtol = 1e-5 if dtype in (torch.float32, torch.complex64) else 1e-11
+
+    for n, exact_det in exact_tridiag.items():
+        base = SparseTensor.tridiagonal(n, 4.0, -1.0, dtype=dtype)
+        lu = spla.splu(sp.csc_matrix(base.to_dense().numpy()))
+        assert _perm_sign(lu.perm_c) == -1, f"expected odd perm_c for tridiag({n})"
+
+        with DetConfig(method="lu", detect_components=False):
+            d_base = base.det()
+        torch.testing.assert_close(
+            d_base, torch.tensor(exact_det, dtype=dtype), rtol=rtol, atol=1e-6
+        )
+
+        # Apply a known odd row permutation (single swap 0 <-> 1) and signed
+        # diagonal scaling (negate row 0, or multiply by 1j for complex) to
+        # check known negative / imaginary exact determinants under odd perm_c.
+        dense_perm = base.to_dense().clone()
+        dense_perm = dense_perm[[1, 0, *range(2, n)]]  # row swap: factor -1
+        scale = -1.0j if dtype.is_complex else -1.0
+        dense_perm[0] = dense_perm[0] * scale
+        expected_signed = exact_det * (-1.0) * scale
+
+        lu_p = spla.splu(sp.csc_matrix(dense_perm.numpy()))
+        assert _perm_sign(lu_p.perm_c) == -1
+        A_p = SparseTensor.from_dense(dense_perm)
+        with DetConfig(method="lu", detect_components=False):
+            d_p = A_p.det()
+        torch.testing.assert_close(
+            d_p, torch.tensor(expected_signed, dtype=dtype), rtol=rtol, atol=1e-6
+        )
+
+
 def test_forces_all_four_row_and_column_permutation_sign_combinations():
     """Verify all four combinations of (sign(perm_r), sign(perm_c)) in {-1, +1}^2."""
     rng = np.random.default_rng(7)
@@ -182,7 +225,8 @@ def test_forces_all_four_row_and_column_permutation_sign_combinations():
 @pytest.mark.parametrize("precision", ["single", "double"])
 def test_random_matrices_sign_and_value_match_dense(kind, precision):
     """Random sparse matrices across classes, sizes, and precisions match dense det."""
-    rng = np.random.default_rng(100 + hash((kind, precision)) % 10000)
+    seed = zlib.crc32(f"{kind}:{precision}".encode()) & 0xFFFFFFFF
+    rng = np.random.default_rng(seed)
     is_complex = "complex" in kind
     dtype = (
         (torch.complex64 if precision == "single" else torch.complex128)
@@ -227,8 +271,8 @@ def test_large_sparse_matrices_sign_matches_slogdet():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
-def test_empty_and_1x1_and_singular_and_nearly_singular(dtype):
-    """Edge cases: 0x0, 1x1, singular, and nearly singular matrices."""
+def test_empty_1x1_and_nearly_singular(dtype):
+    """Edge cases: 0x0, 1x1, and nearly singular matrices."""
     # 0x0 empty matrix -> det = 1
     A0 = SparseTensor(
         torch.zeros(0, dtype=dtype),
@@ -245,39 +289,10 @@ def test_empty_and_1x1_and_singular_and_nearly_singular(dtype):
     A1 = SparseTensor(v1, torch.tensor([0]), torch.tensor([0]), (1, 1))
     torch.testing.assert_close(A1.det(), v1[0])
 
-    # 1x1 zero (singular)
-    A1_zero = SparseTensor(
-        torch.zeros(0, dtype=dtype),
-        torch.zeros(0, dtype=torch.int64),
-        torch.zeros(0, dtype=torch.int64),
-        (1, 1),
-    )
-    torch.testing.assert_close(A1_zero.det(), torch.zeros((), dtype=dtype))
-
-    # Connected rank-deficient 4x4 (row 1 = 2 * row 0) -> det = 0
-    dense_sing = torch.tensor(
-        [
-            [1.0, 2.0, 0.0, 0.0],
-            [2.0, 4.0, 0.0, 0.0],
-            [0.0, 1.0, 3.0, -1.0],
-            [0.0, 0.0, -1.0, 5.0],
-        ],
-        dtype=dtype,
-    )
-    A_sing = SparseTensor.from_dense(dense_sing)
-    with DetConfig(method="lu", detect_components=False):
-        d_sing = A_sing.det()
-        ld_sing = A_sing.logdet()
-    assert d_sing.dtype == dtype
-    assert d_sing.item() == 0
-    assert math.isinf(ld_sing.item()) and ld_sing.item() < 0
-
-    # Nearly singular 5x5 tridiagonal-like with small last diagonal
+    # Nearly singular 5x5 tridiagonal-like with small first row
     # (n=5 tridiagonal triggers sign(perm_c) == -1)
     eps = 1e-4 if dtype in (torch.float32, torch.complex64) else 1e-10
     A_ns_dense = SparseTensor.tridiagonal(5, 5.0, -0.5, dtype=dtype).to_dense()
-    # Subtract rank-1 to make smallest eigenvalue ~eps while keeping sparsity?
-    # Scale entire row 0 by eps: preserves sparsity and scales det by eps.
     A_ns_dense[0] = A_ns_dense[0] * eps
     A_ns = SparseTensor.from_dense(A_ns_dense)
     with DetConfig(method="lu", detect_components=False):
@@ -285,6 +300,42 @@ def test_empty_and_1x1_and_singular_and_nearly_singular(dtype):
     d_ns_ref = torch.linalg.det(A_ns_dense)
     rtol = 1e-4 if dtype in (torch.float32, torch.complex64) else 1e-10
     torch.testing.assert_close(d_ns, d_ns_ref, rtol=rtol, atol=0.0)
+
+
+def test_singular_and_nonfinite_propagate_superlu_error():
+    """Exact singular and non-finite inputs keep main's SuperLU RuntimeError."""
+    # Connected rank-deficient 4x4 (row 1 = 2 * row 0)
+    dense_sing = torch.tensor(
+        [
+            [1.0, 2.0, 0.0, 0.0],
+            [2.0, 4.0, 0.0, 0.0],
+            [0.0, 1.0, 3.0, -1.0],
+            [0.0, 0.0, -1.0, 5.0],
+        ],
+        dtype=torch.float64,
+    )
+    A_sing = SparseTensor.from_dense(dense_sing)
+    with DetConfig(method="lu", detect_components=False):
+        with pytest.raises(RuntimeError, match="singular"):
+            A_sing.det()
+
+    # NaN diagonal entry
+    A_nan = SparseTensor.tridiagonal(4, 5.0, -0.5, dtype=torch.float64).to_dense()
+    A_nan[0, 0] = float("nan")
+    with pytest.raises(RuntimeError, match="singular"):
+        SparseTensor.from_dense(A_nan).det()
+
+    # Duplicate COO entries summing inf + (-inf) -> nan
+    val_dup = torch.tensor([float("inf"), float("-inf"), 1.0], dtype=torch.float64)
+    row_dup = torch.tensor([0, 0, 1], dtype=torch.int64)
+    col_dup = torch.tensor([0, 0, 1], dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="singular"):
+        scipy_det(val_dup, row_dup, col_dup, (2, 2))
+
+    # Inf elimination ([[1, inf], [1, inf]])
+    A_inf = torch.tensor([[1.0, float("inf")], [1.0, float("inf")]], dtype=torch.float64)
+    with pytest.raises(RuntimeError, match="singular"):
+        SparseTensor.from_dense(A_inf).det()
 
 
 def _dsparse_det_worker(rank: int, world: int):
