@@ -418,14 +418,25 @@ def _scalar_objective(grads):
     return sum((g.real.sum() + (g.imag.sum() if g.is_complex() else 0.0)) for g in grads)
 
 
-def _assert_refuses_all_routes(make_run, match, check_bitwise=True):
+# Real cuDSS solves exhibit 1-5 ULP run-to-run variation between identical
+# calls (measured up to ~5.9e-16 relative on batched cuDSS and ~1.0e-15 on
+# factored solves in float64). Use a tight ULP-scaled tolerance (16 * eps
+# relative and 16 * eps * max(|a|) absolute, ~3.6e-15 in float64) rather than
+# bitwise equality across two separate cuDSS solves, while keeping bitwise
+# equality (rtol=0, atol=0) for every deterministic backend.
+_CUDSS_ULP_TOL = 16
+
+
+def _assert_refuses_all_routes(make_run, match, check_bitwise=True, ulp_tol=None):
     """Verify that ``make_run(create_graph, extra_path) -> (inputs, grads)``:
     1. raises RuntimeError(match) through ``torch.autograd.grad``,
     2. raises RuntimeError(match) through ``torch.autograd.grad(..., allow_unused=True)``,
     3. raises RuntimeError(match) through ``.backward()``,
     4. raises RuntimeError(match) when an extra differentiable path also reaches
        the inputs (never silently drops the op's contribution),
-    5. still computes first derivatives matching ``create_graph=False`` bitwise,
+    5. still computes first derivatives matching ``create_graph=False`` bitwise
+       (or within ``ulp_tol * eps`` relative to tensor scale when ``ulp_tol``
+       is given for non-deterministic GPU kernels such as real cuDSS),
        and allows differentiating with respect to an unrelated tensor ``theta``.
     """
     # Route 1: torch.autograd.grad
@@ -452,7 +463,15 @@ def _assert_refuses_all_routes(make_run, match, check_bitwise=True):
     _, plain = make_run(False, False)
     _, graph = make_run(True, False)
     for a, b in zip(plain, graph):
-        if check_bitwise:
+        if ulp_tol is not None:
+            eps = torch.finfo(a.real.dtype).eps
+            scale = float(a.detach().abs().max().item())
+            torch.testing.assert_close(
+                a.detach(), b.detach(),
+                rtol=ulp_tol * eps,
+                atol=ulp_tol * eps * scale,
+            )
+        elif check_bitwise:
             torch.testing.assert_close(a.detach(), b.detach(), rtol=0, atol=0)
         else:
             torch.testing.assert_close(a.detach(), b.detach(), rtol=1e-12, atol=1e-12)
@@ -1751,7 +1770,11 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
             loss = d + ((v ** 3).sum() if ep else 0.0)
             return (v,), torch.autograd.grad(loss, (v,), create_graph=cg)
 
-        _assert_refuses_all_routes(run_det, r"SparseTensor\.det\(\).*differentiated once only")
+        _assert_refuses_all_routes(
+            run_det,
+            r"SparseTensor\.det\(\).*differentiated once only",
+            ulp_tol=_CUDSS_ULP_TOL,  # CUDA det backward uses cuDSS (_det_backward_cuda_cudss)
+        )
 
         def run_hutch(cg, ep):
             v = v0.clone().requires_grad_(True)
@@ -1834,7 +1857,9 @@ def test_cudss_refuses_second_derivatives_cuda(method, matrix_type, dtype):
         grads = torch.autograd.grad(loss, (d, upper, b), create_graph=create_graph)
         return (d, upper, b), grads
 
-    _assert_refuses_all_routes(run, r"backend='cudss'.*differentiated once only")
+    _assert_refuses_all_routes(
+        run, r"backend='cudss'.*differentiated once only", ulp_tol=_CUDSS_ULP_TOL
+    )
 
 
 @needs_cudss
@@ -1856,7 +1881,11 @@ def test_batch_same_layout_cudss_refuses_second_derivatives_cuda(method):
         grads = torch.autograd.grad(loss, (vb, bb), create_graph=create_graph)
         return (vb, bb), grads
 
-    _assert_refuses_all_routes(run, r"spsolve_batch_same_layout.*differentiated once only")
+    _assert_refuses_all_routes(
+        run,
+        r"spsolve_batch_same_layout.*differentiated once only",
+        ulp_tol=_CUDSS_ULP_TOL,
+    )
 
 
 @needs_cudss
