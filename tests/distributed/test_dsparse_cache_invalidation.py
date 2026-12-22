@@ -15,11 +15,14 @@ on ``DSparseTensor``:
 from __future__ import annotations
 
 import os
-import socket
+import sys
 
 import pytest
 import torch
-import torch.multiprocessing as mp
+import torch.distributed as dist
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 from torch_sla import DSparseTensor, SparseTensor
 from torch_sla.backends import is_pyamg_available
@@ -151,90 +154,73 @@ def test_single_rank_krylov_solve_after_invalidate_precond_cache(monkeypatch):
     assert torch.allclose(x2, ref2, atol=1e-9, rtol=1e-9)
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _mp_worker(rank: int, world_size: int, port: int, err_q):
-    import torch.distributed as dist
+def _mp_worker(rank: int, world_size: int) -> dict:
     from torch.distributed.device_mesh import init_device_mesh
 
-    try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
-        dist.init_process_group("gloo", rank=rank, world_size=world_size)
-        try:
-            mesh = init_device_mesh("cpu", (world_size,))
-            n = 16
-            i = torch.arange(n, dtype=torch.int64)
-            val = torch.cat([
-                torch.full((n,), 4.0, dtype=torch.float64),
-                torch.full((n - 1,), -1.0, dtype=torch.float64),
-                torch.full((n - 1,), -1.0, dtype=torch.float64),
-            ])
-            row = torch.cat([i, i[:-1], i[1:]])
-            col = torch.cat([i, i[1:], i[:-1]])
-            A = SparseTensor(val, row, col, (n, n))
-            D = DSparseTensor.partition(A, mesh, partition_method="simple")
+    mesh = init_device_mesh("cpu", (world_size,))
+    n = 16
+    i = torch.arange(n, dtype=torch.int64)
+    val = torch.cat([
+        torch.full((n,), 4.0, dtype=torch.float64),
+        torch.full((n - 1,), -1.0, dtype=torch.float64),
+        torch.full((n - 1,), -1.0, dtype=torch.float64),
+    ])
+    row = torch.cat([i, i[:-1], i[1:]])
+    col = torch.cat([i, i[1:], i[:-1]])
+    A = SparseTensor(val, row, col, (n, n))
+    D = DSparseTensor.partition(A, mesh, partition_method="simple")
 
-            b_global = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
-            b_dt = D.scatter(b_global)
+    b_global = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
+    b_dt = D.scatter(b_global)
 
-            # Warm CSR, preconditioner, and global-view caches.
-            x1 = D.solve(b_dt, method="cg", preconditioner="block_jacobi",
-                         atol=1e-10, rtol=1e-10, maxiter=200).full_tensor()
-            ref1 = torch.linalg.solve(A.to_dense(), b_global)
-            assert torch.allclose(x1, ref1, atol=1e-8, rtol=1e-8)
-            assert D.is_symmetric() is True
+    # Warm CSR, preconditioner, and global-view caches.
+    x1 = D.solve(b_dt, method="cg", preconditioner="block_jacobi",
+                 atol=1e-10, rtol=1e-10, maxiter=200).full_tensor()
+    ref1 = torch.linalg.solve(A.to_dense(), b_global)
+    assert torch.allclose(x1, ref1, atol=1e-8, rtol=1e-8)
+    assert D.is_symmetric() is True
+    assert D._local_csr_cache is not None
+    assert D._owned_block_cache is not None
+    assert D._full_tensor_cache is not None
 
-            # Edit diagonal entries in place on every rank (scale entire matrix by 3).
-            D._local_tensor.values.mul_(3.0)
-            invalidate_precond_cache(D)
+    # Edit values in place on every rank (scale entire matrix by 3).
+    D._local_tensor.values.mul_(3.0)
+    invalidate_precond_cache(D)
+    assert D._local_csr_cache is None
+    assert D._local_csrT_cache is None
+    assert D._owned_block_cache is None
+    assert D._full_tensor_cache is None
+    assert D._global_nnz_cache is None
 
-            x2 = D.solve(b_dt, method="cg", preconditioner="block_jacobi",
-                         atol=1e-10, rtol=1e-10, maxiter=200).full_tensor()
-            ref2 = ref1 / 3.0
-            assert torch.allclose(x2, ref2, atol=1e-8, rtol=1e-8)
+    x2 = D.solve(b_dt, method="cg", preconditioner="block_jacobi",
+                 atol=1e-10, rtol=1e-10, maxiter=200).full_tensor()
+    ref2 = ref1 / 3.0
+    assert torch.allclose(x2, ref2, atol=1e-8, rtol=1e-8)
 
-            # Also check shard_matvec, shard_rmatvec, and full_tensor after invalidation.
-            y2 = (D @ D.scatter(b_global)).full_tensor()
-            assert torch.allclose(y2, (3.0 * A.to_dense()) @ b_global, atol=1e-10, rtol=1e-10)
-            assert torch.allclose(
-                D._global_view().to_dense(), 3.0 * A.to_dense(), atol=1e-12, rtol=1e-12
-            )
-            # Synchronise ranks and release DeviceMesh references before
-            # tearing down the Gloo process group.
-            del b_dt, D, mesh
-            dist.barrier()
-        finally:
-            if dist.is_initialized():
-                dist.destroy_process_group()
-    except BaseException as exc:
-        err_q.put((rank, repr(exc)))
+    # Also check matvec and full_tensor after invalidation.
+    y2 = (D @ D.scatter(b_global)).full_tensor()
+    A3_dense = 3.0 * A.to_dense()
+    assert torch.allclose(y2, A3_dense @ b_global, atol=1e-10, rtol=1e-10)
+    full_after = D._global_view().to_dense()
+    assert torch.allclose(full_after, A3_dense, atol=1e-12, rtol=1e-12)
+
+    return {
+        "rank": rank,
+        "solve_err": float((x2 - ref2).abs().max().item()),
+        "matvec_err": float((y2 - A3_dense @ b_global).abs().max().item()),
+        "global_view_err": float((full_after - A3_dense).abs().max().item()),
+    }
 
 
+@pytest.mark.skipif(
+    not hasattr(dist, "is_available") or not dist.is_available(),
+    reason="torch.distributed not available",
+)
 def test_multiprocess_invalidate_precond_cache_refreshes_solve_and_views():
-    port = _free_port()
-    ctx = mp.get_context("spawn")
-    err_q = ctx.Queue()
-    procs = [ctx.Process(target=_mp_worker, args=(r, 2, port, err_q)) for r in range(2)]
-    for p in procs:
-        p.start()
-    try:
-        for p in procs:
-            p.join(timeout=60)
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
-            assert p.exitcode == 0, f"rank exited with {p.exitcode}"
-    finally:
-        for p in procs:
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=5)
-    errs = []
-    while not err_q.empty():
-        errs.append(err_q.get())
-    assert errs == []
+    world_size = 2
+    results = run_multiprocess(_mp_worker, world_size=world_size, timeout=120.0)
+    assert {r["rank"] for r in results} == set(range(world_size))
+    for r in results:
+        assert r["solve_err"] < 1e-8, r
+        assert r["matvec_err"] < 1e-10, r
+        assert r["global_view_err"] < 1e-12, r
