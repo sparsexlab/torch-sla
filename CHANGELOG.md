@@ -23,21 +23,20 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
       on both linear and nonlinear VIs; previously only linear-VI bound
       derivatives worked while parameter and coupled derivatives were missing
       or wrong).
-    - `spsolve_batch_same_layout` with PyTorch iterative methods (`cg`,
-      `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`), differentiating the
-      batched adjoint solve (exact across all inputs and stationary points).
+    - `spsolve_batch_same_layout` with PyTorch iterative methods (real `cg`,
+      and real or complex `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`),
+      differentiating the batched adjoint solve to arbitrary order.
     - `backend="pytorch"`, `backend="pyamg"`, `backend="pardiso"`, and
       `SparseTensor.factorize().solve()` across `scipy` / `cudss` / `pardiso`.
   - **Behaviour change — now raises `RuntimeError` on `create_graph=True`
     instead of silent wrong numbers, zeros, `None` or internal errors**:
     `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or `"strumpack"`;
-    `SparseSolveFunction`; `spsolve_batch_same_layout` with `cudss_*` or
-    `strumpack`; `galerkin_product` (replaces `@once_differentiable`, which
-    left `torch.autograd.grad` gaps); complex `SparseTensor @ SparseTensor`;
-    `SparseTensor.det()` (when `grad_output != 0`; stationary points where
-    `grad_output == 0` stay exact); `logdet(method="hutchinson")` (outside
-    1x1 Rademacher stationary points); `SparseTensor.eigsh()` / `eigs()` (for
-    `n > 1`; 1x1 stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
+    `SparseSolveFunction`; `spsolve_batch_same_layout` with complex `cg`,
+    `cudss_*`, or `strumpack`; `galerkin_product` (replaces
+    `@once_differentiable`, which left `torch.autograd.grad` gaps); complex
+    `SparseTensor @ SparseTensor`; `SparseTensor.det()`;
+    `logdet(method="hutchinson")`; `SparseTensor.eigsh()` / `eigs()` (for
+    `n > 1`; `1x1` stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
     `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn`
     or with a callable `linear_solver`.
   - Forward results and first derivatives (with `create_graph=False` and

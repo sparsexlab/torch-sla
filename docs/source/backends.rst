@@ -850,12 +850,12 @@ succeed on every path.
    * - ``solve`` / ``spsolve``, ``backend="strumpack"``
      - Raises ``RuntimeError``
      - Adjoint solve runs outside the autograd graph.
-   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg``, ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr``)
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` real; ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr`` real & complex)
      - Supported
-     - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout``.
-   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cudss_*``, ``strumpack``)
+     - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout`` (exact to arbitrary order).
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` complex, ``cudss_*``, ``strumpack``)
      - Raises ``RuntimeError``
-     - Adjoint solve runs outside the autograd graph; use a PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
+     - Adjoint solve runs outside the autograd graph; use a supported PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
    * - ``SparseTensor @ SparseTensor`` (real)
      - Supported
      - Recursive sparse-sparse backward (exact to arbitrary order, ``O(nnz)`` memory).
@@ -867,7 +867,7 @@ succeed on every path.
      - Sparse-sparse backward runs outside the autograd graph.
    * - :func:`~torch_sla.vi_solve` (explicit differentiable ``jacobian_fn`` and built-in ``linear_solver``)
      - Supported
-     - Differentiates the active-set implicit-function adjoint through the Jacobian and linear solve (under strict complementarity).
+     - Differentiates the active-set implicit-function adjoint through the Jacobian and linear solve (under strict complementarity); a ``jacobian_fn`` that detaches ``u`` or ``params`` gives wrong higher derivatives for a nonlinear problem. Third and higher derivatives require a twice-differentiable ``linear_solver`` (``pytorch`` / ``pyamg`` / ``pardiso``).
    * - :func:`~torch_sla.vi_solve` (``jacobian_fn=None`` or callable ``linear_solver``)
      - Raises ``RuntimeError``
      - Matrix-free Krylov / custom callable adjoint runs outside the autograd graph.
@@ -876,7 +876,7 @@ succeed on every path.
      - Implicit-function adjoint runs outside the autograd graph.
    * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``eigs()``, ``svd()``
      - Raises ``RuntimeError``
-     - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``det()`` at ``grad_output == 0`` and ``1x1`` ``eigsh()`` remain exact where the missing terms vanish).
+     - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``1x1`` ``eigsh()`` has a structurally constant eigenvector and stays exact to arbitrary order).
    * - ``SparseTensor @ dense``, ``dense @ SparseTensor``, element-wise ops and reductions
      - Supported
      - Native PyTorch autograd.

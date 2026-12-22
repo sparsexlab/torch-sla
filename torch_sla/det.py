@@ -314,7 +314,7 @@ class HutchLogDetAdjoint(torch.autograd.Function):
         gen = _make_gen((ctx.seed if ctx.seed is not None else 0) + 991)
 
         with torch.no_grad():
-            grad_sum = torch.zeros_like(val)
+            grad_val = torch.zeros_like(val)
             for _ in range(ctx.num_probes):
                 if ctx.distribution == "rademacher":
                     z_cpu = torch.randint(0, 2, (N,), dtype=torch.long,
@@ -323,22 +323,16 @@ class HutchLogDetAdjoint(torch.autograd.Function):
                 else:
                     z = torch.randn(N, dtype=dtype, generator=gen).to(device)
                 x = ctx.solve_fn(z)            # A^{-T} z
-                grad_sum = grad_sum + ctx.gather_fn(z, x)
+                grad_val = grad_val + ctx.gather_fn(z, x)
 
-            grad_val = grad_sum * (grad_output / ctx.num_probes)
+            grad_val = grad_val * (grad_output / ctx.num_probes)
 
         if torch.is_grad_enabled():
-            if N == 1 and ctx.distribution == "rademacher" and bool((grad_output == 0).all()):
-                # On a 1x1 matrix Rademacher probes have zero variance (z^2 = 1),
-                # and at grad_output == 0 the missing grad_output * d(1/a)/da term
-                # vanishes identically.
-                grad_val = grad_sum * (grad_output / ctx.num_probes)
-            else:
-                from .linear_solve import _first_derivative_only
-                grad_val = _first_derivative_only(
-                    "logdet(method='hutchinson')", grad_val, val, grad_output,
-                    reason="its backward pass solves the probe systems outside the autograd "
-                           "graph, so a second derivative (create_graph=True) would be wrong.")
+            from .linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "logdet(method='hutchinson')", grad_val, val, grad_output,
+                reason="its backward pass solves the probe systems outside the autograd "
+                       "graph, so a second derivative (create_graph=True) would be wrong.")
         return (grad_val,) + (None,) * 10
 
 

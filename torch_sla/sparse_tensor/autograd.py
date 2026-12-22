@@ -144,7 +144,6 @@ class DetAdjoint(Function):
         is_cuda = ctx.is_cuda
 
         with torch.no_grad():
-            coeff = None
             if abs(det_val.item()) < 1e-15:
                 grad_val = torch.zeros_like(val)
             elif is_cuda:
@@ -154,12 +153,6 @@ class DetAdjoint(Function):
                 try:
                     grad_val = _det_backward_cuda_cudss(
                         val, row, col, shape, det_val, grad_output)
-                    if torch.is_grad_enabled():
-                        # Reuse the same geometric factor det * A^{-T} for the
-                        # grad_output == 0 check below without touching the
-                        # create_graph=False path.
-                        coeff = _det_backward_cuda_cudss(
-                            val, row, col, shape, det_val, torch.ones_like(grad_output))
                 except Exception:
                     # Fall back: dense inverse. Materialises (n, n) -- OK only
                     # at small n; warn so users notice.
@@ -175,9 +168,8 @@ class DetAdjoint(Function):
                         indices, val, shape, device=device)
                     dense = sparse_coo.to_dense()
                     A_inv = torch.linalg.inv(dense)
-                    coeff = (det_val * A_inv[col.to(torch.int64),
-                                             row.to(torch.int64)]).conj()
-                    grad_val = coeff * grad_output
+                    grad_val = (det_val * A_inv[col.to(torch.int64),
+                                                row.to(torch.int64)]).conj() * grad_output
             else:
                 # CPU sparse path -- single SuperLU, chunked batched solve.
                 #
@@ -234,23 +226,14 @@ class DetAdjoint(Function):
                 # ``.conj()`` on the geometric factor (det * A^{-T} entries) makes the
                 # adjoint correct for complex A; no-op on real. ``grad_output`` is not
                 # conjugated (PyTorch VJP convention).
-                coeff = (det_val * gathered).conj()
-                grad_val = coeff * grad_output
+                grad_val = (det_val * gathered).conj() * grad_output
 
         if torch.is_grad_enabled():
-            # By the chain rule, the only term containing d^2(det A)/dA^2 is
-            # multiplied by grad_output = dL/d(det A). When grad_output == 0
-            # (e.g. at a stationary point of 0.5 * (det A - target)^2), that
-            # missing term vanishes identically and differentiating through
-            # grad_output gives the exact Gauss-Newton second derivative.
-            if coeff is not None and bool((grad_output == 0).all()):
-                grad_val = coeff * grad_output
-            else:
-                from ..linear_solve import _first_derivative_only
-                grad_val = _first_derivative_only(
-                    "SparseTensor.det()", grad_val, val, grad_output, det_val,
-                    reason="its backward pass computes A^{-T} outside the autograd graph, "
-                           "so a second derivative (create_graph=True) would be wrong.")
+            from ..linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "SparseTensor.det()", grad_val, val, grad_output, det_val,
+                reason="its backward pass computes A^{-T} outside the autograd graph, "
+                       "so a second derivative (create_graph=True) would be wrong.")
         return grad_val, None, None, None, None, None
 
 

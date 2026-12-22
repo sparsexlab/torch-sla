@@ -537,7 +537,14 @@ def vi_solve(
     when an explicit differentiable ``jacobian_fn`` (or constant Jacobian for
     a linear VI) and a built-in ``linear_solver`` backend are used; matrix-free
     solves (``jacobian_fn=None``) and callable ``linear_solver`` raise
-    ``RuntimeError``.
+    ``RuntimeError``. A ``jacobian_fn`` that detaches ``u`` or ``params``
+    gives wrong higher derivatives for a nonlinear problem (``vi_solve`` cannot
+    distinguish a detached nonlinear Jacobian from a constant linear-VI
+    Jacobian). Third and higher derivatives are supported when
+    ``linear_solver`` is itself twice-differentiable (``"pytorch"``,
+    ``"pyamg"``, ``"pardiso"``), and raise ``RuntimeError`` for
+    once-differentiable linear backends (``"scipy"``, ``"cudss"``, ``"amgx"``,
+    ``"strumpack"``).
 
     Parameters
     ----------
