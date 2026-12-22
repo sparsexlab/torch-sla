@@ -268,6 +268,7 @@ def _bicgstab_aliasing_worker(rank: int, world_size: int) -> dict:
     and 2D_convdiff_8x8_b2 takes ~91 iters (vs ~20 single-process).
     """
     from torch.distributed.device_mesh import init_device_mesh
+
     from torch_sla import DSparseTensor, SparseTensor
     from torch_sla.backends.pytorch_backend import pbicgstab_solve
 

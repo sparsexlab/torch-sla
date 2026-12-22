@@ -19,21 +19,23 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **Distributed `bicgstab_shard` buffer aliasing on real non-symmetric systems
-  (since `v0.3.1`).** `shard_matvec` returns a slice view into the cached output
+- **Distributed `bicgstab_shard` buffer aliasing on real inputs (since
+  `v0.3.1`).** `shard_matvec` returns a slice view into the cached output
   buffer `D._y_full_cache`. `bicgstab_shard` held `v = D._shard_matvec(p_hat)`
   across `M_apply(s)` (which calls `D._shard_matvec` for `"polynomial"` /
   `"neumann"` preconditioners) and `t = D._shard_matvec(s_hat)`, overwriting `v`
   in place with `t` before the next iteration's `p = r + beta * (p - omega * v)`
   update. Every caller of distributed BiCGStab (`DSparseTensor.solve(...,
   method="bicgstab")`, `solve_distributed_shard`, or `torch_sla.solve(D, b,
-  method="bicgstab")`) on non-symmetric problems from `v0.3.1` through `v0.5.0`
-  was affected, experiencing 1.5x to 46x extra iterations or silent
-  non-convergence within `maxiter=1000` (returning an inaccurate solution, e.g.
-  1.45% relative error on 1-D convection-diffusion). `bicgstab_shard` now copies
-  `D._shard_matvec(p_hat)` into its preallocated `v` buffer via
-  `v.copy_(D._shard_matvec(p_hat))`, restoring convergence matching
-  single-process BiCGStab without changing `shard_matvec` or any other solver.
+  method="bicgstab")`) on any real matrix (non-symmetric systems being the usual
+  case, as well as real symmetric positive definite matrices) from `v0.3.1`
+  through `v0.5.0` was affected, experiencing 1.5x to 46x extra iterations or
+  silent non-convergence within `maxiter=1000` (returning an inaccurate
+  solution, e.g. 1.45% relative error on 1-D convection-diffusion and 2.05% on
+  a 1-D SPD Laplacian). `bicgstab_shard` now copies `D._shard_matvec(p_hat)`
+  into its preallocated `v` buffer via `v.copy_(D._shard_matvec(p_hat))`,
+  restoring convergence matching single-process BiCGStab without changing
+  `shard_matvec` or any other solver.
 - **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
   clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
   Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values
