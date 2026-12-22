@@ -5,6 +5,33 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Restructured the performance tips guide (EN and zh) into lookup tables
+  (backend selection, preconditioners, troubleshooting) with the v0.5.0
+  iterative stopping criterion, while keeping the `factorize`, `CUDSS_CACHE`,
+  `CudssOptions`, and `check_residual` guidance.
+- Disambiguated the large-scale (H200 / EPYC) and per-op (Ryzen 7 255 /
+  RTX 4070 Ti SUPER / Radeon 780M) benchmark environments and embedded the
+  linear-solve backend comparison figure in `benchmarks.rst` (EN and zh).
+- Compressed the benchmark PNG figures (~58% smaller, 4.15 MB to 1.74 MB) and
+  added `benchmarks/optimize_figures.sh`.
+
+### Fixed
+
+- Updated legacy `DSparseTensor(val, row, col, ..., num_partitions=...)` and
+  `solve_all` / `scatter_local` / `gather_global` / `halo_exchange_local`
+  examples in `introduction.rst` and `examples.rst` (EN and zh) to the
+  shipped `DSparseTensor.partition` / `scatter` / `solve` / `full_tensor` API.
+- Pre-rendered the distributed halo-exchange diagram in `dsparse_tensor.rst`
+  (EN and zh) to a static SVG (`docs/images/halo_exchange.svg`) so it renders
+  without a build-time Graphviz `dot` dependency.
+- Fixed short RST heading underlines in `backends.rst` (EN and zh), broken
+  RST inline markup across the Chinese documentation, the missing second
+  author in the `introduction.rst` BibTeX entries, the stray `x = ` in the
+  `zh/index.rst` contact email, overstated multi-GPU scale claims in
+  `zh/index.rst`, and redundant figure caption text in `operations.rst`.
+
 ## [0.5.0] - 2026-12-22
 
 Minor release adding reusable algebraic multigrid preconditioners

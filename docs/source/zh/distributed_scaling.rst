@@ -1,7 +1,7 @@
 分布式求解扩展性 (Distributed solve scaling)
 ============================================
 
-本页是分布式线性求解扩展性基准的**交接指南**。它讲解如何在多 GPU 节点
+本页是分布式线性求解扩展性基准的\ **交接指南**。它讲解如何在多 GPU 节点
 (或多进程 CPU)上启动这套标准脚本、每个记录指标的含义、如何解读生成的图,
 以及如何用新的求解器、分区器或问题来扩展这个基准。
 
@@ -30,17 +30,17 @@
      - 固定/变化的量
      - 理想曲线
    * - ``weak``
-     - 固定**每个 rank** 的 DOF;总 DOF 随 world size 增长。
-     - 随 rank 增加,求解时间**保持不变**。
+     - 固定\ **每个 rank** 的 DOF;总 DOF 随 world size 增长。
+     - 随 rank 增加,求解时间\ **保持不变**。
    * - ``strong``
-     - 固定**总** DOF;world size 增长。
-     - rank 每翻一倍,求解时间**减半**(线性加速)。
+     - 固定\ **总** DOF;world size 增长。
+     - rank 每翻一倍,求解时间\ **减半**\ (线性加速)。
    * - ``throughput``
      - 每秒处理的 DOF 数对 rank 数(由计时求解推导得到)。
      - 吞吐量随 rank **线性增长**。
 
-这三种都是从*同一次*被插桩的求解中推导出来的,因此在给定 world size 下
-启动一次,就能记录下该 world size 的全部数据。JSON 和图会**跨 world size 累积**:
+这三种都是从\ *同一次*\ 被插桩的求解中推导出来的,因此在给定 world size 下
+启动一次,就能记录下该 world size 的全部数据。JSON 和图会\ **跨 world size 累积**:
 对每个 ``--nproc_per_node`` 取值各跑一次脚本,各行会追加到同一个文件里。
 ``p=1`` 的运行确立了基线,效率和加速比都是相对它来衡量的,所以
 **务必先运行** ``--nproc_per_node=1``。
@@ -182,15 +182,15 @@ CPU/gloo 冒烟测试的示例输出**,用于确认脚本能端到端跑通、�
      - rank 数(NCCL 下 = GPU 数,gloo/CPU 下 = 进程数)。
    * - ``DOF(global)`` / ``DOF/rank``
      - 总自由度,以及本 rank 所拥有的份额。``weak`` 模式下 DOF/rank
-       大致固定;``strong`` 模式下 DOF/rank 随 rank 增加而减小。
+       大致固定; ``strong`` 模式下 DOF/rank 随 rank 增加而减小。
    * - ``time(s)``
-     - 墙钟求解时间,取 ``--repeat`` 次计时求解中的**最优值**,每次求解
-       前后都有 barrier +(CUDA)``synchronize``,确保所有 rank 被一起计时。
+     - 墙钟求解时间,取 ``--repeat`` 次计时求解中的\ **最优值**,每次求解
+       前后都有 barrier +(CUDA) ``synchronize``,确保所有 rank 被一起计时。
    * - ``rel.res``
      - 相对残差 ``||A x - b|| / ||b||`` —— **正确性门槛**。仅由公开算子
        计算得到(``D @ x`` 加上对各 rank 所拥有残差平方和的一次 all-reduce,
        绝不做完整 gather)。一个收敛的 SPD CG 求解应落在请求的 ``--rtol``
-       附近(远低于 ``1e-4``);残差很大意味着求解**未收敛**。
+       附近(远低于 ``1e-4``);残差很大意味着求解\ **未收敛**。
    * - ``thr(DOF/s)``
      - ``DOF(global) / time`` —— 问题吞吐量。
    * - ``efficiency``
@@ -222,13 +222,13 @@ CPU/gloo 冒烟测试的示例输出**,用于确认脚本能端到端跑通、�
 
 * **通信量随 halo 大小增长,而非随 DOF 增长。** 每次迭代真正跨网络传输的是
   (a)每次 ``all_reduce`` 的几个标量,以及(b)每次 SpMV 前交换的 halo
-  (ghost)项。halo 大小取决于**分区器**:``metis`` 最小化边切(halo 最小、
-  扩展性最好),但构建代价更高;``simple``(连续块)便宜,但对不规则图可能
-  产生很大的 halo;``coordinate``(RCB,基于几何)是网格类问题的折中,需要
+  (ghost)项。halo 大小取决于\ **分区器**:``metis`` 最小化边切(halo 最小、
+  扩展性最好),但构建代价更高; ``simple``\ (连续块)便宜,但对不规则图可能
+  产生很大的 halo; ``coordinate``\ (RCB,基于几何)是网格类问题的折中,需要
   节点坐标(这里由 Poisson 网格合成)。
 * **CPU/gloo 没有计算可以掩盖通信。** 在单 CPU 机器上,gloo 运行要承担集合
   通信的开销却没有真正的网络或 GPU 并行,因此强扩展效率预期会很差。用
-  CPU/gloo 来验证**正确性和代码路径**,用 NCCL 多 GPU 来测量**真实扩展性**。
+  CPU/gloo 来验证\ **正确性和代码路径**,用 NCCL 多 GPU 来测量\ **真实扩展性**。
 * **每 GPU 每 DOF 的字节数** —— 在 NCCL 上,关注 halo 字节数与所拥有 DOF
   之比。每 rank 问题越大,halo 的均摊就越好;这也是弱扩展通常看起来比强扩展
   更健康的原因。
@@ -238,13 +238,13 @@ CPU/gloo 冒烟测试的示例输出**,用于确认脚本能端到端跑通、�
 
 脚本的结构使得每个维度都只是一处小而独立的改动:
 
-* **加一个求解器 / 方法。** 传入 ``--method bicgstab``(或 ``gmres`` /
+* **加一个求解器 / 方法。** 传入 ``--method bicgstab``\ (或 ``gmres`` /
   ``minres``);凡是 ``solve_distributed_shard`` 接受的都能用。要加一个全新
   的方法,在 ``torch_sla/distributed/solve.py`` 里实现 ``<name>_shard``,
   并接入 ``solve_distributed_shard``;基准本身无需改动。
 * **加一个分区器。** 扩展脚本里的 ``_PARTITIONER_ALIASES``,把你的 CLI
   名字映射到 :func:`torch_sla.partition.resolve_partition_ids` 能理解的
-  ``(method_string, needs_coords)``。如果它需要坐标,``_grid_coords``
+  ``(method_string, needs_coords)``。如果它需要坐标, ``_grid_coords``
   已经为 Poisson 网格合成好了。
 * **加一个问题。** ``build_problem`` 调用
   :func:`torch_sla.datasets.poisson_2d` / ``poisson_3d``。换上任何返回

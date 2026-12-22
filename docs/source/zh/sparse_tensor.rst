@@ -45,7 +45,7 @@ cuDSS / STRUMPACK)。
    t = A.to_torch_sparse()       # torch.sparse_coo_tensor
 
 一个前导 batch 维(形状 ``[B, n, n]``)能让每个运算在一次调用中作用于一摞
-同模式矩阵;见 :ref:`op-solve-batch`。对于模式*不同*的矩阵,使用
+同模式矩阵;见 :ref:`op-solve-batch`。对于模式\ *不同*\ 的矩阵,使用
 :class:`~torch_sla.SparseTensorList`。
 
 运算目录

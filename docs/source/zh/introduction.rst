@@ -26,7 +26,7 @@ torch-sla 为 PyTorch 提供稀疏线性代数：它为稀疏的 ``A`` 求解 :m
      - ``solve``、``eigsh``、``svd`` 和 ``det`` 的反向传播使用伴随法，向
        autograd 图添加 O(1) 个节点，而不是每次迭代一个。
    * - **批处理**
-     - 形状为 ``[..., M, N, ...]`` 的批量稀疏张量，以及用于*不同*稀疏模式
+     - 形状为 ``[..., M, N, ...]`` 的批量稀疏张量，以及用于\ *不同*\ 稀疏模式
        集合的 :class:`~torch_sla.SparseTensorList`。
    * - **属性检测**
      - 对称性和正定性检查为自动求解器选择（``matrix_type="auto"``）提供依据。
@@ -117,10 +117,16 @@ DSparseTensor
 
 .. code-block:: python
 
-    from torch_sla import DSparseTensor
-    
-    D = DSparseTensor(val, row, col, shape, num_partitions=4)
-    x_list = D.solve_all(b_list)
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch_sla import SparseTensor, DSparseTensor, solve
+
+    A = SparseTensor(val, row, col, shape)
+    mesh = init_device_mesh("cuda", (world_size,))         # 每个 rank 一个分片
+    D = DSparseTensor.partition(A, mesh, partition_method="metis")
+
+    b = D.scatter(b_global)          # 全局右端项 -> Shard(0)
+    x = solve(D, b)                  # 行切分 CG/GMRES，自动 halo 交换
+    x_global = x.full_tensor()       # 把解 gather 回全局向量
 
 LUFactorization
 ~~~~~~~~~~~~~~~
@@ -581,7 +587,7 @@ CUDA 用法
    * - :meth:`D @ x <torch_sla.DSparseTensor.__matmul__>`
      - ✓
      - ✓
-     - 分布式矩阵向量乘，伴随 :math:`A^{\top}g`（``VertexShard`` halo 交换）
+     - 分布式矩阵向量乘，伴随 :math:`A^{\top}g`\ （``VertexShard`` halo 交换）
    * - :meth:`D.solve(b) <torch_sla.DSparseTensor.solve>`
      - ✓
      - ✓
@@ -623,7 +629,7 @@ CUDA 用法
 
    @article{chi2026torchsla,
      title={torch-sla: Differentiable Sparse Linear Algebra with Adjoint Solvers and Sparse Tensor Parallelism for PyTorch},
-     author={Chi, Mingyuan},
+     author={Chi, Mingyuan and Wen, Shizheng},
      journal={arXiv preprint arXiv:2601.13994},
      year={2026},
      url={https://arxiv.org/abs/2601.13994}

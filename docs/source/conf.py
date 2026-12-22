@@ -48,12 +48,8 @@ extensions = [
     'sphinx.ext.napoleon',
     'sphinx.ext.viewcode',
     'sphinx.ext.intersphinx',  # Link to external docs
-    'sphinx.ext.graphviz',     # For vector diagrams
     'sphinx_sitemap',          # Generate sitemap.xml for SEO
 ]
-
-# Graphviz settings
-graphviz_output_format = 'svg'
 
 # Intersphinx mapping for cross-references
 intersphinx_mapping = {
