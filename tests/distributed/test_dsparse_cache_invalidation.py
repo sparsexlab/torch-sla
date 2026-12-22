@@ -204,8 +204,13 @@ def _mp_worker(rank: int, world_size: int, port: int, err_q):
             assert torch.allclose(
                 D._global_view().to_dense(), 3.0 * A.to_dense(), atol=1e-12, rtol=1e-12
             )
+            # Synchronise ranks and release DeviceMesh references before
+            # tearing down the Gloo process group.
+            del b_dt, D, mesh
+            dist.barrier()
         finally:
-            dist.destroy_process_group()
+            if dist.is_initialized():
+                dist.destroy_process_group()
     except BaseException as exc:
         err_q.put((rank, repr(exc)))
 
