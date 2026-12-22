@@ -475,7 +475,7 @@ def is_positive_definite(
         and (col is row or _same_tensor(col, col_clone))
     )
     if unchanged:
-        stored = result.detach().clone()
+        stored = _clone_plain(result)
         prev = getattr(self, "_is_positive_definite_cache", None)
         if (
             prev is not None

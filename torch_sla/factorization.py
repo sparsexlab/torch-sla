@@ -11,8 +11,6 @@ both devices. ``backend="pardiso"`` factorises a symmetric / Hermitian positive
 definite CPU matrix with Intel oneMKL PARDISO's Cholesky instead (optional).
 """
 
-import weakref
-
 import numpy as np
 import torch
 from torch.autograd.function import Function

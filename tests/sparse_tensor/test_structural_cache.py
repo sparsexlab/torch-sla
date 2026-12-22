@@ -185,6 +185,16 @@ def test_dense_pd_cache_hits_and_does_not_retain_grad_or_corrupt_return(monkeypa
     assert A3.is_positive_definite(method="gershgorin").item() is True
     assert A3._is_positive_definite_cache is None
 
+    # Warming dense cholesky inside inference_mode stores a plain tensor.
+    A4 = SparseTensor(val.clone(), row, col, shape)
+    with torch.inference_mode():
+        assert A4.is_positive_definite(method="cholesky").item() is True
+    assert not A4._is_positive_definite_cache[3]["cholesky"].is_inference()
+    r_out = A4.is_positive_definite(method="cholesky")
+    assert not r_out.is_inference()
+    r_out.fill_(False)
+    assert A4.is_positive_definite(method="cholesky").item() is True
+
 
 # =====================================================================
 # _PAIRING_CACHE exact verification (.data and NumPy index edits)
