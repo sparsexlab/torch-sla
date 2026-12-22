@@ -5,6 +5,53 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Consistent second-derivative behaviour across every autograd path**: every
+  custom `torch.autograd.Function` in `torch_sla` now either computes exact
+  second derivatives or raises a clear `RuntimeError` via
+  `_first_derivative_only` through every differentiation route
+  (`.backward()`, `torch.autograd.grad`, `allow_unused=True`, and losses
+  that also reach the same inputs by another path).
+  - **Now second-differentiable**:
+    - `SparseTensor @ SparseTensor` (real and complex, exact to arbitrary
+      order in `O(nnz)` memory, fixing the `aten::_coalesced_` error on
+      quadratic and nonlinear losses while keeping linear losses exact).
+    - `vi_solve` with an explicit differentiable `jacobian_fn` (or constant
+      Jacobian for a linear VI) and a built-in `linear_solver` backend (exact
+      for parameters, matrix values, lower/upper bounds, and fixed components
+      on both linear and nonlinear VIs; previously only linear-VI bound
+      derivatives worked while parameter and coupled derivatives were missing
+      or wrong).
+    - `spsolve_batch_same_layout` with PyTorch iterative methods (`cg`,
+      `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`, real and complex),
+      differentiating the batched adjoint solve to arbitrary order.
+    - `backend="pytorch"`, `backend="pyamg"`, `backend="pardiso"`, and
+      `SparseTensor.factorize().solve()` across `scipy` / `cudss` / `pardiso`.
+  - **Behaviour change — now raises `RuntimeError` on `create_graph=True`
+    instead of silent wrong numbers, zeros, `None` or internal errors**:
+    `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or `"strumpack"`;
+    `SparseSolveFunction`; `spsolve_batch_same_layout` with `cudss_*` or
+    `strumpack`; `galerkin_product` (replaces `@once_differentiable`, which
+    left `torch.autograd.grad` gaps); `SparseTensor.det()`;
+    `logdet(method="hutchinson")`; `SparseTensor.eigsh()` / `eigs()` (for
+    `n > 1`; `1x1` stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
+    `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn`
+    or with a callable `linear_solver`.
+  - Forward results and first derivatives (with `create_graph=False` and
+    `create_graph=True`) are bitwise unchanged.
+    `nonlinear_solve._solve_adjoint_system` now detaches its norm scale
+    outside the autograd graph.
+- Restructured the performance tips guide (EN and zh) into lookup tables
+  (backend selection, preconditioners, troubleshooting) with the v0.5.0
+  iterative stopping criterion, while keeping the `factorize`, `CUDSS_CACHE`,
+  `CudssOptions`, and `check_residual` guidance.
+- Disambiguated the large-scale (H200 / EPYC) and per-op (Ryzen 7 255 /
+  RTX 4070 Ti SUPER / Radeon 780M) benchmark environments and embedded the
+  linear-solve backend comparison figure in `benchmarks.rst` (EN and zh).
+- Compressed the benchmark PNG figures (~58% smaller, 4.15 MB to 1.74 MB) and
+  added `benchmarks/optimize_figures.sh`.
+
 ### Fixed
 
 - **Complex forward results, output dtypes, and Wirtinger first derivatives across
@@ -81,44 +128,44 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     - `vi_solve` (since 0.4.0): rejects complex unknowns `u0` and complex
       bounds at entry with a clear `TypeError` (complex parameters with a real
       VI continue to work).
-
-### Changed
-
-- **Consistent second-derivative behaviour across every autograd path**: every
-  custom `torch.autograd.Function` in `torch_sla` now either computes exact
-  second derivatives or raises a clear `RuntimeError` via
-  `_first_derivative_only` through every differentiation route
-  (`.backward()`, `torch.autograd.grad`, `allow_unused=True`, and losses
-  that also reach the same inputs by another path).
-  - **Now second-differentiable**:
-    - `SparseTensor @ SparseTensor` (real and complex, exact to arbitrary
-      order in `O(nnz)` memory, fixing the `aten::_coalesced_` error on
-      quadratic and nonlinear losses while keeping linear losses exact).
-    - `vi_solve` with an explicit differentiable `jacobian_fn` (or constant
-      Jacobian for a linear VI) and a built-in `linear_solver` backend (exact
-      for parameters, matrix values, lower/upper bounds, and fixed components
-      on both linear and nonlinear VIs; previously only linear-VI bound
-      derivatives worked while parameter and coupled derivatives were missing
-      or wrong).
-    - `spsolve_batch_same_layout` with PyTorch iterative methods (`cg`,
-      `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`, real and complex),
-      differentiating the batched adjoint solve to arbitrary order.
-    - `backend="pytorch"`, `backend="pyamg"`, `backend="pardiso"`, and
-      `SparseTensor.factorize().solve()` across `scipy` / `cudss` / `pardiso`.
-  - **Behaviour change — now raises `RuntimeError` on `create_graph=True`
-    instead of silent wrong numbers, zeros, `None` or internal errors**:
-    `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or `"strumpack"`;
-    `SparseSolveFunction`; `spsolve_batch_same_layout` with `cudss_*` or
-    `strumpack`; `galerkin_product` (replaces `@once_differentiable`, which
-    left `torch.autograd.grad` gaps); `SparseTensor.det()`;
-    `logdet(method="hutchinson")`; `SparseTensor.eigsh()` / `eigs()` (for
-    `n > 1`; `1x1` stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
-    `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn`
-    or with a callable `linear_solver`.
-  - Forward results and first derivatives (with `create_graph=False` and
-    `create_graph=True`) are bitwise unchanged.
-    `nonlinear_solve._solve_adjoint_system` now detaches its norm scale
-    outside the autograd graph.
+- **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
+  clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
+  Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values
+  (with duplicates across files), left `GLOO_SOCKET_IFNAME` unset (allowing
+  Gloo to bind the first address returned by `getaddrinfo(socket.gethostname())`,
+  which can be a non-loopback interface where the macOS Application Firewall
+  stalls incoming traffic after TCP connect for unsigned or ad-hoc-signed
+  Python builds such as `uv`-managed Python), omitted `SIGKILL` escalation on
+  timeout (leaving orphaned ranks that blocked `pytest` in `Py_FinalizeEx`),
+  and let test child processes run `Py_FinalizeEx` while PyTorch's
+  `ProcessGroupGloo` background `runLoop` threads were still alive past
+  `dist.destroy_process_group()` due to retained `DTensor` references
+  (`pytorch/pytorch#179238`, fix pending in `pytorch/pytorch#205282`), causing
+  intermittent `SIGABRT` (`-6`, `terminate called without an active exception`)
+  on Linux with PyTorch 2.10–2.16 and Python < 3.14. All 20 multi-process
+  distributed test modules now share `tests/_mp_helpers.py`: loopback
+  `GLOO_SOCKET_IFNAME` (`lo0`/`lo`), per-run isolated `FileStore` directories,
+  a shared hard deadline with fast-fail and guaranteed `terminate()`/`kill()`
+  cleanup, and orderly `dist.barrier()` + `dist.destroy_process_group()` +
+  `gc.collect()` followed by IPC queue / stdio flush and `os._exit()` in
+  spawned test children so `Py_FinalizeEx` never races surviving Gloo threads.
+  Updated `examples/distributed/launch.sh` and the distributed scaling guides
+  (EN/ZH) to use explicit loopback `--master_addr=127.0.0.1 --master_port=...`
+  with loopback `GLOO_SOCKET_IFNAME` (replacing `torchrun --standalone`, which
+  already hung on macOS when `socket.getfqdn()` did not resolve) and to
+  document the upstream Linux Gloo teardown caveat honestly.
+- Updated legacy `DSparseTensor(val, row, col, ..., num_partitions=...)` and
+  `solve_all` / `scatter_local` / `gather_global` / `halo_exchange_local`
+  examples in `introduction.rst` and `examples.rst` (EN and zh) to the
+  shipped `DSparseTensor.partition` / `scatter` / `solve` / `full_tensor` API.
+- Pre-rendered the distributed halo-exchange diagram in `dsparse_tensor.rst`
+  (EN and zh) to a static SVG (`docs/images/halo_exchange.svg`) so it renders
+  without a build-time Graphviz `dot` dependency.
+- Fixed short RST heading underlines in `backends.rst` (EN and zh), broken
+  RST inline markup across the Chinese documentation, the missing second
+  author in the `introduction.rst` BibTeX entries, the stray `x = ` in the
+  `zh/index.rst` contact email, overstated multi-GPU scale claims in
+  `zh/index.rst`, and redundant figure caption text in `operations.rst`.
 
 ## [0.5.0] - 2026-12-22
 

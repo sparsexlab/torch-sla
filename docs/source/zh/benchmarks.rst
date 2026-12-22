@@ -71,7 +71,7 @@ SuiteSparse 矩阵集合
      - Bai/qc324
      - 324
      - 复对称
-     - 量子化学;``A = A^T`` 且对角为复数
+     - 量子化学; ``A = A^T`` 且对角为复数
    * - ``complex_general_mhd``
      - Bai/mhd1280a
      - 1280
@@ -165,7 +165,7 @@ DIMACS10 图拉普拉斯矩阵
      - ``-Laplace - k^2 + i*sigma``
      - 4096
      - 复对称
-     - 带吸收的 Helmholtz;``A = A^T`` 但非 Hermitian
+     - 带吸收的 Helmholtz; ``A = A^T`` 但非 Hermitian
 
 自定义基准测试
 ~~~~~~~~~~~~~~~
@@ -189,8 +189,8 @@ DIMACS10 图拉普拉斯矩阵
 
 ----
 
-测试环境
---------
+大规模测试环境（H200 / EPYC）
+-----------------------------
 
 .. list-table::
    :widths: 30 70
@@ -533,7 +533,7 @@ SuiteSparse 矩阵集合
 --------------------
 
 torch-sla 支持带域分解与 halo 交换的分布式稀疏矩阵运算。
-在 3-4× NVIDIA H200 GPU 上使用 NCCL 后端进行测试,**可扩展至 400M DOF**。
+在 3-4× NVIDIA H200 GPU 上使用 NCCL 后端进行测试, **可扩展至 400M DOF**。
 
 .. image:: ../../../assets/benchmarks/distributed_benchmark.png
    :alt: Distributed Benchmark
@@ -777,7 +777,7 @@ CPU (4 进程, Gloo)
 ----------------------
 
 ``benchmarks/benchmark_all_ops_scaling.py`` 对 **每一个** 公开运算扫描 DOF,并记录
-延迟、吞吐、峰值内存和 CPU 利用率;``--max-probe`` 会不断增大每个运算的规模,直到
+延迟、吞吐、峰值内存和 CPU 利用率; ``--max-probe`` 会不断增大每个运算的规模,直到
 它 OOM 或超出时间上限,以报告它能承受的最大问题。问题来自
 :mod:`torch_sla.datasets`\ (没有手工构建的矩阵)。每个运算所使用的后端会显示在
 每张图的图例中。
@@ -791,11 +791,26 @@ CPU (4 进程, Gloo)
 **延迟**\ (墙钟时间)是主 y 轴 —— 以 ``DOF/s`` 表示的吞吐会把不同运算的工作单元
 (matvec ~ ``nnz``,solve ~ ``iter·nnz``)混在一起,读起来有歧义。
 
-**测试环境**(记录在每次运行 JSON 的 ``env`` 块中):CPU =
-**AMD Ryzen 7 255**(16 核 / 44 GB);CUDA = **NVIDIA RTX 4070 Ti SUPER**
-(torch 2.6 + cu124);ROCm = **AMD Radeon 780M** iGPU(torch 2.10 + rocm7.2,
-``HSA_OVERRIDE_GFX_VERSION=11.0.0``)。所有计时均为 **eager** —— 无
-``torch.compile``。
+**逐运算测试环境**\ （记录在每次运行 JSON 的 ``device_label`` 块中;所有计时均为
+**eager**,无 ``torch.compile``）。这台机器\ *不同于*\ 上文的大规模 H200
+测试机:
+
+.. list-table::
+   :widths: 14 86
+   :header-rows: 0
+
+   * - **CPU**
+     - AMD Ryzen 7 255（16 核 / 44 GB）
+   * - **CUDA**
+     - NVIDIA RTX 4070 Ti SUPER（torch 2.6 + cu124）
+   * - **ROCm**
+     - AMD Radeon 780M iGPU（torch 2.10 + rocm7.2, ``HSA_OVERRIDE_GFX_VERSION=11.0.0``）
+
+在 ``assets/benchmarks/cuda/`` 中, ``cg``、``logdet``、``matmat`` 和
+``transpose`` 采集自上表的 RTX 4070 Ti SUPER（torch 2.6 + cu124）;
+``connected_components``、``eigsh``、``norm`` 和 ``spmv`` 是在 NVIDIA GH200
+120GB（torch 2.12.1 + cu130）上重新生成的, ``det`` / ``svd`` 则来自其
+``aarch64`` CPU 主机。
 
 在 Ryzen 7 255 CPU 上测量,二维 Poisson 扫描至 ~10\ :sup:`6` DOF:
 
@@ -856,7 +871,7 @@ CPU (4 进程, Gloo)
      - 慢(LOBPCG 通信/启动开销)
      - GPU 优势需要更大的块 / shift-invert
 
-在 GPU 上,``peak_MB`` 是真实的设备内存(``torch.cuda.max_memory_allocated``,
+在 GPU 上, ``peak_MB`` 是真实的设备内存(``torch.cuda.max_memory_allocated``,
 例如 ``connected_components`` 在 10⁶ DOF 时约 333 MB)—— 不像 CPU 路径中
 ``tracemalloc`` 会低估 torch 分配器的用量。
 
@@ -874,12 +889,22 @@ eigsh ~ 迭代次数),跨运算比较毫无意义。保留了一张合并的 ``a
 ``torch-strumpack:rocm-gfx1100`` 容器中运行(``HSA_OVERRIDE_GFX_VERSION=11.0.0``),
 仅小 DOF(780M iGPU 在规模化时会使 ``hipsparse`` OOM)。
 
-**后端对比(线性求解):** ``solve_cg``(pytorch,迭代)、
-``solve_lu``(scipy,CPU 直接)、``solve_pyamg``(PyAMG,经典 AMG)、
-``solve_strumpack``(可移植直接法)和 ``solve_cudss``(NVIDIA 直接,
+**后端对比(线性求解):** ``solve_cg``\ (pytorch,迭代)、
+``solve_lu``\ (scipy,CPU 直接)、``solve_pyamg``\ (PyAMG,经典 AMG)、
+``solve_strumpack``\ (可移植直接法)和 ``solve_cudss``\ (NVIDIA 直接,
 ``--device cuda``)是各自独立的运算,因此单张 ``linear solve`` 图可以在同一 SPD
 问题上叠加各后端。在 4070 Ti SUPER 上、良态 Poisson 上,CG 胜过 cuDSS(少量迭代
 对完整分解);cuDSS 的优势在于对病态 / 非对称系统的鲁棒性。
+
+.. figure:: ../../../assets/benchmarks/solve_backends_scaling.png
+   :alt: 跨 scipy/lu、strumpack、pytorch/cg 与 pyamg 的线性求解时间 vs DOF
+   :width: 100%
+   :align: center
+
+   线性求解 —— 同一 SPD 二维 Poisson 问题上的求解时间 vs DOF（Ryzen 7 255 CPU,
+   float64）。双对数斜率:scipy/lu 直接法 1.01、strumpack 直接法 0.26（小规模下由
+   固定开销主导）、pytorch CG 0.86、PyAMG 0.44。对应的相对残差对比见
+   :doc:`backends`。
 
 分布式扩展性 (DSparseTensor)
 ----------------------------
@@ -891,7 +916,7 @@ eigsh ~ 迭代次数),跨运算比较毫无意义。保留了一张合并的 ``a
 
    python benchmarks/benchmark_distributed_scaling.py --ranks 1,2,4
 
-它会输出 ``dist_strong_scaling.png``(加速比 vs rank 数)、``dist_weak_scaling.png``
+它会输出 ``dist_strong_scaling.png``\ (加速比 vs rank 数)、``dist_weak_scaling.png``
 (时间 vs rank 数,理想为平坦)和 ``dist_throughput.png``。
 
 在单台多核 CPU 机器上通过 ``gloo``,增加 rank **不会** 加速 —— 没有真正的互联或

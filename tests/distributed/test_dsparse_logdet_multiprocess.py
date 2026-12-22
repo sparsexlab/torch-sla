@@ -11,54 +11,33 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _logdet_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import SparseTensor, DetConfig
-        from torch_sla.datasets import Synthetic
+def _logdet_worker(rank: int, world: int):
+    from torch_sla import SparseTensor, DetConfig
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world)
 
-        with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
-            ld = float(D.logdet())
+    with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
+        ld = float(D.logdet())
 
-        # Single-process reference
-        with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
-            ld_ref = float(A.logdet())
-        q.put({"rank": rank, "ld": ld, "ld_ref": ld_ref})
-    finally:
-        dist.destroy_process_group()
+    # Single-process reference
+    with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
+        ld_ref = float(A.logdet())
+    return {"rank": rank, "ld": ld, "ld_ref": ld_ref}
 
 
 @pytest.mark.skipif(not dist.is_available(),
                     reason="torch.distributed not available")
 def test_dsparse_logdet_hutchinson_2procs():
-    world_size = 2
-    port = 29730
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_logdet_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_logdet_worker, world_size=2, timeout=180.0)
 
     # All ranks should converge to the same estimate (same seed).
     # Hutchinson noise: expect ~few % spread across probes; we use 40 so
@@ -194,34 +173,28 @@ def test_logdet_hutchinson_backward_cosine_match():
     )
 
 
-def _logdet_backward_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import SparseTensor, DetConfig
-        from torch_sla.datasets import Synthetic
+def _logdet_backward_worker(rank: int, world: int):
+    from torch_sla import SparseTensor, DetConfig
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world)
 
-        # Make the local values trainable, run distributed Hutchinson +
-        # backprop. Just verifying gradient flows through; the numeric
-        # match check lives in the single-process test where there's no
-        # rank/partition partitioning noise.
-        D._local_tensor.values.requires_grad_(True)
-        with DetConfig(method="hutchinson", num_probes=20, lanczos_iter=20):
-            ld = D.logdet()
-        ld.backward()
+    # Make the local values trainable, run distributed Hutchinson +
+    # backprop. Just verifying gradient flows through; the numeric
+    # match check lives in the single-process test where there's no
+    # rank/partition partitioning noise.
+    D._local_tensor.values.requires_grad_(True)
+    with DetConfig(method="hutchinson", num_probes=20, lanczos_iter=20):
+        ld = D.logdet()
+    ld.backward()
 
-        grad = D._local_tensor.values.grad
-        q.put({"rank": rank,
-               "has_grad": grad is not None,
-               "grad_nonzero": int((grad != 0).sum()) if grad is not None else 0,
-               "grad_shape": list(grad.shape) if grad is not None else None})
-    finally:
-        dist.destroy_process_group()
+    grad = D._local_tensor.values.grad
+    return {"rank": rank,
+            "has_grad": grad is not None,
+            "grad_nonzero": int((grad != 0).sum()) if grad is not None else 0,
+            "grad_shape": list(grad.shape) if grad is not None else None}
 
 
 @pytest.mark.skipif(not dist.is_available(),
@@ -229,22 +202,7 @@ def _logdet_backward_worker(rank: int, world: int, port: int, q: mp.Queue):
 def test_dsparse_logdet_backward_2procs():
     """Distributed Hutchinson logdet is differentiable: each rank's
     local values get a non-trivial gradient on .backward()."""
-    world_size = 2
-    port = 29744
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_logdet_backward_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_logdet_backward_worker, world_size=2, timeout=180.0)
     for r in results:
         assert r["has_grad"], f"rank {r['rank']} got no gradient"
         assert r["grad_nonzero"] > 0, f"rank {r['rank']} grad all-zero"
@@ -263,63 +221,57 @@ def _complex_hpd_tridiag(n: int = 6):
     return val, row, col, (n, n)
 
 
-def _complex_hpd_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import SparseTensor
-        from torch_sla.distributed import DSparseTensor
-        from torch_sla.distributed.solve import cg_shard
+def _complex_hpd_worker(rank: int, world: int):
+    from torch_sla import SparseTensor
+    from torch_sla.distributed import DSparseTensor
+    from torch_sla.distributed.solve import cg_shard
 
-        val, row, col, shape = _complex_hpd_tridiag(6)
-        A_sp = SparseTensor(val.clone(), row, col, shape)
-        D = DSparseTensor.from_global_distributed(
-            val.clone(), row, col, shape, rank=rank, world_size=world
-        )
+    val, row, col, shape = _complex_hpd_tridiag(6)
+    A_sp = SparseTensor(val.clone(), row, col, shape)
+    D = DSparseTensor.from_global_distributed(
+        val.clone(), row, col, shape, rank=rank, world_size=world
+    )
 
-        # 1. Distributed CG on complex HPD
-        b_global = torch.tensor(
-            [1 + 2j, -0.5 + 1j, 2 - 0.3j, 0.7 + 0.9j, -1.2 - 0.4j, 0.3 + 1.5j],
-            dtype=torch.complex128,
-        )
-        owned = D._spec.placement.partition.owned_nodes.long()
-        x_owned = cg_shard(
-            D, b_global[owned], M_apply=lambda r: r,
-            atol=1e-12, rtol=1e-12, maxiter=200, verbose=False,
-        )
-        x_ref = torch.linalg.solve(A_sp.to_dense(), b_global)[owned]
-        cg_err = float((x_owned - x_ref).abs().max().item())
+    # 1. Distributed CG on complex HPD
+    b_global = torch.tensor(
+        [1 + 2j, -0.5 + 1j, 2 - 0.3j, 0.7 + 0.9j, -1.2 - 0.4j, 0.3 + 1.5j],
+        dtype=torch.complex128,
+    )
+    owned = D._spec.placement.partition.owned_nodes.long()
+    x_owned = cg_shard(
+        D, b_global[owned], M_apply=lambda r: r,
+        atol=1e-12, rtol=1e-12, maxiter=200, verbose=False,
+    )
+    x_ref = torch.linalg.solve(A_sp.to_dense(), b_global)[owned]
+    cg_err = float((x_owned - x_ref).abs().max().item())
 
-        # 2. Distributed Hutchinson logdet forward & backward
-        D._local_tensor.values.requires_grad_(True)
-        ld = D.logdet(
-            method="hutchinson", num_probes=60, lanczos_iter=6,
-            distribution="rademacher", seed=0,
-        )
-        ld.backward()
-        local_g = D._local_tensor.values.grad.detach().clone()
-        l2g = D._spec.placement.partition.local_to_global.long()
-        g_row = l2g[D._local_tensor.row_indices.long()]
-        g_col = l2g[D._local_tensor.col_indices.long()]
+    # 2. Distributed Hutchinson logdet forward & backward
+    D._local_tensor.values.requires_grad_(True)
+    ld = D.logdet(
+        method="hutchinson", num_probes=60, lanczos_iter=6,
+        distribution="rademacher", seed=0,
+    )
+    ld.backward()
+    local_g = D._local_tensor.values.grad.detach().clone()
+    l2g = D._spec.placement.partition.local_to_global.long()
+    g_row = l2g[D._local_tensor.row_indices.long()]
+    g_col = l2g[D._local_tensor.col_indices.long()]
 
-        # 3. Distributed eigsh returns real eigenvalues on complex HPD
-        D_ev = DSparseTensor.from_global_distributed(
-            val.clone(), row, col, shape, rank=rank, world_size=world
-        )
-        ev, _ = D_ev.eigsh(k=2, which="LA", maxiter=200, tol=1e-8)
+    # 3. Distributed eigsh returns real eigenvalues on complex HPD
+    D_ev = DSparseTensor.from_global_distributed(
+        val.clone(), row, col, shape, rank=rank, world_size=world
+    )
+    ev, _ = D_ev.eigsh(k=2, which="LA", maxiter=200, tol=1e-8)
 
-        q.put({
-            "rank": rank,
-            "cg_err": cg_err,
-            "ld": float(ld.item()),
-            "ld_dtype": str(ld.dtype),
-            "grad_entries": list(zip(g_row.tolist(), g_col.tolist(), local_g.tolist())),
-            "ev": ev.tolist(),
-            "ev_dtype": str(ev.dtype),
-        })
-    finally:
-        dist.destroy_process_group()
+    return {
+        "rank": rank,
+        "cg_err": cg_err,
+        "ld": float(ld.item()),
+        "ld_dtype": str(ld.dtype),
+        "grad_entries": list(zip(g_row.tolist(), g_col.tolist(), local_g.tolist())),
+        "ev": ev.tolist(),
+        "ev_dtype": str(ev.dtype),
+    }
 
 
 @pytest.mark.skipif(not dist.is_available(),
@@ -328,7 +280,6 @@ def test_dsparse_complex_hpd_cg_logdet_and_eigsh_2procs():
     """2-rank complex HPD test: distributed CG, Hutchinson logdet forward
     and off-diagonal Wirtinger gradient vs single-process, and distributed
     eigsh real eigenvalues."""
-    import socket
     from torch_sla import SparseTensor
 
     val, row, col, shape = _complex_hpd_tridiag(6)
@@ -345,28 +296,7 @@ def test_dsparse_complex_hpd_cg_logdet_and_eigsh_2procs():
     }
     exact_ev = torch.linalg.eigvalsh(A_sp.to_dense().detach())[-2:].flip(0).tolist()
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-
-    world_size = 2
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [
-        ctx.Process(target=_complex_hpd_worker, args=(rank, world_size, port, q))
-        for rank in range(world_size)
-    ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-    for p in procs:
-        if p.is_alive():
-            p.terminate()
-            pytest.fail("2-rank complex distributed worker timed out")
-        assert p.exitcode == 0, f"worker exited with code {p.exitcode}"
-
-    results = [q.get() for _ in range(world_size)]
+    results = run_multiprocess(_complex_hpd_worker, world_size=2, timeout=180.0)
     dist_grad = {}
     for r in results:
         assert r["cg_err"] < 1e-10, f"rank {r['rank']} cg_err={r['cg_err']}"

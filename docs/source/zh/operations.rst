@@ -7,7 +7,7 @@
 (单进程,见 :doc:`sparse_tensor`)和 :class:`~torch_sla.DSparseTensor`
 (分布式,见 :doc:`dsparse_tensor`)。
 
-下文中,``A`` 是由二维 Poisson 模板构建的稀疏矩阵;它的稀疏模式如下:
+下文中, ``A`` 是由二维 Poisson 模板构建的稀疏矩阵;它的稀疏模式如下:
 
 .. figure:: ../../../assets/examples/spy_poisson_50x50.png
    :width: 50%
@@ -19,8 +19,8 @@
 ``run_all.py`` 一次性全部运行)。每张图都在图下方的说明里标注了它测量所在的
 确切设备 —— **CPU = AMD Ryzen 7 255 w/ Radeon 780M,CUDA = NVIDIA RTX
 4070 Ti SUPER**,均为 ``float64``、eager(无 ``torch.compile``)—— 所以某个
-数字*来自哪里*从不含糊。对每个**可微**运算(solve、eigsh、svd、det、logdet、
-norm、condition_number、matvec、nonlinear_solve),图中都画出**两条曲线**:
+数字\ *来自哪里*\ 从不含糊。对每个\ **可微**\ 运算(solve、eigsh、svd、det、logdet、
+norm、condition_number、matvec、nonlinear_solve),图中都画出\ **两条曲线**:
 前向传播和反向(梯度)传播,分别在 CUDA 同步下计时。反向曲线让伴随 /
 autograd 图相对于前向的开销变得可见 —— 对隐式求解,它与前向同步(O(1) 节点
 的伴随),而 ``det`` 则表现出预期中的稠密伴随膨胀。每张图背后的原始
@@ -112,7 +112,7 @@ SPD 系统,CG 残差按下图衰减。
    规模递增的二维 Poisson 系统的 CG 收敛过程。
 
 **可用于** :class:`~torch_sla.SparseTensor`、
-:class:`~torch_sla.DSparseTensor`(见 :ref:`op-distributed-solve`)。
+:class:`~torch_sla.DSparseTensor`\ (见 :ref:`op-distributed-solve`)。
 
 **API** :meth:`~torch_sla.SparseTensor.solve`,函数式
 :func:`~torch_sla.spsolve`。
@@ -155,7 +155,7 @@ solve_batch
 非零值不同。
 
 **可用于** :class:`~torch_sla.SparseTensor`、
-:class:`~torch_sla.DSparseTensor`(``BatchShard`` 布局)。
+:class:`~torch_sla.DSparseTensor`\ (``BatchShard`` 布局)。
 
 **API** :meth:`~torch_sla.SparseTensor.solve_batch`。
 
@@ -282,7 +282,7 @@ nonlinear_solve
    u = A.nonlinear_solve(residual, u0, f, method='newton')
    u.sum().backward()                   # f.grad via the adjoint method
 
-**线搜索** ``line_search=True``(默认,也可写作 ``"backtracking"``)把 Newton 步
+**线搜索** ``line_search=True``\ (默认,也可写作 ``"backtracking"``)把 Newton 步
 减半直到 :math:`\|F\|` 下降。``line_search="bisection"`` 是 PETSc
 ``SNESLINESEARCHBISECTION`` 的方法:当残差是梯度 :math:`F = \nabla E` 时,在
 :math:`\lambda \in [0, 1]` 上对方向导数 :math:`F(u + \lambda\,du)\cdot du`
@@ -298,7 +298,7 @@ nonlinear_solve
 迭代都会复用它。
 
 **可用于** :class:`~torch_sla.SparseTensor`、
-:class:`~torch_sla.DSparseTensor`(Shard(0) Newton,需要 ``jac_diag_fn``)。
+:class:`~torch_sla.DSparseTensor`\ (Shard(0) Newton,需要 ``jac_diag_fn``)。
 
 **API** :meth:`~torch_sla.SparseTensor.nonlinear_solve`,函数式
 :func:`~torch_sla.nonlinear_solve`。
@@ -349,7 +349,7 @@ vi_solve
 的 Jacobian-向量积驱动 GMRES 或 CG。
 
 **线搜索** 默认走完整的投影 Newton 步。``line_search=True`` 是在 inactive 集残差
-范数上的投影回溯;``line_search="bisection"`` 是 PETSc ``SNESLINESEARCHBISECTION``
+范数上的投影回溯; ``line_search="bisection"`` 是 PETSc ``SNESLINESEARCHBISECTION``
 的二分法:对 :math:`F = \nabla E`,沿投影路径 :math:`u_\lambda =
 \mathrm{clip}(u + \lambda d)` 在 :math:`\lambda \in [0, 1]` 上对方向导数
 :math:`F(u_\lambda)\cdot d` 做二分,若导数不变号则取整步(选项见
@@ -404,7 +404,7 @@ eigsh / eigs
    6 个最小特征值被高亮标出。
 
 **可用于** :class:`~torch_sla.SparseTensor`、
-:class:`~torch_sla.DSparseTensor`(见 :ref:`op-distributed-eigsh`)。
+:class:`~torch_sla.DSparseTensor`\ (见 :ref:`op-distributed-eigsh`)。
 
 **API** :meth:`~torch_sla.SparseTensor.eigsh`、
 :meth:`~torch_sla.SparseTensor.eigs`。
@@ -491,7 +491,7 @@ matvec / ``@`` (SpMV)
 ``y`` 的第 ``i`` 行对该行的非零元求和 ``A[i, j] * x[j]``。
 
 **可用于** :class:`~torch_sla.SparseTensor`、
-:class:`~torch_sla.DSparseTensor`(halo 交换 SpMV,见
+:class:`~torch_sla.DSparseTensor`\ (halo 交换 SpMV,见
 :ref:`op-distributed-matvec`)。
 
 **API** :meth:`~torch_sla.SparseTensor.__matmul__`。
@@ -699,8 +699,8 @@ condition_number
 
 .. _op-predicates:
 
-is_symmetric / is_positive_definite
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+判定谓词 is_symmetric / is_positive_definite
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``A.is_symmetric() -> bool``  ·  ``A.is_positive_definite() -> bool``
 
@@ -756,7 +756,7 @@ connected_components
 单一稠密带意味着只有一个。
 
 **可用于** :class:`~torch_sla.SparseTensor`、
-:class:`~torch_sla.DSparseTensor`(见 :ref:`op-distributed-cc`)。
+:class:`~torch_sla.DSparseTensor`\ (见 :ref:`op-distributed-cc`)。
 
 **API** :meth:`~torch_sla.SparseTensor.connected_components`。
 
@@ -791,7 +791,7 @@ matplotlib 图。本页全程使用的输入/输出可视化就是它。
    A = SparseTensor(val, row, col, (n*n, n*n))
    A.spy(title="2D Poisson (5-point stencil)")
 
-**输入 / 输出可视化** 这*就是*那个可视化原语:
+**输入 / 输出可视化** 这\ *就是*\ 那个可视化原语:
 
 .. list-table::
    :widths: 50 50
@@ -847,7 +847,7 @@ partition
 最小化;对每个 rank 所拥有的行做 ``A.spy()``,会看到一块近似块对角的切片
 外加一条细窄的 halo。
 
-**可用于** :class:`~torch_sla.DSparseTensor`(类方法)。另见
+**可用于** :class:`~torch_sla.DSparseTensor`\ (类方法)。另见
 :meth:`~torch_sla.DSparseTensor.partition_batch`、
 :meth:`~torch_sla.DSparseTensor.from_global_distributed`。
 
@@ -931,8 +931,8 @@ distributed solve
 
 .. _op-distributed-cc:
 
-distributed connected_components
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+分布式 connected_components
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``D.connected_components() -> (labels, n_components)``
 

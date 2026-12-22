@@ -78,6 +78,45 @@ Single node, multiple GPUs
 ``--standalone`` runs a single-node rendezvous on a free local port; no
 addresses to configure.
 
+On single-node **CPU / gloo** runs, prefer explicit loopback rendezvous
+(``--master_addr=127.0.0.1 --master_port=<port>``) over ``--standalone`` (which
+hands ``socket.getfqdn()`` to ``c10d`` and can hang on hosts whose FQDN does
+not resolve to loopback), and pin ``GLOO_SOCKET_IFNAME`` to the host loopback
+interface. Without ``GLOO_SOCKET_IFNAME``, Gloo binds the first address
+returned by ``getaddrinfo(socket.gethostname())``, which can be a non-loopback
+interface whose order varies with network state; on macOS with the Application
+Firewall enabled, incoming traffic on non-loopback interfaces stalls after TCP
+connect for unsigned or ad-hoc-signed Python builds (such as ``uv``-managed
+Python) and hangs ``init_process_group``:
+
+.. code-block:: bash
+
+   # macOS
+   GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 \
+       --nproc_per_node=4 ...
+   # Linux
+   GLOO_SOCKET_IFNAME=lo  torchrun --master_addr=127.0.0.1 --master_port=29500 \
+       --nproc_per_node=4 ...
+
+For clean teardown, call ``dist.barrier()`` before
+``dist.destroy_process_group()`` so peers finish all collectives before tearing
+down the group. Note that on Linux with PyTorch 2.10--2.16 and Python < 3.14,
+a rank that used ``DTensor`` over Gloo can still intermittently exit with
+``SIGABRT`` (``-6``, ``terminate called without an active exception``) after a
+correct run completes: this is an upstream PyTorch defect
+(``pytorch/pytorch#179238``, fix pending in ``pytorch/pytorch#205282``) because
+``ProcessGroupGloo`` does not stop its background ``runLoop`` threads in
+``destroy_process_group()`` while ``DTensor`` caches retain a reference to the
+process group into ``Py_FinalizeEx``. Calling ``dist.barrier()`` alone only
+synchronises peers; dropping local distributed objects (``DSparseTensor``,
+``DTensor``, ``DeviceMesh``), calling ``dist.destroy_process_group()``,
+running ``gc.collect()``, and pausing briefly (e.g. ``time.sleep(0.05)``)
+before exit lowers the chance of hitting this upstream abort without
+guaranteeing against it. (In short-lived worker processes, flushing
+``stdout``/``stderr`` and exiting via ``os._exit(0)`` skips ``Py_FinalizeEx``
+and avoids the abort completely, at the cost of bypassing ``atexit`` handlers,
+profilers/coverage hooks, and Python finalizers.)
+
 Multiple nodes
 ~~~~~~~~~~~~~~~
 

@@ -7,17 +7,44 @@ row-sharded matvec, Krylov solves, LOBPCG eigsh, and persistence.
 
 ```bash
 chmod +x launch.sh
-./launch.sh all 4          # run every example with 4 procs
+./launch.sh all 4          # run every example with 4 procs (picks a free local port)
 
-# or one at a time
-torchrun --standalone --nproc_per_node=4 distributed_matvec.py
-torchrun --standalone --nproc_per_node=4 distributed_solve.py
-torchrun --standalone --nproc_per_node=4 distributed_eigsh.py
-torchrun --standalone --nproc_per_node=4 distributed_persistence.py
+# or one at a time (macOS: GLOO_SOCKET_IFNAME=lo0; Linux: GLOO_SOCKET_IFNAME=lo)
+GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_matvec.py
+GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_solve.py
+GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_eigsh.py
+GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_persistence.py
 ```
 
 The examples use `gloo` so they work on CPU-only machines. Swap to
 `nccl` (`dist.init_process_group(backend="nccl")`) for multi-GPU.
+
+> **Single-node Gloo note (macOS / Linux):**
+>
+> - **Rendezvous & loopback interface:** `torchrun --standalone` passes
+>   `socket.getfqdn()` to `c10d` and can hang on hosts whose FQDN does not
+>   resolve to loopback; pass `--master_addr=127.0.0.1 --master_port=<port>`
+>   for reliable single-machine launches (`./launch.sh` picks a free port
+>   automatically). Likewise, `MASTER_ADDR=127.0.0.1` only governs the
+>   rendezvous store: when `GLOO_SOCKET_IFNAME` is unset, Gloo binds the first
+>   address returned by `getaddrinfo(socket.gethostname())`, which can be a
+>   non-loopback interface whose order changes across network states. On macOS
+>   with the Application Firewall enabled, incoming traffic on non-loopback
+>   interfaces stalls after TCP connect for unsigned or ad-hoc-signed Python
+>   builds (such as `uv`-managed Python). Set `GLOO_SOCKET_IFNAME=lo0` on macOS
+>   or `GLOO_SOCKET_IFNAME=lo` on Linux (`./launch.sh` sets this when unset).
+> - **Linux teardown note (`pytorch/pytorch#179238`):** On Linux with PyTorch
+>   2.10–2.16 and Python < 3.14, a rank using `DTensor` over Gloo may
+>   intermittently exit with `SIGABRT` (`-6`, `terminate called without an
+>   active exception`) *after* a correct run completes. Upstream
+>   `ProcessGroupGloo` does not stop its background `runLoop` threads in
+>   `destroy_process_group()` (fix pending in `pytorch/pytorch#205282`) while
+>   `DTensor` caches retain references to the process group into
+>   `Py_FinalizeEx`. Calling `dist.barrier()` synchronises peers before
+>   teardown; additionally dropping local distributed objects, calling
+>   `dist.destroy_process_group()`, running `gc.collect()`, and briefly
+>   yielding the GIL (`time.sleep(0.05)`) before exit reduces the chance of
+>   this upstream abort (though it does not guarantee eliminating it).
 
 ## Examples
 
