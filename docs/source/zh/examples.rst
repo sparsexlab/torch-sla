@@ -545,13 +545,15 @@ SparseTensorList
 
 .. code-block:: python
 
-   from torch_sla import DSparseTensor
+   from torch.distributed.device_mesh import init_device_mesh
+   from torch_sla import SparseTensor, DSparseTensor
 
-   D = DSparseTensor(val, row, col, (16, 16), num_partitions=2)
+   A = SparseTensor(val, row, col, (16, 16))
+   mesh = init_device_mesh("cpu", (2,))          # 2 个子域，每 rank 一个
+   D = DSparseTensor.partition(A, mesh, partition_method="metis")
 
-   for i in range(D.num_partitions):
-       p = D[i]
-       # p.num_owned, p.num_halo, p.num_local
+   # 每个 rank 拥有一块行 + 邻居的薄 halo；owned/halo 簿记一次算好缓存在 D.spec 上。
+   print(D.num_partitions)                        # 2
 
 ----
 
@@ -571,7 +573,8 @@ SparseTensorList
 .. code-block:: python
 
    import torch
-   from torch_sla import DSparseTensor
+   from torch.distributed.device_mesh import init_device_mesh
+   from torch_sla import SparseTensor, DSparseTensor
 
    def create_2d_poisson(nx, ny):
        N = nx * ny
@@ -588,10 +591,13 @@ SparseTensorList
                    rows.append(idx); cols.append(idx - nx); vals.append(-1.0)
                if i < ny - 1:
                    rows.append(idx); cols.append(idx + nx); vals.append(-1.0)
-       return (torch.tensor(vals), torch.tensor(rows), torch.tensor(cols), (N, N))
+       return (torch.tensor(vals, dtype=torch.float64),
+               torch.tensor(rows), torch.tensor(cols), (N, N))
 
    val, row, col, shape = create_2d_poisson(4, 4)
-   D = DSparseTensor(val, row, col, shape, num_partitions=2)
+   A = SparseTensor(val, row, col, shape)
+   mesh = init_device_mesh("cpu", (2,))
+   D = DSparseTensor.partition(A, mesh)
 
 ----
 
@@ -615,13 +621,16 @@ SparseTensorList
 
 .. code-block:: python
 
-   from torch_sla import DSparseTensor
+   from torch.distributed.device_mesh import init_device_mesh
+   from torch_sla import SparseTensor, DSparseTensor
 
-   D = DSparseTensor(val, row, col, shape, num_partitions=2)
+   A = SparseTensor(val, row, col, shape)
+   mesh = init_device_mesh("cpu", (2,))
+   D = DSparseTensor.partition(A, mesh)
+
    x_global = torch.arange(16, dtype=torch.float64)
-
-   x_local = D.scatter_local(x_global)
-   x_gathered = D.gather_global(x_local)
+   x_sharded = D.scatter(x_global)        # 全局向量 -> DTensor[Shard(0)]
+   x_gathered = x_sharded.full_tensor()   # 收集回全局向量
 
 ----
 
@@ -648,7 +657,7 @@ Halo 交换
 ::
 
    之前: P0=[x0,x1,x2,x3,?], P1=[x4,x5,x6,x7,?]
-                        ↓ halo_exchange_local()
+                        ↓ halo 交换（在 D @ x 内部自动执行）
    之后: P0=[x0,x1,x2,x3,x4], P1=[x4,x5,x6,x7,x3]
 
 **为什么需要：** 对于 :math:`y_3 = \sum_j A_{3,j} x_j`，节点3需要来自P1的 :math:`x_4`。
@@ -657,12 +666,15 @@ Halo 交换
 
 .. code-block:: python
 
-   from torch_sla import DSparseTensor
+   from torch.distributed.device_mesh import init_device_mesh
+   from torch_sla import SparseTensor, DSparseTensor
 
-   D = DSparseTensor(val, row, col, shape, num_partitions=4)
-   x_list = [torch.randn(D[i].num_local) for i in range(D.num_partitions)]
+   A = SparseTensor(val, row, col, shape)
+   mesh = init_device_mesh("cpu", (4,))
+   D = DSparseTensor.partition(A, mesh)
 
-   D.halo_exchange_local(x_list)
+   x = D.scatter(torch.randn(A.shape[0], dtype=torch.float64))
+   y = (D @ x).full_tensor()   # SpMV：ghost（halo）值在内部自动交换
 
 ----
 
@@ -1066,12 +1078,14 @@ CUDA上的后端选择
 
 .. code-block:: python
 
-   from torch_sla import DSparseTensor
+   from torch.distributed.device_mesh import init_device_mesh
+   from torch_sla import SparseTensor, DSparseTensor
 
-   # 创建分布式稀疏张量
-   D = DSparseTensor(val, row, col, (n, n), num_partitions=4)
+   A = SparseTensor(val, row, col, (n, n))
+   mesh = init_device_mesh("cpu", (4,))
+   D = DSparseTensor.partition(A, mesh)
 
-   # 计算行列式（会收集所有分区）
+   # 行列式在分解前会把各分片汇聚到单个 rank
    det = D.det()  # 警告：需要数据收集
 
 **数值考量：**
@@ -1226,7 +1240,7 @@ SVD（奇异值分解）
 
 **与特征值的关系：**
 
-- :math:`\sigma_i^2` 是 :math:`A^T A`（或 :math:`A A^T`）的特征值
+- :math:`\sigma_i^2` 是 :math:`A^T A`\ （或 :math:`A A^T`）的特征值
 - :math:`v_i` 是 :math:`A^T A` 的特征向量
 - :math:`u_i` 是 :math:`A A^T` 的特征向量
 

@@ -31,10 +31,10 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
 def _build_multicomponent(N: int, ncomp: int):
@@ -72,111 +72,92 @@ def _canon(labels: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _cc_worker(rank, world_size, port, part, N, ncomp, out_queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
-    try:
-        from torch.distributed.device_mesh import init_device_mesh
+def _cc_worker(rank, world_size, part, N, ncomp):
+    from torch.distributed.device_mesh import init_device_mesh
 
-        from torch_sla import DSparseTensor, SparseTensor
-        from torch_sla.distributed.collectives import gather_owned_to_global
+    from torch_sla import DSparseTensor, SparseTensor
+    from torch_sla.distributed.collectives import gather_owned_to_global
 
-        val, row, col, shape, comp = _build_multicomponent(N, ncomp)
-        A = SparseTensor(val, row, col, shape)
-        mesh = init_device_mesh("cpu", (world_size,))
-        if part == "rcb":
-            # 2-D folded coords (node i at (i mod 12, i div 12)) so the
-            # recursive-coordinate-bisection cuts interleave node ids
-            # across ranks -> a genuinely NON-MONOTONE owned set. A coord
-            # whose first axis is arange(N) would bisect into contiguous
-            # blocks and reproduce the ``simple`` partition, never
-            # exercising the boundary-label halo exchange between
-            # non-contiguous owned slices.
-            idx = torch.arange(N)
-            coords = torch.stack(
-                [(idx % 12).to(torch.float64),
-                 (idx // 12).to(torch.float64)], dim=1)
-            D = DSparseTensor.partition(
-                A, mesh, partition_method="rcb", coords=coords)
-        else:
-            D = DSparseTensor.partition(A, mesh, partition_method=part)
+    val, row, col, shape, comp = _build_multicomponent(N, ncomp)
+    A = SparseTensor(val, row, col, shape)
+    mesh = init_device_mesh("cpu", (world_size,))
+    if part == "rcb":
+        # 2-D folded coords (node i at (i mod 12, i div 12)) so the
+        # recursive-coordinate-bisection cuts interleave node ids
+        # across ranks -> a genuinely NON-MONOTONE owned set. A coord
+        # whose first axis is arange(N) would bisect into contiguous
+        # blocks and reproduce the ``simple`` partition, never
+        # exercising the boundary-label halo exchange between
+        # non-contiguous owned slices.
+        idx = torch.arange(N)
+        coords = torch.stack(
+            [(idx % 12).to(torch.float64),
+             (idx // 12).to(torch.float64)], dim=1)
+        D = DSparseTensor.partition(
+            A, mesh, partition_method="rcb", coords=coords)
+    else:
+        D = DSparseTensor.partition(A, mesh, partition_method=part)
 
-        labels_owned, ncc = D.connected_components_distributed_shard()
-        partition = D._spec.placement.partition
-        owned = partition.owned_nodes.to(torch.int64)
-        labels_g = gather_owned_to_global(
-            owned, labels_owned.to(torch.float64), N).to(torch.int64)
+    labels_owned, ncc = D.connected_components_distributed_shard()
+    partition = D._spec.placement.partition
+    owned = partition.owned_nodes.to(torch.int64)
+    labels_g = gather_owned_to_global(
+        owned, labels_owned.to(torch.float64), N).to(torch.int64)
 
-        import scipy.sparse as sp
-        from scipy.sparse.csgraph import connected_components as scc
-        A_sp = sp.coo_matrix(
-            (val.numpy(), (row.numpy(), col.numpy())), shape=shape).tocsr()
-        n_ref, lab_ref = scc(A_sp, directed=False)
-        lab_ref = torch.from_numpy(lab_ref)
-        match = bool(torch.equal(_canon(labels_g), _canon(lab_ref))) and ncc == n_ref
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components as scc
+    A_sp = sp.coo_matrix(
+        (val.numpy(), (row.numpy(), col.numpy())), shape=shape).tocsr()
+    n_ref, lab_ref = scc(A_sp, directed=False)
+    lab_ref = torch.from_numpy(lab_ref)
+    match = bool(torch.equal(_canon(labels_g), _canon(lab_ref))) and ncc == n_ref
 
-        # ``owned_nodes`` is always sorted ASCENDING within a rank
-        # (built via nonzero()); "non-monotone" means the owned set is
-        # not a single contiguous arange block, i.e. rank-order
-        # concatenation would permute the global vector.
-        nonmono = (
-            not bool(torch.equal(
-                owned,
-                torch.arange(int(owned.min()), int(owned.max()) + 1)))
-            if owned.numel() > 1 else False
-        )
+    # ``owned_nodes`` is always sorted ASCENDING within a rank
+    # (built via nonzero()); "non-monotone" means the owned set is
+    # not a single contiguous arange block, i.e. rank-order
+    # concatenation would permute the global vector.
+    nonmono = (
+        not bool(torch.equal(
+            owned,
+            torch.arange(int(owned.min()), int(owned.max()) + 1)))
+        if owned.numel() > 1 else False
+    )
 
-        out_queue.put({"rank": rank, "ncc": ncc, "n_ref": int(n_ref),
-                       "match": match, "nonmono": nonmono})
-    finally:
-        dist.destroy_process_group()
+    return {"rank": rank, "ncc": ncc, "n_ref": int(n_ref),
+            "match": match, "nonmono": nonmono}
 
 
-@pytest.mark.parametrize("part,world_size,port", [
-    ("simple", 2, 29631),
-    ("simple", 4, 29632),
-    ("rcb",    4, 29633),
+@pytest.mark.parametrize("part,world_size", [
+    ("simple", 2),
+    ("simple", 4),
+    ("rcb",    4),
 ])
 @pytest.mark.skipif(
     not hasattr(dist, "is_available") or not dist.is_available(),
     reason="torch.distributed not available",
 )
-def test_shard_connected_components_matches_scipy(part, world_size, port):
+def test_shard_connected_components_matches_scipy(part, world_size):
     """Distributed connected components must reproduce scipy.csgraph's
     component partition on a multi-component graph whose components are
     split across every rank. Rank-count invariant + non-monotone rcb."""
     N, ncomp = 60, 5
-    ctx = mp.get_context("spawn")
-    out_queue = ctx.Queue()
-    procs = []
-    try:
-        for rank in range(world_size):
-            p = ctx.Process(target=_cc_worker,
-                            args=(rank, world_size, port, part, N, ncomp,
-                                  out_queue))
-            p.start()
-            procs.append(p)
-        results = [out_queue.get(timeout=180) for _ in range(world_size)]
-        for p in procs:
-            p.join(timeout=180)
-            assert p.exitcode == 0, f"rank exited with {p.exitcode}"
+    results = run_multiprocess(
+        _cc_worker,
+        world_size=world_size,
+        args=(part, N, ncomp),
+        timeout=180.0,
+    )
 
-        for r in results:
-            assert r["ncc"] == r["n_ref"] == ncomp, \
-                f"{part}/rank {r['rank']}: ncc={r['ncc']} ref={r['n_ref']}"
-            assert r["match"], \
-                f"{part}/rank {r['rank']}: labelling differs from scipy"
-        if part == "rcb":
-            assert any(r["nonmono"] for r in results), \
-                "rcb partition is rank-monotone; non-monotone path not exercised"
-    finally:
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
+    for r in results:
+        assert r["ncc"] == r["n_ref"] == ncomp, \
+            f"{part}/rank {r['rank']}: ncc={r['ncc']} ref={r['n_ref']}"
+        assert r["match"], \
+            f"{part}/rank {r['rank']}: labelling differs from scipy"
+    if part == "rcb":
+        assert any(r["nonmono"] for r in results), \
+            "rcb partition is rank-monotone; non-monotone path not exercised"
 
 
 if __name__ == "__main__":
-    test_shard_connected_components_matches_scipy("rcb", 4, 29633)
+    test_shard_connected_components_matches_scipy("rcb", 4)
     print("OK")

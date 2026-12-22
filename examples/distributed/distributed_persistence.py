@@ -9,20 +9,20 @@ inspector processes can read via ``torch_sla.load_metadata`` /
 
 Run::
 
-    torchrun --standalone --nproc_per_node=4 distributed_persistence.py
+    # macOS: GLOO_SOCKET_IFNAME=lo0, Linux: GLOO_SOCKET_IFNAME=lo
+    GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 \
+        --nproc_per_node=4 distributed_persistence.py
 """
 
+import gc
 import os
 import shutil
+import time
 import torch
 import torch.distributed as dist
 
 
-def main():
-    dist.init_process_group(backend="gloo")
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-
+def _run(rank: int, world_size: int) -> None:
     from torch.distributed.device_mesh import init_device_mesh
     from torch_sla import DSparseTensor, SparseTensor, load_metadata
 
@@ -65,7 +65,21 @@ def main():
         assert err == 0.0, "persistence drift"
         print("\nLoad round-trip verified.")
 
-    dist.destroy_process_group()
+
+def main():
+    dist.init_process_group(backend="gloo")
+    ok = False
+    try:
+        _run(dist.get_rank(), dist.get_world_size())
+        ok = True
+    finally:
+        if ok:
+            dist.barrier()
+        dist.destroy_process_group()
+        gc.collect()
+        # Give surviving Gloo runLoop threads a brief GIL-free window to park
+        # before interpreter exit (pytorch/pytorch#179238).
+        time.sleep(0.05)
 
 
 if __name__ == "__main__":

@@ -15,63 +15,55 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _elementwise_worker(rank: int, world_size: int, port: int,
-                        out_queue: mp.Queue) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo",
-                            rank=rank, world_size=world_size)
-    try:
-        from torch_sla import SparseTensor
-        from torch_sla.datasets import Synthetic
+def _elementwise_worker(rank: int, world_size: int) -> dict:
+    from torch_sla import SparseTensor
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world_size)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world_size)
 
-        # ---- scalar arithmetic ----
-        results = {
-            "rank":           rank,
-            "shape":          tuple(D.shape),
-            # After every op, fold to a scalar (sum of stored values)
-            # so we can cheaply check parity across ranks.
-            "add_scalar":     float((D + 1.5).sum().item()),
-            "radd_scalar":    float((1.5 + D).sum().item()),
-            "sub_scalar":     float((D - 0.5).sum().item()),
-            "rsub_scalar":    float((1.0 - D).sum().item()),
-            "mul_scalar":     float((D * 2.0).sum().item()),
-            "rmul_scalar":    float((2.0 * D).sum().item()),
-            "div_scalar":     float((D / 0.5).sum().item()),
-            "pow_scalar":     float((D ** 2).sum().item()),
-            "neg":            float((-D).sum().item()),
-            "abs":            float(D.abs().sum().item()),
-            "sqrt_of_abs":    float(D.abs().sqrt().sum().item()),
-            "square":         float(D.square().sum().item()),
-            "exp":            float(D.exp().sum().item()),
-        }
+    # ---- scalar arithmetic ----
+    results = {
+        "rank":           rank,
+        "shape":          tuple(D.shape),
+        # After every op, fold to a scalar (sum of stored values)
+        # so we can cheaply check parity across ranks.
+        "add_scalar":     float((D + 1.5).sum().item()),
+        "radd_scalar":    float((1.5 + D).sum().item()),
+        "sub_scalar":     float((D - 0.5).sum().item()),
+        "rsub_scalar":    float((1.0 - D).sum().item()),
+        "mul_scalar":     float((D * 2.0).sum().item()),
+        "rmul_scalar":    float((2.0 * D).sum().item()),
+        "div_scalar":     float((D / 0.5).sum().item()),
+        "pow_scalar":     float((D ** 2).sum().item()),
+        "neg":            float((-D).sum().item()),
+        "abs":            float(D.abs().sum().item()),
+        "sqrt_of_abs":    float(D.abs().sqrt().sum().item()),
+        "square":         float(D.square().sum().item()),
+        "exp":            float(D.exp().sum().item()),
+    }
 
-        # ---- same-spec DSparseTensor + DSparseTensor ----
-        D2 = D * 3.0
-        D_sum = D + D2  # = 4D in stored-value land
-        results["same_spec_add"] = float(D_sum.sum().item())
-        results["same_spec_sub"] = float((D2 - D).sum().item())  # = 2D
+    # ---- same-spec DSparseTensor + DSparseTensor ----
+    D2 = D * 3.0
+    D_sum = D + D2  # = 4D in stored-value land
+    results["same_spec_add"] = float(D_sum.sum().item())
+    results["same_spec_sub"] = float((D2 - D).sum().item())  # = 2D
 
-        # ---- result is still a DSparseTensor with same spec ----
-        results["sum_is_dsparse_friendly"] = (
-            type(D_sum).__name__ == "DSparseTensor"
-            and D_sum.shape == D.shape
-            and D_sum._spec is D._spec
-        )
+    # ---- result is still a DSparseTensor with same spec ----
+    results["sum_is_dsparse_friendly"] = (
+        type(D_sum).__name__ == "DSparseTensor"
+        and D_sum.shape == D.shape
+        and D_sum._spec is D._spec
+    )
 
-        out_queue.put(results)
-    finally:
-        dist.destroy_process_group()
+    return results
 
 
 @pytest.mark.skipif(
@@ -109,22 +101,7 @@ def test_dsparse_elementwise_2procs():
         "same_spec_sub": _sum(A * 3.0 - A),
     }
 
-    world_size = 2
-    port = 29630
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_elementwise_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=120)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_elementwise_worker, world_size=2, timeout=120.0)
 
     for r in results:
         assert r["sum_is_dsparse_friendly"], \

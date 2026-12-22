@@ -21,7 +21,6 @@ import tempfile
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 # ``torch_sla.io`` imports fine without safetensors (it flips
 # SAFETENSORS_AVAILABLE to False) and only raises when a persistence call is
@@ -32,93 +31,78 @@ pytest.importorskip("safetensors",
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _save_then_load_worker(rank: int, world_size: int, port: int,
-                           shared_dir: str,
-                           out_queue: mp.Queue) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo",
-                            rank=rank, world_size=world_size)
-    try:
-        from torch.distributed.device_mesh import init_device_mesh
-        from torch_sla import DSparseTensor, SparseTensor, load_metadata
-        from torch_sla.datasets import Synthetic
+def _save_then_load_worker(rank: int, world_size: int,
+                           shared_dir: str) -> dict:
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch_sla import DSparseTensor, SparseTensor, load_metadata
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        mesh = init_device_mesh("cpu", (world_size,))
-        D = DSparseTensor.partition(A, mesh, partition_method="simple")
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    mesh = init_device_mesh("cpu", (world_size,))
+    D = DSparseTensor.partition(A, mesh, partition_method="simple")
 
-        torch.manual_seed(0)
-        x_global = torch.randn(A.shape[0], dtype=torch.float64)
-        x_dt = D.scatter(x_global)
-        y_ref = (D @ x_dt).full_tensor()
+    torch.manual_seed(0)
+    x_global = torch.randn(A.shape[0], dtype=torch.float64)
+    x_dt = D.scatter(x_global)
+    y_ref = (D @ x_dt).full_tensor()
 
-        # ---- save this rank's shard ----
-        D.save(shared_dir)
-        dist.barrier()  # ensure all writes complete before any load
+    # ---- save this rank's shard ----
+    D.save(shared_dir)
+    dist.barrier()  # ensure all writes complete before any load
 
-        if rank == 0:
-            meta = load_metadata(shared_dir)
-            assert meta["format"] == "dsparse_tensor"
-            assert meta["num_partitions"] == world_size
-            assert tuple(meta["shape"]) == tuple(A.shape)
+    if rank == 0:
+        meta = load_metadata(shared_dir)
+        assert meta["format"] == "dsparse_tensor"
+        assert meta["num_partitions"] == world_size
+        assert tuple(meta["shape"]) == tuple(A.shape)
 
-        # ---- load this rank's shard back ----
-        D2 = DSparseTensor.load(shared_dir, mesh=mesh)
-        y_loaded = (D2 @ D2.scatter(x_global)).full_tensor()
-        err = float((y_loaded - y_ref).abs().max().item())
+    # ---- load this rank's shard back ----
+    D2 = DSparseTensor.load(shared_dir, mesh=mesh)
+    y_loaded = (D2 @ D2.scatter(x_global)).full_tensor()
+    err = float((y_loaded - y_ref).abs().max().item())
 
-        # ---- topology checks on the reloaded shard ----
-        assert D2.shape == D.shape, f"shape drift: {D2.shape} vs {D.shape}"
-        assert D2.nnz == D.nnz, f"nnz drift: {D2.nnz} vs {D.nnz}"
-        assert D2.global_nnz() == D.global_nnz()
+    # ---- topology checks on the reloaded shard ----
+    assert D2.shape == D.shape, f"shape drift: {D2.shape} vs {D.shape}"
+    assert D2.nnz == D.nnz, f"nnz drift: {D2.nnz} vs {D.nnz}"
+    assert D2.global_nnz() == D.global_nnz()
 
-        out_queue.put({
-            "rank": rank,
-            "matvec_err": err,
-            "shape": tuple(D2.shape),
-            "nnz_match": (D2.nnz == D.nnz),
-        })
-    finally:
-        dist.destroy_process_group()
+    return {
+        "rank": rank,
+        "matvec_err": err,
+        "shape": tuple(D2.shape),
+        "nnz_match": (D2.nnz == D.nnz),
+    }
 
 
-def _load_pre_sharded_worker(rank: int, world_size: int, port: int,
-                             shared_dir: str,
-                             out_queue: mp.Queue) -> None:
+def _load_pre_sharded_worker(rank: int, world_size: int,
+                             shared_dir: str) -> dict:
     """Load a directory that was written by a single-process
     ``save_sparse_sharded`` -- verify multi-rank can read it fine."""
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo",
-                            rank=rank, world_size=world_size)
-    try:
-        from torch.distributed.device_mesh import init_device_mesh
-        from torch_sla import DSparseTensor, SparseTensor
-        from torch_sla.datasets import Synthetic
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch_sla import DSparseTensor, SparseTensor
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        mesh = init_device_mesh("cpu", (world_size,))
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    mesh = init_device_mesh("cpu", (world_size,))
 
-        # Reference: partition in-memory.
-        D_ref = DSparseTensor.partition(A, mesh, partition_method="simple")
+    # Reference: partition in-memory.
+    D_ref = DSparseTensor.partition(A, mesh, partition_method="simple")
 
-        torch.manual_seed(0)
-        x_global = torch.randn(A.shape[0], dtype=torch.float64)
-        y_ref = (D_ref @ D_ref.scatter(x_global)).full_tensor()
+    torch.manual_seed(0)
+    x_global = torch.randn(A.shape[0], dtype=torch.float64)
+    y_ref = (D_ref @ D_ref.scatter(x_global)).full_tensor()
 
-        # Load from the pre-sharded directory.
-        D2 = DSparseTensor.load(shared_dir, mesh=mesh)
-        y_loaded = (D2 @ D2.scatter(x_global)).full_tensor()
-        err = float((y_loaded - y_ref).abs().max().item())
+    # Load from the pre-sharded directory.
+    D2 = DSparseTensor.load(shared_dir, mesh=mesh)
+    y_loaded = (D2 @ D2.scatter(x_global)).full_tensor()
+    err = float((y_loaded - y_ref).abs().max().item())
 
-        out_queue.put({"rank": rank, "matvec_err": err})
-    finally:
-        dist.destroy_process_group()
+    return {"rank": rank, "matvec_err": err}
 
 
 @pytest.mark.skipif(
@@ -128,23 +112,13 @@ def _load_pre_sharded_worker(rank: int, world_size: int, port: int,
 def test_dsparse_save_then_load_2procs():
     """Each rank writes its own shard; each rank reads its own shard."""
     world_size = 2
-    port = 29580
     with tempfile.TemporaryDirectory() as td:
-        ctx = mp.get_context("spawn")
-        q: mp.Queue = ctx.Queue()
-        procs = [ctx.Process(target=_save_then_load_worker,
-                             args=(rank, world_size, port, td, q))
-                 for rank in range(world_size)]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(timeout=120)
-
-        results = []
-        while not q.empty():
-            results.append(q.get())
-        assert len(results) == world_size, \
-            f"Expected {world_size} results, got {len(results)}"
+        results = run_multiprocess(
+            _save_then_load_worker,
+            world_size=world_size,
+            args=(td,),
+            timeout=120.0,
+        )
 
         for r in results:
             assert r["matvec_err"] == 0.0, \
@@ -162,7 +136,6 @@ def test_load_presharded_2procs():
     """``save_sparse_sharded`` single-process produces a directory that
     ``load_dsparse`` can consume from each rank."""
     world_size = 2
-    port = 29582
     with tempfile.TemporaryDirectory() as td:
         # ---- single-process partition + write ----
         from torch_sla import SparseTensor
@@ -173,20 +146,12 @@ def test_load_presharded_2procs():
                            partition_method="simple")
 
         # ---- multi-process load + verify ----
-        ctx = mp.get_context("spawn")
-        q: mp.Queue = ctx.Queue()
-        procs = [ctx.Process(target=_load_pre_sharded_worker,
-                             args=(rank, world_size, port, td, q))
-                 for rank in range(world_size)]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(timeout=120)
-
-        results = []
-        while not q.empty():
-            results.append(q.get())
-        assert len(results) == world_size
+        results = run_multiprocess(
+            _load_pre_sharded_worker,
+            world_size=world_size,
+            args=(td,),
+            timeout=120.0,
+        )
 
         for r in results:
             assert r["matvec_err"] == 0.0, \
