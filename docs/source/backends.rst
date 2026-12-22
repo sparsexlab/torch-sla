@@ -114,7 +114,7 @@ The current backend lineup and what each supports:
 ----
 
 The STRUMPACK backend
---------------------
+---------------------
 
 ``backend="strumpack"`` is a **portable multifrontal sparse direct
 solver**. Unlike cuDSS (which is NVIDIA CUDA only), STRUMPACK runs on
@@ -360,7 +360,7 @@ which OS each one builds on today.
 ----
 
 When ``backend="auto"`` picks what
----------------------------------
+----------------------------------
 
 * **NVIDIA CUDA tensors**: try ``cudss`` (best direct solver) ->
   ``pytorch`` (iterative fallback).
@@ -632,7 +632,7 @@ for the iterative ones. The gap is structural, not a bug:
 * **Direct** solvers factor the matrix (``LU`` / ``Cholesky`` / ``LDL``) and
   back-substitute. The result is *exact up to floating-point round-off* --
   for a well-conditioned ``float64`` system the relative residual sits near
-  machine epsilon (``~1e-14``..``1e-16``). There is no convergence knob; you
+  machine epsilon (``~1e-14`` to ``~1e-16``). There is no convergence knob; you
   pay the factorization cost once and get a fully accurate answer.
 * **Iterative** solvers (CG, BiCGStab, GMRES, ...) refine a guess until the
   residual ``‖Ax − b‖ / ‖b‖`` drops below a *tolerance* you set (``atol`` /
@@ -703,7 +703,7 @@ overlay it on the same axes.
 
    **Accuracy.** The relative residual :math:`\|Ax-b\| / \|b\|` for the *same*
    solves. This is the structural gap above made visible: the direct backends
-   sit near machine precision (``~1e-13``..``1e-14``), while the iterative ones
+   sit near machine precision (``~1e-13`` to ``~1e-14``), while the iterative ones
    plateau at their stopping tolerance -- the speed advantage of iterative
    solvers is bought with these digits of accuracy.
 
@@ -936,8 +936,8 @@ and on vector Laplacians with coefficient jumps.
 
 ----
 
-Future backends (roadmap)
--------------------------
+Backend status and roadmap
+--------------------------
 
 The table below tracks AMG and candidate future backends:
 
