@@ -871,9 +871,12 @@ succeed on every path.
    * - :func:`~torch_sla.nonlinear_solve`, ``SparseTensor.nonlinear_solve()``
      - Raises ``RuntimeError``
      - Implicit-function adjoint runs outside the autograd graph.
-   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``eigs()``, ``svd()``
+   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``svd()``
      - Raises ``RuntimeError``
      - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``1x1`` ``eigsh()`` has a structurally constant eigenvector and stays exact to arbitrary order).
+   * - ``SparseTensor.eigs()`` (non-Hermitian, ``n <= 1024``)
+     - Supported
+     - Uses native ``torch.linalg.eig`` autograd (symmetric/Hermitian inputs dispatch to ``eigsh()`` above; non-Hermitian ``n > 1024`` with ``requires_grad=True`` raises ``NotImplementedError``).
    * - ``SparseTensor @ dense``, ``dense @ SparseTensor``, element-wise ops and reductions
      - Supported
      - Native PyTorch autograd.

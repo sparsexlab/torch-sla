@@ -250,5 +250,143 @@ def test_dsparse_logdet_backward_2procs():
         assert r["grad_nonzero"] > 0, f"rank {r['rank']} grad all-zero"
 
 
+def _complex_hpd_tridiag(n: int = 6):
+    i = torch.arange(n)
+    row = torch.cat([i, i[:-1], i[1:]])
+    col = torch.cat([i, i[1:], i[:-1]])
+    u = 0.3 + 1.2j
+    val = torch.cat([
+        torch.full((n,), 4.5 + 0.0j, dtype=torch.complex128),
+        torch.full((n - 1,), u, dtype=torch.complex128),
+        torch.full((n - 1,), u.conjugate(), dtype=torch.complex128),
+    ])
+    return val, row, col, (n, n)
+
+
+def _complex_hpd_worker(rank: int, world: int, port: int, q: mp.Queue):
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
+    try:
+        from torch_sla import SparseTensor
+        from torch_sla.distributed import DSparseTensor
+        from torch_sla.distributed.solve import cg_shard
+
+        val, row, col, shape = _complex_hpd_tridiag(6)
+        A_sp = SparseTensor(val.clone(), row, col, shape)
+        D = DSparseTensor.from_global_distributed(
+            val.clone(), row, col, shape, rank=rank, world_size=world
+        )
+
+        # 1. Distributed CG on complex HPD
+        b_global = torch.tensor(
+            [1 + 2j, -0.5 + 1j, 2 - 0.3j, 0.7 + 0.9j, -1.2 - 0.4j, 0.3 + 1.5j],
+            dtype=torch.complex128,
+        )
+        owned = D._spec.placement.partition.owned_nodes.long()
+        x_owned = cg_shard(
+            D, b_global[owned], M_apply=lambda r: r,
+            atol=1e-12, rtol=1e-12, maxiter=200, verbose=False,
+        )
+        x_ref = torch.linalg.solve(A_sp.to_dense(), b_global)[owned]
+        cg_err = float((x_owned - x_ref).abs().max().item())
+
+        # 2. Distributed Hutchinson logdet forward & backward
+        D._local_tensor.values.requires_grad_(True)
+        ld = D.logdet(
+            method="hutchinson", num_probes=60, lanczos_iter=6,
+            distribution="rademacher", seed=0,
+        )
+        ld.backward()
+        local_g = D._local_tensor.values.grad.detach().clone()
+        l2g = D._spec.placement.partition.local_to_global.long()
+        g_row = l2g[D._local_tensor.row_indices.long()]
+        g_col = l2g[D._local_tensor.col_indices.long()]
+
+        # 3. Distributed eigsh returns real eigenvalues on complex HPD
+        D_ev = DSparseTensor.from_global_distributed(
+            val.clone(), row, col, shape, rank=rank, world_size=world
+        )
+        ev, _ = D_ev.eigsh(k=2, which="LA", maxiter=200, tol=1e-8)
+
+        q.put({
+            "rank": rank,
+            "cg_err": cg_err,
+            "ld": float(ld.item()),
+            "ld_dtype": str(ld.dtype),
+            "grad_entries": list(zip(g_row.tolist(), g_col.tolist(), local_g.tolist())),
+            "ev": ev.tolist(),
+            "ev_dtype": str(ev.dtype),
+        })
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available(),
+                    reason="torch.distributed not available")
+def test_dsparse_complex_hpd_cg_logdet_and_eigsh_2procs():
+    """2-rank complex HPD test: distributed CG, Hutchinson logdet forward
+    and off-diagonal Wirtinger gradient vs single-process, and distributed
+    eigsh real eigenvalues."""
+    import socket
+    from torch_sla import SparseTensor
+
+    val, row, col, shape = _complex_hpd_tridiag(6)
+    val_sp = val.clone().requires_grad_(True)
+    A_sp = SparseTensor(val_sp, row, col, shape)
+    ld_sp = A_sp.logdet(
+        method="hutchinson", num_probes=60, lanczos_iter=6,
+        distribution="rademacher", seed=0,
+    )
+    ld_sp.backward()
+    sp_grad = {
+        (int(r), int(c)): g
+        for r, c, g in zip(row.tolist(), col.tolist(), val_sp.grad.tolist())
+    }
+    exact_ev = torch.linalg.eigvalsh(A_sp.to_dense().detach())[-2:].flip(0).tolist()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    world_size = 2
+    ctx = mp.get_context("spawn")
+    q: mp.Queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_complex_hpd_worker, args=(rank, world_size, port, q))
+        for rank in range(world_size)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=180)
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+            pytest.fail("2-rank complex distributed worker timed out")
+        assert p.exitcode == 0, f"worker exited with code {p.exitcode}"
+
+    results = [q.get() for _ in range(world_size)]
+    dist_grad = {}
+    for r in results:
+        assert r["cg_err"] < 1e-10, f"rank {r['rank']} cg_err={r['cg_err']}"
+        assert r["ld_dtype"] == "torch.float64"
+        assert abs(r["ld"] - float(ld_sp.item())) < 1e-10
+        assert r["ev_dtype"] == "torch.float64"
+        for a, b in zip(r["ev"], exact_ev):
+            assert abs(a - b) < 1e-6
+        for gr, gc, gv in r["grad_entries"]:
+            dist_grad[(gr, gc)] = gv
+
+    assert set(dist_grad.keys()) == set(sp_grad.keys())
+    # Verify off-diagonal Wirtinger gradient (including imaginary sign) matches
+    # single-process closely.
+    for key, expected in sp_grad.items():
+        assert abs(dist_grad[key] - expected) < 1e-7, (
+            f"entry {key}: dist={dist_grad[key]} vs sp={expected}"
+        )
+    assert abs(dist_grad[(0, 1)].imag) > 1e-2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-xvs"])

@@ -70,20 +70,31 @@ def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor,
     entries are summed by ``coalesce`` (the factorization sees the assembled
     matrix); the autograd gradient is computed on the *original* COO row/col,
     so this reordering does not need to be tracked."""
+    from .._materialize import materialize_tensor
     A = torch.sparse_coo_tensor(
-        torch.stack([row, col], 0), val, shape).coalesce().to_sparse_csr()
+        torch.stack([row, col], 0), materialize_tensor(val.detach()), shape
+    ).coalesce().to_sparse_csr()
     return A.crow_indices(), A.col_indices(), A.values()
 
 
 # Thin pass-throughs to the autograd-free core primitives. The autograd
 # Function in ``linear_solve`` owns differentiation and calls these.
 def factor(crow: Tensor, col: Tensor, values: Tensor, n: int):
-    return _load_torch_strumpack().factor(crow, col, values, n)
+    from .._materialize import materialize_tensor
+    return _load_torch_strumpack().factor(
+        crow, col, materialize_tensor(values.detach(), contiguous=True), n
+    )
 
 
 def solve(fac, b: Tensor) -> Tensor:
-    return _load_torch_strumpack().solve(fac, b)
+    from .._materialize import materialize_tensor
+    return _load_torch_strumpack().solve(
+        fac, materialize_tensor(b.detach(), contiguous=True)
+    )
 
 
 def solve_transpose(fac, b: Tensor) -> Tensor:
-    return _load_torch_strumpack().solve_transpose(fac, b)
+    from .._materialize import materialize_tensor
+    return _load_torch_strumpack().solve_transpose(
+        fac, materialize_tensor(b.detach(), contiguous=True)
+    )

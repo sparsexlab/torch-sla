@@ -509,9 +509,10 @@ def _setup_pyamg(val, row, col, shape, backend, options):
         hierarchy = PyAMGHierarchy.from_coo(val, row, col, shape, **setup)
     else:
         import scipy.sparse as sp
+        from ._materialize import to_numpy
         # resolve a lazy conjugate or negative view, which .numpy() refuses
-        A = sp.coo_matrix((val.resolve_conj().resolve_neg().cpu().numpy(),
-                           (row.cpu().numpy(), col.cpu().numpy())), shape=shape).tocsr()
+        A = sp.coo_matrix((to_numpy(val),
+                           (to_numpy(row), to_numpy(col))), shape=shape).tocsr()
         # PyAMG's form of a system: dense block_size x block_size blocks, one per
         # pair of coupled nodes; smoothed aggregation then aggregates nodes.
         hierarchy = PyAMGHierarchy.from_scipy_csr(
@@ -531,7 +532,8 @@ def _near_null_space(B, n: int, *, complex_matrix: bool):
     complex vectors) for PyAMG, on the CPU."""
     import numpy as np
     if isinstance(B, Tensor):
-        B = B.detach().cpu().resolve_conj().resolve_neg().numpy()
+        from ._materialize import to_numpy
+        B = to_numpy(B)
     B = np.asarray(B)
     if not np.issubdtype(B.dtype, np.number):
         raise TypeError(f"near_null_space must be numeric, got {B.dtype}")

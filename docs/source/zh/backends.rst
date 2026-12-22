@@ -738,9 +738,12 @@ PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,�
    * - :func:`~torch_sla.nonlinear_solve` 、 ``SparseTensor.nonlinear_solve()``
      - 抛出 ``RuntimeError``
      - 隐函数伴随求解在计算图之外运行。
-   * - ``SparseTensor.det()`` 、 ``logdet(method="hutchinson")`` 、 ``eigsh()`` 、 ``eigs()`` 、 ``svd()``
+   * - ``SparseTensor.det()`` 、 ``logdet(method="hutchinson")`` 、 ``eigsh()`` 、 ``svd()``
      - 抛出 ``RuntimeError``
      - 仅支持一阶伴随导数（不对 ``A^{-T}`` / 特征向量 / 奇异向量求导； ``1x1`` ``eigsh()`` 具有结构上常数的特征向量，任意阶保持精确）。
+   * - ``SparseTensor.eigs()`` （非 Hermite， ``n <= 1024`` ）
+     - 支持
+     - 使用原生 ``torch.linalg.eig`` 自动求导（对称 / Hermite 输入分派到上述 ``eigsh()`` ；非 Hermite 且 ``n > 1024`` 开启 ``requires_grad=True`` 时抛出 ``NotImplementedError`` ）。
    * - ``SparseTensor @ dense`` 、 ``dense @ SparseTensor`` 、逐元素运算与归约
      - 支持
      - 原生 PyTorch 自动求导。

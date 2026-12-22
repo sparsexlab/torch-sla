@@ -97,9 +97,10 @@ def compute_rcm_ordering(row: Tensor, col: Tensor, n: int) -> Tensor:
     """
     device = row.device
     
+    from .._materialize import to_numpy
     # Build adjacency list on CPU for graph traversal
-    row_cpu = row.cpu().numpy()
-    col_cpu = col.cpu().numpy()
+    row_cpu = to_numpy(row)
+    col_cpu = to_numpy(col)
     
     # Build adjacency list
     from collections import defaultdict, deque
@@ -482,10 +483,11 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
     device = A.device
     dtype = A.dtype
 
+    from .._materialize import to_numpy
     # Assemble A on CPU as a CSR matrix (summing duplicate COO entries).
-    row_np = A.row.cpu().numpy()
-    col_np = A.col.cpu().numpy()
-    val_np = A.val.detach().cpu().numpy()
+    row_np = to_numpy(A.row)
+    col_np = to_numpy(A.col)
+    val_np = to_numpy(A.val)
     A_csr = csr_matrix((val_np, (row_np, col_np)), shape=(n, n))
     A_csr.sum_duplicates()
     A_csr.sort_indices()
@@ -631,7 +633,7 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
     complex_problem = dtype.is_complex
 
     def apply(r: Tensor) -> Tensor:
-        r_np = r.detach().cpu().numpy()
+        r_np = to_numpy(r)
         z = lu.solve(r_np)
         if complex_problem:
             return torch.tensor(z, dtype=dtype, device=device)

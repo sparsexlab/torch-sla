@@ -99,9 +99,10 @@ def partition_graph_metis(
     """
     try:
         import pymetis
+        from ._materialize import to_numpy
         adjacency = [[] for _ in range(num_nodes)]
-        row_cpu = row.cpu().numpy()
-        col_cpu = col.cpu().numpy()
+        row_cpu = to_numpy(row)
+        col_cpu = to_numpy(col)
         for r, c in zip(row_cpu, col_cpu):
             if r != c:
                 adjacency[r].append(c)

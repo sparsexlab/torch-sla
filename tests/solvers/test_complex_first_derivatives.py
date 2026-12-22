@@ -9,14 +9,28 @@ from torch.autograd import gradcheck, gradgradcheck
 
 from torch_sla import (
     SparseTensor,
+    amg,
     galerkin_product,
+    is_pyamg_available,
     is_scipy_available,
     nonlinear_solve,
+    save_mtx,
+    solve,
+    spsolve,
     spsolve_batch_same_layout,
+    vi_solve,
+)
+from torch_sla.backends.scipy_backend import (
+    scipy_eigs,
+    scipy_eigsh,
+    scipy_norm,
+    scipy_solve,
 )
 from torch_sla.sparse_tensor.autograd import SparseSolveFunction
+from torch_sla.sparse_tensor.linalg import _lobpcg_core
 
 needs_scipy = pytest.mark.skipif(not is_scipy_available(), reason="scipy not installed")
+needs_pyamg = pytest.mark.skipif(not is_pyamg_available(), reason="pyamg not installed")
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 
 
@@ -138,7 +152,7 @@ def test_svd_complex_singular_values_real_and_gradcheck():
 @needs_scipy
 def test_sparse_solve_function_complex_gradcheck():
     """``SparseSolveFunction`` handles complex conjugate-bit tensors in
-    ``torch_coo_to_scipy_csr`` and passes ``gradcheck``."""
+    ``torch_coo_to_scipy_csr`` and passes ``gradcheck`` for 1-D and 2-D RHS."""
     row, col, _, _, v_gen, _, b_c = _tridiag_complex(4)
     assert gradcheck(
         lambda v, b: SparseSolveFunction.apply(v, row, col, (4, 4), b, "lu", 1e-12, 500),
@@ -146,21 +160,121 @@ def test_sparse_solve_function_complex_gradcheck():
         eps=1e-6, atol=1e-5, rtol=1e-3,
     )
 
+    # 2-D multi-RHS [n, K] for both real and complex
+    for dt in (torch.float64, torch.complex128):
+        g = torch.Generator().manual_seed(7)
+        if dt.is_complex:
+            v2 = v_gen.clone().requires_grad_(True)
+            B2 = (
+                torch.randn(4, 3, generator=g, dtype=torch.float64)
+                + 1j * torch.randn(4, 3, generator=g, dtype=torch.float64)
+            ).requires_grad_(True)
+        else:
+            v2 = v_gen.real.clone().requires_grad_(True)
+            B2 = torch.randn(4, 3, generator=g, dtype=torch.float64, requires_grad=True)
+        u = SparseSolveFunction.apply(v2, row, col, (4, 4), B2, "lu", 1e-12, 500)
+        assert u.shape == (4, 3)
+        gv, gb = torch.autograd.grad((u.conj() * u).real.sum(), (v2, B2))
+        assert gv.shape == v2.shape and gb.shape == B2.shape
+        assert gradcheck(
+            lambda vv, bb: SparseSolveFunction.apply(vv, row, col, (4, 4), bb, "lu", 1e-12, 500),
+            (v2.detach().clone().requires_grad_(True), B2.detach().clone().requires_grad_(True)),
+            eps=1e-6, atol=1e-5, rtol=1e-3,
+        )
+
 
 @needs_scipy
 def test_sparse_tensor_nonlinear_solve_complex_gradcheck():
-    """``SparseTensor.nonlinear_solve()`` passes complex ``gradcheck``."""
+    """``SparseTensor.nonlinear_solve()`` passes complex forward vs dense Newton
+    and complex ``gradcheck`` for both explicit ``jac_fn`` and default
+    ``jac_fn=None`` (holomorphic and non-holomorphic residuals)."""
     row, col, _, _, v_gen, _, b_c = _tridiag_complex(4)
     idx = torch.arange(4)
+    A_d = _to_dense(v_gen, row, col, (4, 4))
+
+    def res_holo(u, A, rhs):
+        return A @ u + 0.1 * u ** 3 - rhs
+
+    def res_nonholo(u, A, rhs):
+        return A @ u + 0.1 * (u.conj() * u) * u - rhs
+
+    # Dense Newton reference for holomorphic residual
+    u_ref_h = torch.zeros_like(b_c)
+    for _ in range(30):
+        F = A_d @ u_ref_h + 0.1 * u_ref_h ** 3 - b_c
+        if F.norm() < 1e-13:
+            break
+        u_ref_h = u_ref_h - torch.linalg.solve(A_d + torch.diag(0.3 * u_ref_h ** 2), F)
+
+    # Dense real-space Newton reference for non-holomorphic residual
+    u_r = torch.zeros(8, dtype=torch.float64)
+    for _ in range(30):
+        uc = torch.view_as_complex(u_r.reshape(4, 2))
+        Fc = A_d @ uc + 0.1 * (uc.conj() * uc) * uc - b_c
+        if Fc.norm() < 1e-13:
+            break
+        Jr = torch.autograd.functional.jacobian(
+            lambda ur: torch.view_as_real(
+                A_d @ torch.view_as_complex(ur.reshape(4, 2))
+                + 0.1 * (
+                    torch.view_as_complex(ur.reshape(4, 2)).conj()
+                    * torch.view_as_complex(ur.reshape(4, 2))
+                ) * torch.view_as_complex(ur.reshape(4, 2))
+                - b_c
+            ).reshape(8),
+            u_r,
+        )
+        u_r = u_r - torch.linalg.solve(Jr, torch.view_as_real(Fc).reshape(8))
+    u_ref_nh = torch.view_as_complex(u_r.reshape(4, 2))
+
+    # 1. Explicit jac_fn (holomorphic)
+    u_exp = SparseTensor(v_gen, row, col, (4, 4)).nonlinear_solve(
+        res_holo, torch.zeros_like(b_c), b_c,
+        jac_fn=lambda u, A, rhs: (
+            torch.cat([A.values, 0.3 * u ** 2]),
+            torch.cat([row, idx]), torch.cat([col, idx]), (4, 4),
+        ),
+        tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+    )
+    torch.testing.assert_close(u_exp, u_ref_h, rtol=1e-10, atol=1e-10)
     assert gradcheck(
         lambda v, b: SparseTensor(v, row, col, (4, 4)).nonlinear_solve(
-            lambda u, A, rhs: A @ u + 0.1 * u ** 3 - rhs,
-            torch.zeros_like(b_c), b,
+            res_holo, torch.zeros_like(b_c), b,
             jac_fn=lambda u, A, rhs: (
                 torch.cat([A.values, 0.3 * u ** 2]),
                 torch.cat([row, idx]), torch.cat([col, idx]), (4, 4),
             ),
             tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        ),
+        (v_gen.clone().requires_grad_(True), b_c.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-3,
+    )
+
+    # 2. Default jac_fn=None (holomorphic)
+    u_auto_h = SparseTensor(v_gen, row, col, (4, 4)).nonlinear_solve(
+        res_holo, torch.zeros_like(b_c), b_c,
+        jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+    )
+    torch.testing.assert_close(u_auto_h, u_ref_h, rtol=1e-10, atol=1e-10)
+    assert gradcheck(
+        lambda v, b: SparseTensor(v, row, col, (4, 4)).nonlinear_solve(
+            res_holo, torch.zeros_like(b_c), b,
+            jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        ),
+        (v_gen.clone().requires_grad_(True), b_c.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-3,
+    )
+
+    # 3. Default jac_fn=None (non-holomorphic)
+    u_auto_nh = SparseTensor(v_gen, row, col, (4, 4)).nonlinear_solve(
+        res_nonholo, torch.zeros_like(b_c), b_c,
+        jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+    )
+    torch.testing.assert_close(u_auto_nh, u_ref_nh, rtol=1e-10, atol=1e-10)
+    assert gradcheck(
+        lambda v, b: SparseTensor(v, row, col, (4, 4)).nonlinear_solve(
+            res_nonholo, torch.zeros_like(b_c), b,
+            jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
         ),
         (v_gen.clone().requires_grad_(True), b_c.clone().requires_grad_(True)),
         eps=1e-6, atol=1e-5, rtol=1e-3,
@@ -224,6 +338,32 @@ def test_batch_same_layout_cg_complex_first_second_third_derivatives():
     )
     assert gradcheck(fn, inps, eps=1e-6, atol=1e-4, rtol=1e-3)
     assert gradgradcheck(fn, inps, eps=1e-6, atol=1e-4, rtol=1e-3)
+
+    # Also verify 1st (with create_graph=True), 2nd, and 3rd derivatives against
+    # dense torch.linalg.solve so the create_graph=True branch cannot silently
+    # diverge from the dense reference.
+    dr = d_r.clone().requires_grad_(True)
+    uc = u_c.clone().requires_grad_(True)
+    bb = bb_c.clone().requires_grad_(True)
+    x = fn(dr, uc, bb)
+    g1 = torch.autograd.grad(0.5 * _dot(x, x), (dr, uc, bb), create_graph=True)
+    h1 = torch.autograd.grad(sum(_dot(g, torch.ones_like(g)) for g in g1), (dr, uc, bb), create_graph=True)
+    t1 = torch.autograd.grad(sum(_dot(h, torch.ones_like(h)) for h in h1), (dr, uc, bb))
+
+    dr_r = d_r.clone().requires_grad_(True)
+    uc_r = u_c.clone().requires_grad_(True)
+    bb_r = bb_c.clone().requires_grad_(True)
+    vb_r = build_hpd(dr_r, uc_r)
+    xr = torch.stack([torch.linalg.solve(_to_dense(vb_r[k], row, col, (4, 4)), bb_r[k]) for k in range(2)])
+    g1_r = torch.autograd.grad(0.5 * _dot(xr, xr), (dr_r, uc_r, bb_r), create_graph=True)
+    h1_r = torch.autograd.grad(sum(_dot(g, torch.ones_like(g)) for g in g1_r), (dr_r, uc_r, bb_r), create_graph=True)
+    t1_r = torch.autograd.grad(sum(_dot(h, torch.ones_like(h)) for h in h1_r), (dr_r, uc_r, bb_r))
+    for a, b_ in zip(g1, g1_r):
+        torch.testing.assert_close(a.detach(), b_.detach(), rtol=1e-10, atol=1e-10)
+    for a, b_ in zip(h1, h1_r):
+        torch.testing.assert_close(a.detach(), b_.detach(), rtol=1e-8, atol=1e-8)
+    for a, b_ in zip(t1, t1_r):
+        torch.testing.assert_close(a, b_, rtol=1e-6, atol=1e-6)
 
 
 def test_hutchinson_logdet_complex_real_output_and_wirtinger_grad():
@@ -303,3 +443,385 @@ def test_complex_matmul_and_batch_cg_cuda():
     torch.testing.assert_close(gb.detach(), gb_r.detach(), rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(hv, hv_r, rtol=1e-8, atol=1e-8)
     torch.testing.assert_close(hb, hb_r, rtol=1e-8, atol=1e-8)
+
+    # Complex eigsh on CUDA (_lobpcg_core path) returns real eigenvalues
+    v_ev = v_hpd.clone().requires_grad_(True)
+    evals_cu, _ = SparseTensor(v_ev, row, col, (4, 4)).eigsh(k=2, which="LA")
+    assert evals_cu.dtype == torch.float64
+    ref_ev = torch.linalg.eigvalsh(_to_dense(v_hpd, row, col, (4, 4)))[-2:].flip(0)
+    torch.testing.assert_close(evals_cu.detach(), ref_ev, rtol=1e-6, atol=1e-6)
+    evals_cu.sum().backward()
+    assert v_ev.grad is not None and v_ev.grad.dtype == torch.complex128
+
+
+def test_eigsh_complex_real_eigenvalues_all_paths():
+    """``eigsh`` returns real eigenvalues for complex Hermitian input on every
+    code path: CPU small (``n <= 1024``), CPU large (``n > 1024`` via
+    ``scipy_eigsh``), and ``_lobpcg_core`` (used on CUDA and distributed)."""
+    # 1. CPU small (n <= 1024): parameterize Hermitian manifold (d_r, u_c) so
+    # finite differences stay Hermitian.
+    row, col, d_r, u_c, _, v_hpd, _ = _tridiag_complex(4)
+    A_dense = _to_dense(v_hpd, row, col, (4, 4))
+    ref_ev = torch.linalg.eigvalsh(A_dense)[-2:]
+
+    v_sm = v_hpd.clone().requires_grad_(True)
+    ev_sm, _ = SparseTensor(v_sm, row, col, (4, 4)).eigsh(k=2, which="LA")
+    assert ev_sm.dtype == torch.float64
+    torch.testing.assert_close(ev_sm.detach().sort().values, ref_ev, rtol=1e-10, atol=1e-10)
+    ev_sm.sum().backward()
+    assert v_sm.grad is not None
+    assert gradcheck(
+        lambda dr, uc: SparseTensor(
+            torch.cat([dr.to(torch.complex128), uc, uc.conj()]), row, col, (4, 4)
+        ).eigsh(k=2, which="LA")[0],
+        (d_r.clone().requires_grad_(True), u_c.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-4, rtol=1e-3,
+    )
+
+    # 2. _lobpcg_core (CUDA & distributed eigsh path)
+    ev_lob, _ = _lobpcg_core(
+        lambda X: A_dense @ X, 4, 2,
+        dtype=torch.complex128, device=torch.device("cpu"), largest=True, seed=0,
+    )
+    assert ev_lob.dtype == torch.float64
+    torch.testing.assert_close(ev_lob.sort().values, ref_ev, rtol=1e-7, atol=1e-7)
+
+    # 3. scipy_eigsh directly (complex128 & complex64) and n > 1024 dispatch
+    if is_scipy_available():
+        for dt, rdt in ((torch.complex128, torch.float64), (torch.complex64, torch.float32)):
+            ev_s, vec_s = scipy_eigsh(v_hpd.to(dt), row, col, (4, 4), k=2, which="LA")
+            assert ev_s.dtype == rdt and vec_s.dtype == dt
+            ev_s_only, none_v = scipy_eigsh(
+                v_hpd.to(dt), row, col, (4, 4), k=2, which="LA", return_eigenvectors=False
+            )
+            assert ev_s_only.dtype == rdt and none_v is None
+
+        n_big = 1025
+        i = torch.arange(n_big)
+        rb = torch.cat([i, i[:-1], i[1:]])
+        cb = torch.cat([i, i[1:], i[:-1]])
+        vb = torch.cat([
+            torch.full((n_big,), 4.0 + 0j, dtype=torch.complex128),
+            torch.full((n_big - 1,), -0.5 + 0.3j, dtype=torch.complex128),
+            torch.full((n_big - 1,), -0.5 - 0.3j, dtype=torch.complex128),
+        ]).requires_grad_(True)
+        ev_big, _ = SparseTensor(vb, rb, cb, (n_big, n_big)).eigsh(k=2, which="LA")
+        assert ev_big.dtype == torch.float64
+        ev_big.sum().backward()
+        assert vb.grad is not None and vb.grad.dtype == torch.complex128
+        # Analytic largest eigenvalue of Hermitian Toeplitz tridiag(4, u, u*):
+        # 4 + 2*|u|*cos(pi/(n+1))
+        expected_max = 4.0 + 2.0 * abs(-0.5 + 0.3j) * torch.cos(
+            torch.tensor(torch.pi / (n_big + 1), dtype=torch.float64)
+        )
+        torch.testing.assert_close(ev_big.detach().max(), expected_max, rtol=1e-6, atol=1e-6)
+
+
+def test_eigs_non_hermitian_complex_and_real():
+    """``SparseTensor.eigs()`` and ``scipy_eigs`` return true complex
+    eigenvalues for complex non-Hermitian and real non-symmetric matrices,
+    never silently taking real parts or symmetrizing."""
+    # 1. Complex non-Hermitian diagonal (complex-symmetric, NOT Hermitian!)
+    diag_vals = torch.tensor([1 + 2j, 3 - 1j, -2 + 0.5j, 0.5 + 1j], dtype=torch.complex128)
+    idx = torch.arange(4)
+    A_diag = SparseTensor(diag_vals, idx, idx, (4, 4))
+    assert bool(A_diag.is_symmetric().item()) and not bool(A_diag.is_hermitian().item())
+    ev_diag, vec_diag = A_diag.eigs(k=2, which="LM")
+    assert ev_diag.dtype == torch.complex128 and vec_diag.dtype == torch.complex128
+    torch.testing.assert_close(
+        ev_diag, torch.tensor([3 - 1j, 1 + 2j], dtype=torch.complex128), rtol=1e-10, atol=1e-10
+    )
+
+    # 2. General complex non-Hermitian: forward vs torch.linalg.eig & gradcheck
+    row, col, _, _, v_gen, v_hpd, _ = _tridiag_complex(4)
+    A_gen = SparseTensor(v_gen, row, col, (4, 4))
+    ev_g, _ = A_gen.eigs(k=2, which="LM")
+    ref_all = torch.linalg.eig(_to_dense(v_gen, row, col, (4, 4)))[0]
+    ref_top = ref_all[torch.argsort(ref_all.abs(), descending=True)[:2]]
+    assert ev_g.dtype == torch.complex128
+    torch.testing.assert_close(ev_g, ref_top, rtol=1e-10, atol=1e-10)
+    assert gradcheck(
+        lambda v: SparseTensor(v, row, col, (4, 4)).eigs(k=2, which="LM")[0],
+        (v_gen.clone().requires_grad_(True),),
+        eps=1e-6, atol=1e-4, rtol=1e-3,
+    )
+
+    # 3. Real non-symmetric with complex conjugate eigenvalues (rotation block)
+    A_rot = torch.tensor(
+        [[0.0, -2.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0],
+         [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.5]],
+        dtype=torch.float64,
+    )
+    st_rot = SparseTensor.from_dense(A_rot)
+    ev_rot, _ = st_rot.eigs(k=2, which="LM")
+    assert ev_rot.dtype == torch.complex128
+    torch.testing.assert_close(ev_rot.abs(), torch.tensor([2.0, 2.0], dtype=torch.float64))
+    torch.testing.assert_close(ev_rot.imag.abs(), torch.tensor([2.0, 2.0], dtype=torch.float64))
+
+    # 4. Complex Hermitian dispatches to eigsh -> real eigenvalues
+    ev_h, _ = SparseTensor(v_hpd, row, col, (4, 4)).eigs(k=2, which="LM")
+    assert ev_h.dtype == torch.float64
+
+    # 5. LA/SA rejected on non-Hermitian
+    with pytest.raises(ValueError, match="only defined for symmetric/Hermitian"):
+        A_gen.eigs(k=2, which="LA")
+
+    # 6. scipy_eigs preserves complex eigenvalues (both complex and real non-sym)
+    if is_scipy_available():
+        ev_sc, vec_sc = scipy_eigs(diag_vals, idx, idx, (4, 4), k=2, which="LM")
+        assert ev_sc.dtype == torch.complex128 and vec_sc.dtype == torch.complex128
+        ev_sc_sorted = ev_sc[torch.argsort(ev_sc.abs(), descending=True)]
+        torch.testing.assert_close(
+            ev_sc_sorted, torch.tensor([3 - 1j, 1 + 2j], dtype=torch.complex128),
+            rtol=1e-10, atol=1e-10,
+        )
+        ev_sc_rot, _ = scipy_eigs(
+            st_rot.values, st_rot.row_indices, st_rot.col_indices, (4, 4), k=2, which="LM",
+            return_eigenvectors=False,
+        )
+        assert ev_sc_rot.dtype == torch.complex128
+        torch.testing.assert_close(ev_sc_rot.imag.abs(), torch.tensor([2.0, 2.0], dtype=torch.float64))
+
+        # Large n > 1024 non-Hermitian: succeeds without grad, refuses with grad
+        n_big = 1025
+        ib = torch.arange(n_big)
+        vb_nh = torch.arange(1, n_big + 1, dtype=torch.float64) + 1j * torch.linspace(
+            -1.0, 2.0, n_big, dtype=torch.float64
+        )
+        A_big_nh = SparseTensor(vb_nh, ib, ib, (n_big, n_big))
+        ev_big, _ = A_big_nh.eigs(k=2, which="LM")
+        assert ev_big.dtype == torch.complex128
+        assert float(ev_big.imag.abs().max()) > 1.5
+        with pytest.raises(NotImplementedError, match="requires_grad=True"):
+            SparseTensor(vb_nh.clone().requires_grad_(True), ib, ib, (n_big, n_big)).eigs(k=2, which="LM")
+
+
+@needs_scipy
+def test_scipy_norm_complex_returns_real():
+    """``scipy_norm`` returns a real scalar tensor for complex matrices."""
+    row, col, _, _, v_gen, _, _ = _tridiag_complex(4)
+    for dt, rdt in ((torch.complex128, torch.float64), (torch.complex64, torch.float32)):
+        nrm = scipy_norm(v_gen.to(dt), row, col, (4, 4), ord="fro")
+        assert nrm.dtype == rdt
+        torch.testing.assert_close(nrm, _to_dense(v_gen.to(dt), row, col, (4, 4)).norm())
+
+
+def test_vi_solve_rejects_complex_unknowns_allows_complex_params():
+    """``vi_solve`` refuses complex unknowns/bounds at entry with a clear
+    ``TypeError`` while allowing complex parameters in a real VI."""
+    with pytest.raises(TypeError, match="real unknowns u0"):
+        vi_solve(
+            lambda u, p: u - p,
+            torch.zeros(3, dtype=torch.complex128),
+            torch.ones(3, dtype=torch.complex128),
+        )
+    with pytest.raises(TypeError, match="real lower bounds"):
+        vi_solve(
+            lambda u: u,
+            torch.zeros(3, dtype=torch.float64),
+            lower=torch.zeros(3, dtype=torch.complex128),
+        )
+    with pytest.raises(TypeError, match="real upper bounds"):
+        vi_solve(
+            lambda u: u,
+            torch.zeros(3, dtype=torch.float64),
+            upper=torch.ones(3, dtype=torch.complex128),
+        )
+
+    # Real VI with complex parameter p passes gradcheck
+    idx = torch.arange(3)
+    A_real = SparseTensor(torch.full((3,), 2.0, dtype=torch.float64), idx, idx, (3, 3))
+    p = torch.tensor([0.5 + 0.7j, 1.2 - 0.3j, 0.2 + 0.1j], dtype=torch.complex128, requires_grad=True)
+    lower = torch.tensor([0.0, 0.4, 0.0], dtype=torch.float64)
+    assert gradcheck(
+        lambda pp: vi_solve(
+            lambda u, q: A_real @ u - (q.conj() * q).real,
+            torch.zeros(3, dtype=torch.float64), pp,
+            lower=lower, jacobian_fn=lambda u, q: A_real,
+            linear_solver="pytorch", linear_method="cg",
+        ),
+        (p,), eps=1e-6, atol=1e-4, rtol=1e-3,
+    )
+
+
+def test_anderson_complex_and_matrix_free_guard():
+    """``_anderson_solve`` uses Hermitian ``dF^H`` on complex residuals (where
+    unconjugated ``dF^T`` diverges/stalls), and ``nonlinear_solve`` structurally
+    rejects non-CG ``linear_method`` on complex matrix-free calls."""
+    # Construct an overdetermined (n=4, k=1) Anderson step where dF is
+    # proportional to [1, i, 1, i]: dF^T dF = 0 (unconjugated normal equations
+    # degenerate, giving alpha=0 and leaving residual > 0.5 after 3 iters),
+    # while Hermitian dF^H dF = ||dF||^2 > 0 converges to machine precision in
+    # 2 iterations.
+    A = torch.diag(torch.full((4,), 1.8 + 0.0j, dtype=torch.complex128))
+    b = torch.tensor([1.0 + 0.0j, 0.0 + 1.0j, 1.0 + 0.0j, 0.0 + 1.0j], dtype=torch.complex128)
+    u = nonlinear_solve(
+        lambda x, rhs: A @ x - rhs,
+        torch.zeros(4, dtype=torch.complex128), b,
+        method="anderson", tol=1e-11, atol=1e-11, max_iter=3,
+    )
+    torch.testing.assert_close(A @ u, b, rtol=1e-10, atol=1e-10)
+
+    # Structurally invalid non-CG linear_method with complex matrix-free path
+    with pytest.raises(ValueError, match="linear_method='cg'"):
+        nonlinear_solve(
+            lambda x, rhs: A @ x - rhs,
+            torch.zeros(4, dtype=torch.complex128), b,
+            jacobian_fn=None, linear_method="bicgstab",
+        )
+
+
+@pytest.mark.parametrize("view_kind", ["conj", "neg_view", "mH", "mT_conj", "A_H"])
+def test_lazy_conj_and_neg_views_across_entry_points(view_kind, tmp_path):
+    """Lazily conjugated or negated views (``x.conj()``, ``torch._neg_view(x)``,
+    ``x.mH``, ``x.mT.conj()``, ``A.H()``) work across every public solver,
+    factorization, determinant, eigen, multigrid, and I/O entry point."""
+    row, col, _, _, v_gen, v_hpd, b_c = _tridiag_complex(4)
+    B_c = torch.stack([b_c, b_c * (0.7 - 0.2j)], dim=1)  # [4, 2]
+    # Construct a 2-D tensor whose .mH / .mT.conj() produces a lazy-conj view
+    # of a vector/matrix.
+    b_row = b_c.unsqueeze(0)  # [1, 4]
+    M_pre = torch.diag(1.0 / v_gen[:4])  # [4, 4]
+
+    def _wrap_vec(x):
+        if view_kind == "conj":
+            return x.conj()
+        if view_kind == "neg_view":
+            return torch._neg_view(x)
+        if view_kind == "mH":
+            return x.unsqueeze(0).mH[:, 0]
+        if view_kind == "mT_conj":
+            return x.unsqueeze(0).mT.conj()[:, 0]
+        return x.conj()
+
+    def _wrap_mat(M):
+        if view_kind == "conj":
+            return M.conj()
+        if view_kind == "neg_view":
+            return torch._neg_view(M)
+        if view_kind == "mH":
+            return M.mH
+        if view_kind == "mT_conj":
+            return M.mT.conj()
+        return M.mH
+
+    if view_kind == "A_H":
+        A_base = SparseTensor(v_gen.clone(), row, col, (4, 4))
+        A_view = A_base.H()
+        A_hpd_view = SparseTensor(v_hpd.clone(), row, col, (4, 4)).H()
+        v_view = A_view.values
+        r_view, c_view = A_view.row_indices, A_view.col_indices
+        v_hpd_view = A_hpd_view.values
+        r_hpd, c_hpd = A_hpd_view.row_indices, A_hpd_view.col_indices
+    else:
+        v_view = _wrap_vec(v_gen)
+        r_view, c_view = row, col
+        v_hpd_view = _wrap_vec(v_hpd) if view_kind != "neg_view" else v_hpd.conj()
+        r_hpd, c_hpd = row, col
+        A_view = SparseTensor(v_view, r_view, c_view, (4, 4))
+        A_hpd_view = SparseTensor(v_hpd_view, r_hpd, c_hpd, (4, 4))
+
+    b_view = _wrap_vec(b_c)
+    u0_view = _wrap_vec(torch.zeros_like(b_c) + (0.1 + 0.2j))
+    M_view = _wrap_mat(M_pre)
+    A_dense = _to_dense(v_view.resolve_conj().resolve_neg(), r_view, c_view, (4, 4))
+    b_phys = b_view.resolve_conj().resolve_neg()
+    x_ref = torch.linalg.solve(A_dense, b_phys)
+
+    # 1. PyTorch backend solvers (including ILU preconditioner)
+    x_pt = spsolve(v_view, r_view, c_view, (4, 4), b_view, backend="pytorch", method="bicgstab",
+                   preconditioner="ilu" if is_scipy_available() else "jacobi", atol=1e-11)
+    torch.testing.assert_close(x_pt, x_ref, rtol=1e-8, atol=1e-8)
+
+    # 2. SciPy backend solvers (lu, bicgstab, gmres) + preconditioner M + SparseSolveFunction + solve()
+    if is_scipy_available():
+        for m in ("lu", "bicgstab", "gmres"):
+            x_sp = spsolve(v_view, r_view, c_view, (4, 4), b_view, backend="scipy", method=m, atol=1e-11)
+            # SciPy iterative solvers default to rtol=1e-5
+            tol_m = 1e-8 if m == "lu" else 1e-4
+            torch.testing.assert_close(x_sp, x_ref, rtol=tol_m, atol=tol_m)
+        x_m = scipy_solve(v_view, r_view, c_view, (4, 4), b_view, method="gmres", M=M_view, atol=1e-11)
+        torch.testing.assert_close(x_m, x_ref, rtol=1e-4, atol=1e-4)
+        x_s = solve(A_view, b_view, backend="scipy")
+        torch.testing.assert_close(x_s, x_ref, rtol=1e-8, atol=1e-8)
+        x_fn = SparseSolveFunction.apply(v_view, r_view, c_view, (4, 4), b_view, "lu", 1e-11, 500)
+        torch.testing.assert_close(x_fn, x_ref, rtol=1e-8, atol=1e-8)
+        x_lu = A_view.lu().solve(b_view)
+        torch.testing.assert_close(x_lu, x_ref, rtol=1e-8, atol=1e-8)
+
+        # 3. SparseFactorization (SciPy)
+        fac = A_view.factorize(backend="scipy")
+        torch.testing.assert_close(fac.solve(b_view), x_ref, rtol=1e-8, atol=1e-8)
+        fac.free()
+
+        # 4. Determinant (forward & backward) and logdet
+        v_det = v_gen.clone().requires_grad_(True)
+        A_det_v = SparseTensor(v_det, row, col, (4, 4)).H() if view_kind == "A_H" else SparseTensor(
+            _wrap_vec(v_det), row, col, (4, 4)
+        )
+        v_det_ref = v_view.detach().resolve_conj().resolve_neg().clone().requires_grad_(True)
+        A_det_ref = SparseTensor(v_det_ref, r_view, c_view, (4, 4))
+        d = A_det_v.det()
+        d_ref = A_det_ref.det()
+        torch.testing.assert_close(d.detach(), d_ref.detach(), rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(d.detach().abs(), torch.linalg.det(A_dense).abs(), rtol=1e-9, atol=1e-9)
+        (gd,) = torch.autograd.grad(d.real, (v_det,))
+        assert gd is not None and torch.isfinite(gd).all()
+        ld = A_view.logdet(method="lu")
+        assert torch.isfinite(ld)
+
+        # 5. Eigen / SVD / scipy_norm
+        U, S, Vt = A_view.svd(k=2)
+        assert S.dtype == torch.float64 and torch.isfinite(S).all()
+        ev_s, _ = scipy_eigsh(v_hpd_view, r_hpd, c_hpd, (4, 4), k=2, which="LA")
+        assert ev_s.dtype == torch.float64
+        ev_g, _ = scipy_eigs(v_view, r_view, c_view, (4, 4), k=2, which="LM")
+        assert ev_g.dtype == torch.complex128
+        nrm = scipy_norm(v_view, r_view, c_view, (4, 4))
+        assert nrm.dtype == torch.float64
+
+        # 6. Nonlinear solve with lazy view u0 & matrix
+        u_nl = A_view.nonlinear_solve(
+            lambda u, A, rhs: A @ u - rhs, u0_view, b_view,
+            tol=1e-11, atol=1e-11, linear_solver="scipy", linear_method="lu",
+        )
+        torch.testing.assert_close(u_nl, x_ref, rtol=1e-8, atol=1e-8)
+
+    # 7. Batched solve, matmul, galerkin_product, eigsh, eigs
+    x_bat = spsolve_batch_same_layout(
+        v_view.unsqueeze(0), r_view, c_view, (4, 4), b_view.unsqueeze(0),
+        method="bicgstab", atol=1e-11,
+    )
+    torch.testing.assert_close(x_bat[0], x_ref, rtol=1e-5, atol=1e-5)
+    C_mm = A_view @ A_view
+    torch.testing.assert_close(C_mm.to_dense(), A_dense @ A_dense, rtol=1e-10, atol=1e-10)
+    P_view = SparseTensor(v_view, r_view, c_view, (4, 4))
+    G_gal = galerkin_product(A_view, P_view)
+    torch.testing.assert_close(G_gal.to_dense(), A_dense.mH @ A_dense @ A_dense, rtol=1e-10, atol=1e-10)
+    ev_h, _ = A_hpd_view.eigsh(k=2, which="LA")
+    assert ev_h.dtype == torch.float64
+    ev_nh, _ = A_view.eigs(k=2, which="LM")
+    assert ev_nh.dtype == torch.complex128
+
+    # 8. Multigrid / PyAMG preconditioner & solve
+    if is_pyamg_available():
+        M_amg = amg(A_hpd_view, method="smoothed_aggregation")
+        z_amg = M_amg(b_view)
+        assert z_amg.shape == b_view.shape and torch.isfinite(z_amg).all()
+        x_amg = spsolve(v_hpd_view, r_hpd, c_hpd, (4, 4), b_view, backend="pyamg",
+                        method="smoothed_aggregation", atol=1e-10)
+        A_hpd_dense = _to_dense(v_hpd_view.resolve_conj().resolve_neg(), r_hpd, c_hpd, (4, 4))
+        torch.testing.assert_close(x_amg, torch.linalg.solve(A_hpd_dense, b_phys), rtol=1e-7, atol=1e-7)
+
+    # 9. I/O: save_mtx (and save_sparse if safetensors installed)
+    mtx_path = tmp_path / f"mat_{view_kind}.mtx"
+    save_mtx(A_view, mtx_path)
+    assert mtx_path.exists() and mtx_path.stat().st_size > 0
+    try:
+        from torch_sla import load_sparse, save_sparse
+        st_path = tmp_path / f"mat_{view_kind}.safetensors"
+        save_sparse(A_view, st_path)
+        A_loaded = load_sparse(st_path)
+        torch.testing.assert_close(A_loaded.to_dense(), A_dense, rtol=1e-12, atol=1e-12)
+    except ImportError:
+        pass

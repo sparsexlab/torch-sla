@@ -415,9 +415,10 @@ def _anderson_solve(
             dF = torch.stack([F_hist[i+1] - F_hist[i] for i in range(k)], dim=1)  # [n, k]
             
             # Solve least squares: min ||F_k - dF @ alpha||^2
-            # (dF^T dF) alpha = dF^T F_k
-            gram = dF.T @ dF + 1e-10 * torch.eye(k, device=device, dtype=dtype)
-            rhs = dF.T @ F_hist[-1]
+            # (dF^H dF) alpha = dF^H F_k  (same as dF^T dF for real)
+            dF_adj = dF.mH if dF.is_complex() else dF.T
+            gram = dF_adj @ dF + 1e-10 * torch.eye(k, device=device, dtype=dtype)
+            rhs = dF_adj @ F_hist[-1]
             alpha = torch.linalg.solve(gram, rhs)
             
             # Compute new iterate
@@ -653,7 +654,7 @@ def nonlinear_solve(
     linear_method: str = 'cg',
     line_search_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tensor:
-    """
+    r"""
     Solve nonlinear equation F(u, θ) = 0 with adjoint-based gradients.
     
     Args:
@@ -683,6 +684,19 @@ def nonlinear_solve(
             relative to the derivative at lambda = 0), 'atol' (default 1e-6, relative to
             ||du||) and 'max_iter' (default 20, the limit on the bisections; when reached, the last
             midpoint is taken and Newton goes on).
+
+    Notes:
+        When ``jacobian_fn=None`` (matrix-free), both the Newton linear step
+        (``method='newton'``) and the adjoint solve use Conjugate Gradient with
+        reverse-mode VJP (``torch.autograd.grad``), which applies :math:`J^H v`
+        for holomorphic :math:`F`. For **complex** unknowns ``u0``, the
+        matrix-free path is therefore valid only when :math:`F(u, \theta)` is
+        holomorphic in ``u`` and its Jacobian :math:`J = \partial F / \partial u`
+        is Hermitian positive definite (HPD). For non-Hermitian or
+        non-holomorphic complex problems, pass an explicit ``jacobian_fn`` with a
+        general ``linear_method`` (e.g. ``'lu'`` or ``'bicgstab'``), or use
+        :meth:`SparseTensor.nonlinear_solve` (whose default ``jac_fn=None``
+        assembles the exact :math:`2n \times 2n` real Jacobian).
         
     Returns:
         u: Solution tensor satisfying F(u, θ) ≈ 0
@@ -700,6 +714,14 @@ def nonlinear_solve(
         >>> loss = some_loss(u)
         >>> loss.backward()  # Computes ∂L/∂A_val and ∂L/∂b via adjoint
     """
+    if u0.is_complex() and jacobian_fn is None and linear_method.lower() != 'cg':
+        raise ValueError(
+            f"nonlinear_solve with complex u0 and jacobian_fn=None only supports "
+            f"linear_method='cg' (matrix-free CG applies J^H via autograd and "
+            f"requires a holomorphic residual with Hermitian positive definite "
+            f"Jacobian), got linear_method={linear_method!r}. Pass an explicit "
+            f"jacobian_fn or use SparseTensor.nonlinear_solve()."
+        )
     config = {
         'residual_fn': residual_fn,
         'jacobian_fn': jacobian_fn,

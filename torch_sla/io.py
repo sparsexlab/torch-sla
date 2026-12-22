@@ -86,10 +86,11 @@ def save_mtx(
     M, N = tensor.sparse_shape
     nnz = tensor.nnz
     
+    from ._materialize import to_numpy
     # Get data on CPU
-    row = tensor.row_indices.cpu().numpy()
-    col = tensor.col_indices.cpu().numpy()
-    val = tensor.values.cpu().numpy()
+    row = to_numpy(tensor.row_indices)
+    col = to_numpy(tensor.col_indices)
+    val = to_numpy(tensor.values)
     
     # Determine field type from dtype
     if tensor.dtype in (torch.complex64, torch.complex128):
@@ -316,9 +317,10 @@ def save_sparse(
     if not isinstance(tensor, SparseTensor):
         raise TypeError(f"Expected SparseTensor, got {type(tensor)}")
     
+    from ._materialize import materialize_tensor
     # Prepare tensors dict
     tensors = {
-        "values": tensor.values.contiguous().cpu(),
+        "values": materialize_tensor(tensor.values.detach(), contiguous=True).cpu(),
         "row_indices": tensor.row_indices.contiguous().cpu(),
         "col_indices": tensor.col_indices.contiguous().cpu(),
         "shape": torch.tensor(tensor.sparse_shape, dtype=torch.int64),
@@ -423,8 +425,9 @@ def _placement_axis(placement) -> int:
 
 
 def _partition_to_safetensors_dict(local_tensor, partition):
+    from ._materialize import materialize_tensor
     out = {
-        "values":          local_tensor.values.contiguous().cpu(),
+        "values":          materialize_tensor(local_tensor.values.detach(), contiguous=True).cpu(),
         "row_indices":     local_tensor.row_indices.contiguous().cpu(),
         "col_indices":     local_tensor.col_indices.contiguous().cpu(),
         "owned_nodes":     partition.owned_nodes.contiguous().cpu(),

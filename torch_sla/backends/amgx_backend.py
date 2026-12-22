@@ -132,7 +132,8 @@ class AmgXSolver:
         CSR assembly happens on-device -- no GPU<->CPU round-trip for the
         matrix."""
         s = cls(config_str=config_str, device=val.device)
-        s._solver.setup_coo(val, row, col, shape)
+        from .._materialize import materialize_tensor
+        s._solver.setup_coo(materialize_tensor(val.detach(), contiguous=True), row, col, shape)
         s._is_setup = True
         return s
 
@@ -146,10 +147,12 @@ class AmgXSolver:
         """
         if not self._is_setup:
             raise RuntimeError("AmgXSolver was not set up against a matrix")
+        from .._materialize import materialize_tensor
+        b_mat = materialize_tensor(b.detach(), contiguous=True)
         if x0 is None:
-            return self._solver.solve(b)
-        x = x0.clone()
-        self._solver.solve_into(b, x)
+            return self._solver.solve(b_mat)
+        x = materialize_tensor(x0.detach(), contiguous=True).clone()
+        self._solver.solve_into(b_mat, x)
         return x
 
     # Preconditioner interface so this object plugs into outer iterative
@@ -248,7 +251,10 @@ def amgx_solve(val: Tensor, row: Tensor, col: Tensor,
                                          config_str=config_str)
 
     if return_info:
-        x, info = solver._solver.solve(b, return_info=True)
+        from .._materialize import materialize_tensor
+        x, info = solver._solver.solve(
+            materialize_tensor(b.detach(), contiguous=True), return_info=True
+        )
         return x, {
             "iter_count": info.iter_count,
             "residual": info.residual,

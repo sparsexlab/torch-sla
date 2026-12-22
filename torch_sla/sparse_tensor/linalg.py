@@ -775,6 +775,8 @@ def eigs(
     >>> evals.real.sum().backward()  # differentiable w.r.t. A.values
     """
     M, N = self.sparse_shape
+    if M != N:
+        raise ValueError(f"eigs requires a square matrix, got shape {(M, N)}")
     
     if self.is_batched:
         batch_shape = self.batch_shape
@@ -796,15 +798,99 @@ def eigs(
             return eigenvalues, eigenvectors
         return eigenvalues, None
     
-    # For symmetric matrices or when using LA/SA, use eigsh (more efficient)
-    if which in ("LA", "SA") or self.is_symmetric().item():
-        return self.eigsh(k=k, which=which, sigma=sigma, return_eigenvectors=return_eigenvectors)
-    
-    # Use adjoint-based eigs for differentiability on all devices
-    return EigshAdjoint.apply(
+    # For symmetric (real) / Hermitian (complex) matrices, eigenvalues are real
+    # and eigsh() is exact and faster. Note: is_hermitian() == is_symmetric()
+    # on real matrices, while for complex matrices a complex-symmetric
+    # non-Hermitian matrix must NOT take the Hermitian path.
+    is_herm = bool(self.is_hermitian().item())
+    if is_herm:
+        if which in ("LI", "SI"):
+            raise ValueError(
+                f"which={which!r} is not valid for symmetric/Hermitian matrices "
+                "(eigenvalues are real); use 'LM', 'SM', 'LA', 'SA', 'LR', or 'SR'."
+            )
+        which_h = {"LR": "LA", "SR": "SA"}.get(which, which)
+        return self.eigsh(k=k, which=which_h, sigma=sigma, return_eigenvectors=return_eigenvectors)
+
+    if which in ("LA", "SA"):
+        raise ValueError(
+            f"which={which!r} (largest/smallest algebraic) is only defined for "
+            "symmetric/Hermitian matrices; use 'LM', 'SM', 'LR', 'SR', 'LI', or 'SI' "
+            "for non-Hermitian matrices."
+        )
+    if which not in ("LM", "SM", "LR", "SR", "LI", "SI"):
+        raise ValueError(
+            f"Unknown which={which!r} for eigs(); expected one of "
+            "'LM', 'SM', 'LR', 'SR', 'LI', 'SI'."
+        )
+    if k > M:
+        raise ValueError(f"k={k} exceeds matrix dimension n={M}")
+
+    # General non-Hermitian (real non-symmetric or complex non-Hermitian) path.
+    # Never fall back to Hermitian eigh/eigsh or drop imaginary parts.
+    if M <= 1024:
+        A_dense = torch.zeros((M, N), dtype=self.values.dtype, device=self.device)
+        A_dense.index_put_(
+            (self.row_indices.long(), self.col_indices.long()),
+            self.values,
+            accumulate=True,
+        )
+        evals_all, evecs_all = torch.linalg.eig(A_dense)
+        key_vals = (
+            1.0 / (evals_all - sigma) if sigma is not None else evals_all
+        )
+        if which == "LM":
+            score = key_vals.abs()
+            descending = True
+        elif which == "SM":
+            score = key_vals.abs()
+            descending = False
+        elif which == "LR":
+            score = key_vals.real
+            descending = True
+        elif which == "SR":
+            score = key_vals.real
+            descending = False
+        elif which == "LI":
+            score = key_vals.imag
+            descending = True
+        else:  # "SI"
+            score = key_vals.imag
+            descending = False
+        order = torch.argsort(score, descending=descending)[:k]
+        evals = evals_all[order]
+        if return_eigenvectors:
+            return evals, evecs_all[:, order]
+        return evals, None
+
+    if self.device.type != "cpu":
+        raise NotImplementedError(
+            f"SparseTensor.eigs() for large non-Hermitian matrices (n={M} > 1024) "
+            "is only supported on CPU via SciPy ARPACK; CUDA LOBPCG supports "
+            "Hermitian/symmetric matrices only. Move the matrix to CPU or use eigsh() "
+            "for Hermitian matrices."
+        )
+    if self.values.requires_grad and torch.is_grad_enabled():
+        raise NotImplementedError(
+            f"SparseTensor.eigs() with requires_grad=True is not supported for large "
+            f"non-Hermitian matrices (n={M} > 1024) because ARPACK computes right "
+            "eigenvectors only (no left eigenvectors). Run under torch.no_grad(), "
+            "use a smaller matrix (n <= 1024), or use eigsh() for Hermitian matrices."
+        )
+    from ..backends.scipy_backend import SCIPY_AVAILABLE, scipy_eigs
+    if not SCIPY_AVAILABLE:
+        raise ImportError(
+            f"SparseTensor.eigs() for large non-Hermitian matrices (n={M} > 1024) "
+            "requires SciPy."
+        )
+    evals, evecs = scipy_eigs(
         self.values, self.row_indices, self.col_indices, (M, N),
-        k, which, return_eigenvectors, self.device
+        k=k, which=which, sigma=sigma, return_eigenvectors=return_eigenvectors,
     )
+    evals = evals.to(device=self.device)
+    if evecs is not None:
+        evecs = evecs.to(device=self.device)
+    return evals, evecs
 
 def eigsh(
     self,
@@ -1663,7 +1749,9 @@ def _lobpcg_core(
     R = torch.empty_like(X)
     P = torch.zeros_like(X)
     Z = torch.empty(n, 3 * m, dtype=dtype, device=device)
-    eigenvalues = torch.empty(m, dtype=dtype, device=device)
+    # Eigenvalues of Hermitian matrices are always real (matching torch.linalg.eigh).
+    real_dtype = torch.empty(0, dtype=dtype).real.dtype
+    eigenvalues = torch.empty(m, dtype=real_dtype, device=device)
 
     # Initial Rayleigh-Ritz step.  Use conjugate transpose (.mH) so the Gram
     # matrix X^H A X is genuinely Hermitian for complex A -- plain .T gives a

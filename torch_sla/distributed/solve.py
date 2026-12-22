@@ -213,15 +213,16 @@ def make_preconditioner(D, kind: Any, *, omega: float = 1.0,
             )
 
         import scipy.sparse as sp
+        from .._materialize import to_numpy
         st = D._local_tensor
         rows = st.row_indices
         cols = st.col_indices
         vals = st.values
         # Filter to owned-rows × owned-cols block (sparse, no dense alloc).
         mask = (rows < no) & (cols < no)
-        r_owned = rows[mask].cpu().numpy()
-        c_owned = cols[mask].cpu().numpy()
-        v_owned = vals[mask].cpu().numpy()
+        r_owned = to_numpy(rows[mask])
+        c_owned = to_numpy(cols[mask])
+        v_owned = to_numpy(vals[mask])
         A_owned_csr = sp.coo_matrix(
             (v_owned, (r_owned, c_owned)), shape=(no, no)).tocsr()
 
@@ -276,6 +277,14 @@ def invalidate_precond_cache(D) -> None:
 # ====================================================================== #
 # Conjugate Gradient (Saad §9.2)                                         #
 # ====================================================================== #
+def _local_dot(u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Local inner product: Hermitian ``<u, v> = sum(conj(u) * v)`` for
+    complex vectors, ``torch.dot`` for real vectors (bitwise identical)."""
+    if u.is_complex() or v.is_complex():
+        return (u.conj() * v).sum()
+    return torch.dot(u, v)
+
+
 def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
               atol: float, rtol: float, maxiter: int,
               verbose: bool) -> torch.Tensor:
@@ -283,7 +292,7 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
     Saad §9.2 PCG: ``rho_k = <r_k, z_k>`` with ``z_k = M⁻¹ r_k``;
     ``p_k = z_k + beta_{k-1} p_{k-1}``. Identity ``M_apply`` recovers
-    plain CG.
+    plain CG. Supports real SPD and complex HPD matrices.
     """
     no = D._num_owned()
     if b_owned.shape[0] != no:
@@ -300,11 +309,12 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
     # Fuse the initial <r, z> + ||b|| reduces into ONE all_reduce
     # (NCCL latency is dominated by per-call overhead, not payload).
-    init2 = torch.stack([torch.dot(r, z), torch.dot(b_owned, b_owned)])
+    init2 = torch.stack([_local_dot(r, z), _local_dot(b_owned, b_owned)])
     if _DIST_AVAILABLE and dist.is_initialized():
         dist.all_reduce(init2, op=dist.ReduceOp.SUM)
     rs_old = init2[0].clone()
-    b_norm = float(init2[1].sqrt().item())
+    b_norm_sq = init2[1].real if init2.is_complex() else init2[1]
+    b_norm = float(b_norm_sq.sqrt().item())
     tol = max(atol, rtol * b_norm)
 
     # Hot-loop optimisations:
@@ -326,7 +336,7 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
         z = M_apply(r)
         # Fused: <r, r> AND <r, z> in one 2-element all_reduce.
-        loc2 = torch.stack([torch.dot(r, r), torch.dot(r, z)])
+        loc2 = torch.stack([_local_dot(r, r), _local_dot(r, z)])
         if _DIST_AVAILABLE and dist.is_initialized():
             dist.all_reduce(loc2, op=dist.ReduceOp.SUM)  # all_reduce #2 / iter
         r_norm_sq = loc2[0]
@@ -334,7 +344,8 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
         # Convergence check + verbose log: only every ``check_every`` iter.
         if k % check_every == 0:
-            r_norm = float(r_norm_sq.sqrt().item())
+            r_norm_sq_real = r_norm_sq.real if r_norm_sq.is_complex() else r_norm_sq
+            r_norm = float(r_norm_sq_real.sqrt().item())
             if verbose and (k % 100 == 0 or k < 5):
                 print(f"[shard-PCG] iter {k}: ||r||={r_norm:.3e}")
             if r_norm < tol:
@@ -401,7 +412,8 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         s_norm_sq = D._shard_dot(s, s)                 # all_reduce #3
 
         if k % check_every == 0:
-            s_norm = float(s_norm_sq.sqrt().item())
+            s_norm_sq_real = s_norm_sq.real if s_norm_sq.is_complex() else s_norm_sq
+            s_norm = float(s_norm_sq_real.sqrt().item())
             if s_norm < tol:
                 x = x + alpha * p_hat
                 if verbose:
@@ -412,7 +424,7 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         s_hat = M_apply(s)
         t = D._shard_matvec(s_hat)
         # Fuse <t,t> + <t,s> into a single 2-element all_reduce.
-        loc2 = torch.stack([torch.dot(t, t), torch.dot(t, s)])
+        loc2 = torch.stack([_local_dot(t, t), _local_dot(t, s)])
         if _DIST_AVAILABLE and dist.is_initialized():
             dist.all_reduce(loc2, op=dist.ReduceOp.SUM)  # all_reduce #4
         omega = loc2[1] / loc2[0]                      # NaN if breakdown
@@ -421,7 +433,8 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         r_norm_sq = D._shard_dot(r, r)                 # all_reduce #5
 
         if k % check_every == 0:
-            r_norm = float(r_norm_sq.sqrt().item())
+            r_norm_sq_real = r_norm_sq.real if r_norm_sq.is_complex() else r_norm_sq
+            r_norm = float(r_norm_sq_real.sqrt().item())
             last_r_norm = r_norm
             if verbose and (k % 100 == 0 or k < 5):
                 print(f"[shard-PBiCGStab] iter {k}: ||r||={r_norm:.3e}")

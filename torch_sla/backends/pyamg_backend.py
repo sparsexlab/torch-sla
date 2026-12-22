@@ -333,12 +333,13 @@ def _coarse_inverse(dense: Tensor, floor: Optional[_RoundoffFloor] = None) -> Te
     if scale == 0.0:
         return torch.zeros_like(dense)
     eps = torch.finfo(dense.real.dtype).eps
+    from .._materialize import to_numpy
     absA = dense.abs()
-    s_np = _scaling(torch.diagonal(absA).cpu().numpy(), absA.amax(dim=1).cpu().numpy())
+    s_np = _scaling(to_numpy(torch.diagonal(absA)), to_numpy(absA.amax(dim=1)))
     s = torch.from_numpy(s_np).to(dtype=absA.dtype, device=dense.device)
     S = s[:, None] * dense * s[None, :]
     if floor is None:
-        floor = _RoundoffFloor(dense.cpu().numpy(), s_np)
+        floor = _RoundoffFloor(to_numpy(dense), s_np)
     tol = floor.bound
 
     def unscaled(inverse: Tensor) -> Tensor:
@@ -348,8 +349,8 @@ def _coarse_inverse(dense: Tensor, floor: Optional[_RoundoffFloor] = None) -> Te
         """The round-off of the candidates (zero for the others)."""
         f = torch.zeros(candidates.shape, dtype=absA.dtype, device=dense.device)
         if bool(candidates.any()):
-            of = floor.of(U[:, candidates].cpu().numpy(),
-                          None if V is None else V[:, candidates].cpu().numpy())
+            of = floor.of(to_numpy(U[:, candidates]),
+                          None if V is None else to_numpy(V[:, candidates]))
             f[candidates] = torch.from_numpy(of).to(dtype=f.dtype, device=f.device)
         return f
 
@@ -694,11 +695,12 @@ class PyAMGHierarchy:
         """Build a hierarchy from a torch COO triple. Convenience wrapper
         that bounces through scipy CSR for PyAMG's setup phase."""
         import scipy.sparse as sp
+        from .._materialize import to_numpy
         kwargs.setdefault("device", val.device)
         kwargs.setdefault("dtype", val.dtype)
         A_csr = sp.coo_matrix(
-            (val.detach().resolve_conj().resolve_neg().cpu().numpy(),
-             (row.detach().cpu().numpy(), col.detach().cpu().numpy())),
+            (to_numpy(val),
+             (to_numpy(row), to_numpy(col))),
             shape=shape,
         ).tocsr()
         return cls.from_scipy_csr(A_csr, **kwargs)
@@ -731,7 +733,8 @@ class PyAMGHierarchy:
         if L.A_dense_inv is not None:
             return L.A_dense_inv @ b
         if L.coarse_lu is not None:
-            z = L.coarse_lu.solve(b.detach().cpu().numpy())
+            from .._materialize import to_numpy
+            z = L.coarse_lu.solve(to_numpy(b))
             return torch.from_numpy(z).to(device=b.device, dtype=b.dtype)
         raise RuntimeError("the coarsest level of the hierarchy has no coarse solver")
 
