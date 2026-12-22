@@ -176,7 +176,7 @@ class TestSolverCacheUnit:
 
     def test_dtype_difference_misses_even_with_equal_values(self):
         """float32 vs float64 values and int32 vs int64 indices with equal
-        numerical entries must not share a cache entry."""
+        numerical entries must not share a cache entry or bucket."""
         cache = SolverCache(max_size=8)
         v64, r64, c64, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
         v32 = v64.to(torch.float32)
@@ -188,22 +188,97 @@ class TestSolverCacheUnit:
         o_r32 = cache.get_or_build(make_key(v64, r32, c64, shape), lambda: object())
         o_c32 = cache.get_or_build(make_key(v64, r64, c32, shape), lambda: object())
         assert len({o64, o32, o_r32, o_c32}) == 4
+        assert len(cache._buckets) == 4
         assert cache.stats()["misses"] == 4
 
     def test_device_difference_isolated_in_bucket_key(self):
         """Dropping any of val.device / row.device / col.device from the bucket
-        key must fail (meta tensors cannot run torch.equal against CPU clones)."""
+        key must fail: each device combination lands in its own bucket."""
+        from torch_sla.solver_cache import _extract_key
+
         cache = SolverCache(max_size=8)
         v, r, c, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
-        cache.get_or_build(make_key(v, r, c, shape), lambda: object())
+        k_cpu = make_key(v, r, c, shape)
+        cache.get_or_build(k_cpu, lambda: object())
 
         v_meta = torch.empty_like(v, device="meta")
         r_meta = torch.empty_like(r, device="meta")
         c_meta = torch.empty_like(c, device="meta")
-        assert make_key(v_meta, r_meta, c_meta, shape) not in cache
-        assert make_key(v_meta, r, c, shape) not in cache
-        assert make_key(v, r_meta, c, shape) not in cache
-        assert make_key(v, r, c_meta, shape) not in cache
+        keys = [
+            k_cpu,
+            make_key(v_meta, r_meta, c_meta, shape),
+            make_key(v_meta, r, c, shape),
+            make_key(v, r_meta, c, shape),
+            make_key(v, r, c_meta, shape),
+        ]
+        bucket_keys = [_extract_key(k)[0] for k in keys]
+        assert len(set(bucket_keys)) == 5
+        for k_other in keys[1:]:
+            assert k_other not in cache
+
+    @pytest.mark.parametrize("inf_pos", ["val", "row", "col"])
+    def test_mixed_normal_and_inference_aba_edit_during_build_is_not_cached(self, inf_pos):
+        """When one tensor is an inference tensor and another is an ordinary
+        tensor, an ABA edit on the ordinary tensor during build() must still be
+        caught by that tensor's individual _version check."""
+        cache = SolverCache(max_size=8)
+        v = torch.tensor([4.0, -1.0, -1.0, 4.0], dtype=torch.float64)
+        r = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+        c = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+        with torch.inference_mode():
+            if inf_pos == "val":
+                v = v.clone()
+            elif inf_pos == "row":
+                r = r.clone()
+            else:
+                c = c.clone()
+
+        def build():
+            if inf_pos != "val":
+                old = v[0].item()
+                v[0] = 99.0
+                v[0] = old
+            else:
+                old = r[0].item()
+                r[0] = 1
+                r[0] = old
+            return "ABA_MIXED"
+
+        got = cache.get_or_build(make_key(v, r, c, (2, 2)), build)
+        assert got == "ABA_MIXED"
+        assert len(cache) == 0
+
+    def test_concurrent_same_matrix_miss_deduplicates_to_single_entry(self):
+        """Two threads missing on the exact same matrix concurrently (synced
+        inside build() with a barrier) must end with one cache entry and both
+        callers receiving the identical object."""
+        cache = SolverCache(max_size=8)
+        v, r, c, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        barrier = threading.Barrier(2)
+        results = [None, None]
+        errors = []
+
+        def worker(idx):
+            try:
+                def build():
+                    barrier.wait(timeout=5.0)
+                    return object()
+
+                results[idx] = cache.get_or_build(make_key(v, r, c, shape), build)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t0 = threading.Thread(target=worker, args=(0,))
+        t1 = threading.Thread(target=worker, args=(1,))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        assert errors == []
+        assert results[0] is not None
+        assert results[0] is results[1]
+        assert len(cache) == 1
+        assert cache.stats()["misses"] == 2
 
     def test_clear_during_build_does_not_insert_stale_entry(self):
         """A build() that was already in flight when clear() ran must not

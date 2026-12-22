@@ -476,6 +476,70 @@ def test_pattern_lookup_rules(fake):
     assert fake.count("execute", "ANALYSIS") == analyses + 1
 
 
+@pytest.mark.parametrize("edit_kind", ["dot_data", "dot_data_reassign", "numpy"])
+def test_pattern_lookup_detects_non_versioned_index_edits(fake, edit_kind):
+    """Writes to row/col through ``.data`` or a shared NumPy buffer do not move
+    ``_version``; ``CUDSS_CACHE`` must still verify index contents with
+    ``torch.equal`` and rebuild the plan."""
+    val, row0, col0, n = _matrix("general", n=9)
+    b = _rhs(n, val.dtype)
+    row = row0.clone()
+    if edit_kind == "numpy":
+        col_np = col0.numpy().copy()
+        col = torch.from_numpy(col_np)
+    else:
+        col = col0.clone()
+        col_np = None
+
+    x1 = nvmath_solve(val, row, col, (n, n), b)
+    _close(x1, torch.linalg.solve(_dense(val, row, col, n), b))
+    analyses = fake.count("execute", "ANALYSIS")
+
+    # Swap two entries' column indices (keeps all indices in range, changes pattern).
+    swap_idx = int((row != col).nonzero()[0])
+    new_c = (int(col[swap_idx].item()) + 1) % n
+    if new_c == int(row[swap_idx].item()):
+        new_c = (new_c + 1) % n
+    if edit_kind == "dot_data":
+        col.data[swap_idx] = new_c
+    elif edit_kind == "dot_data_reassign":
+        c_new = col.detach().clone()
+        c_new[swap_idx] = new_c
+        col.data = c_new
+    else:
+        col_np[swap_idx] = new_c
+
+    x2 = nvmath_solve(val, row, col, (n, n), b)
+    _close(x2, torch.linalg.solve(_dense(val, row, col, n), b))
+    assert fake.count("execute", "ANALYSIS") == analyses + 1
+
+
+def test_cudss_cache_mid_build_numpy_index_edit_is_not_cached(fake, monkeypatch):
+    """If an index tensor changes through a shared NumPy buffer while a new
+    plan is being analysed/factorised, the plan is not inserted into the cache."""
+    val, row0, col0, n = _matrix("general", n=9)
+    b = _rhs(n, val.dtype)
+    row = row0.clone()
+    col_np = col0.numpy().copy()
+    col = torch.from_numpy(col_np)
+
+    orig_factorize = CUDSS_CACHE._factorize
+    mutated = False
+
+    def mutating_factorize(engine):
+        nonlocal mutated
+        orig_factorize(engine)
+        if not mutated:
+            mutated = True
+            k = int((row != col).nonzero()[0])
+            col_np[k] = (int(col_np[k]) + 1) % n
+
+    monkeypatch.setattr(CUDSS_CACHE, "_factorize", mutating_factorize)
+    nvmath_solve(val, row, col, (n, n), b)
+    assert len(CUDSS_CACHE) == 0
+    assert CUDSS_CACHE.stats()["temporary"] >= 1
+
+
 def test_forward_and_adjoint_general_plans_share_a_key_and_are_told_apart(fake):
     """A and A^H of a general matrix have equal keys (C4); identity comes first."""
     val, row, col, n = _matrix("general", n=8)
@@ -1728,4 +1792,28 @@ def test_cuda_index_tensors_written_inside_inference_mode_are_not_mistaken(real_
     x_out = nvmath_solve(val[perm], row, col, (n, n), b)
     _close(x_in, ref)
     _close(x_out, ref)
+    assert real_cache.stats()["analyses"] == analyses + 1
+
+
+@needs_cudss
+def test_cuda_dot_data_index_edit_is_detected(real_cache):
+    """On CUDA, editing index tensors via ``.data`` without moving ``_version``
+    must miss the cached plan and solve the updated matrix accurately."""
+    val, row0, col0, n = _matrix("general", n=20, device="cuda")
+    row = row0.clone()
+    col = col0.clone()
+    b = _rhs(n, val.dtype, device="cuda")
+
+    x1 = nvmath_solve(val, row, col, (n, n), b)
+    _close(x1, torch.linalg.solve(_dense(val, row, col, n), b))
+    analyses = real_cache.stats()["analyses"]
+
+    k = int((row != col).nonzero()[0].item())
+    new_c = (int(col[k].item()) + 1) % n
+    if new_c == int(row[k].item()):
+        new_c = (new_c + 1) % n
+    col.data[k] = new_c
+
+    x2 = nvmath_solve(val, row, col, (n, n), b)
+    _close(x2, torch.linalg.solve(_dense(val, row, col, n), b))
     assert real_cache.stats()["analyses"] == analyses + 1
