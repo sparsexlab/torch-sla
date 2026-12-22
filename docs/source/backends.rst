@@ -873,15 +873,15 @@ The standalone ``backend="pyamg"`` / ``backend="amgx"`` solves and the
 internal ``pyamg_preconditioner`` / ``amgx_preconditioner`` factories instead
 reuse setups through :data:`~torch_sla.SOLVER_CACHE` (a thread-safe LRU cache,
 default 8 entries). An entry is reused only when the shape, dtypes, devices,
-sparsity pattern, and **all** matrix values match exactly -- repeated calls
-with the same unmodified tensor objects hit in :math:`O(1)` via weak
-references and PyTorch's ``_version`` counters (detecting in-place edits),
-while distinct equal tensors or inference tensors are checked element-wise
-with ``torch.equal`` against private detached copies (never retaining autograd
-graphs). Writes that bypass PyTorch's version counter (``.data`` or a shared
-NumPy buffer) are not detected automatically; call ``SOLVER_CACHE.clear()``
-after such writes, or ``SOLVER_CACHE.set_max_size(N)`` /
-``SOLVER_CACHE.stats()`` to tune or inspect the cache.
+sparsity pattern, and **all** matrix values match exactly: every lookup
+confirms ``val``, ``row``, and ``col`` element-wise with ``torch.equal``
+against private detached copies (never retaining autograd graphs; weak
+references only choose which candidate in a bucket to compare first), so
+ordinary in-place edits, ``.data`` writes or reassignments, and edits through
+shared NumPy buffers (``from_numpy``, ``as_tensor``, ``.numpy()``) are all
+detected automatically. Use ``SOLVER_CACHE.clear()``,
+``SOLVER_CACHE.set_max_size(N)``, and ``SOLVER_CACHE.stats()`` to clear,
+resize, or inspect the cache.
 
 PyAMG's setup seeds NumPy's global random state (``seed=0``) and restores
 it after, so the same matrix and options give the same hierarchy whatever

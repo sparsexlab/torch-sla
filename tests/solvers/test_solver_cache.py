@@ -21,6 +21,7 @@ import threading
 import warnings
 import weakref
 
+import numpy as np
 import pytest
 import torch
 
@@ -174,16 +175,102 @@ class TestSolverCacheUnit:
         assert cache.stats()["misses"] == 1
 
     def test_dtype_difference_misses_even_with_equal_values(self):
-        """float32 and float64 tensors with equal numerical entries must not
-        share a cache entry (even though torch.equal treats them as equal)."""
+        """float32 vs float64 values and int32 vs int64 indices with equal
+        numerical entries must not share a cache entry."""
         cache = SolverCache(max_size=8)
-        v64, r, c, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        v64, r64, c64, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
         v32 = v64.to(torch.float32)
+        r32 = r64.to(torch.int32)
+        c32 = c64.to(torch.int32)
 
-        o64 = cache.get_or_build(make_key(v64, r, c, shape), lambda: object())
-        o32 = cache.get_or_build(make_key(v32, r, c, shape), lambda: object())
-        assert o64 is not o32
-        assert cache.stats()["misses"] == 2
+        o64 = cache.get_or_build(make_key(v64, r64, c64, shape), lambda: object())
+        o32 = cache.get_or_build(make_key(v32, r64, c64, shape), lambda: object())
+        o_r32 = cache.get_or_build(make_key(v64, r32, c64, shape), lambda: object())
+        o_c32 = cache.get_or_build(make_key(v64, r64, c32, shape), lambda: object())
+        assert len({o64, o32, o_r32, o_c32}) == 4
+        assert cache.stats()["misses"] == 4
+
+    def test_device_difference_isolated_in_bucket_key(self):
+        """Dropping any of val.device / row.device / col.device from the bucket
+        key must fail (meta tensors cannot run torch.equal against CPU clones)."""
+        cache = SolverCache(max_size=8)
+        v, r, c, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        cache.get_or_build(make_key(v, r, c, shape), lambda: object())
+
+        v_meta = torch.empty_like(v, device="meta")
+        r_meta = torch.empty_like(r, device="meta")
+        c_meta = torch.empty_like(c, device="meta")
+        assert make_key(v_meta, r_meta, c_meta, shape) not in cache
+        assert make_key(v_meta, r, c, shape) not in cache
+        assert make_key(v, r_meta, c, shape) not in cache
+        assert make_key(v, r, c_meta, shape) not in cache
+
+    def test_clear_during_build_does_not_insert_stale_entry(self):
+        """A build() that was already in flight when clear() ran must not
+        re-populate the cleared cache once it finishes."""
+        cache = SolverCache(max_size=8)
+        v, r, c, shape = _tridiagonal(torch.full((12,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        entered = threading.Event()
+        proceed = threading.Event()
+        out = []
+
+        def build():
+            entered.set()
+            proceed.wait()
+            return "BUILT_BEFORE_CLEAR"
+
+        t = threading.Thread(
+            target=lambda: out.append(cache.get_or_build(make_key(v, r, c, shape), build))
+        )
+        t.start()
+        assert entered.wait(timeout=5.0)
+        cache.clear()
+        proceed.set()
+        t.join(timeout=5.0)
+
+        assert out == ["BUILT_BEFORE_CLEAR"]
+        assert len(cache) == 0
+        assert make_key(v, r, c, shape) not in cache
+
+    def test_in_place_numpy_edit_during_build_is_not_cached(self):
+        """If caller values change through a shared NumPy buffer while build()
+        is running (without bumping _version), the result is not cached."""
+        cache = SolverCache(max_size=8)
+        v0, r, c, shape = _tridiagonal(torch.full((12,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        arr = v0.numpy().copy()
+        v = torch.from_numpy(arr)
+
+        def build():
+            arr[0] = 99.0  # mutates v's buffer without moving _version
+            return "STALE_BUILD"
+
+        got = cache.get_or_build(make_key(v, r, c, shape), build)
+        assert got == "STALE_BUILD"
+        assert len(cache) == 0
+
+    def test_uncontended_miss_skips_second_bucket_scan(self, monkeypatch):
+        """On an uncontended miss in an 8-entry bucket, get_or_build must not
+        re-scan the bucket after build()."""
+        cache = SolverCache(max_size=8)
+        v0, r, c, shape = _tridiagonal(torch.full((16,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        for k in range(8):
+            vk = v0.clone()
+            vk[0] = 4.0 + k
+            cache.get_or_build(make_key(vk, r, c, shape), lambda k=k: k)
+
+        rescan_calls = 0
+        orig = cache._find_entry_by_snapshots
+
+        def spy(*args, **kwargs):
+            nonlocal rescan_calls
+            rescan_calls += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(cache, "_find_entry_by_snapshots", spy)
+        v_new = v0.clone()
+        v_new[0] = 42.0
+        assert cache.get_or_build(make_key(v_new, r, c, shape), lambda: 42) == 42
+        assert rescan_calls == 0
 
     def test_conj_view_is_distinct_from_original(self):
         """A lazy torch.conj(val) view must not collide with val."""
@@ -631,6 +718,150 @@ def test_pyamg_float32_converges_cleanly():
     assert _rel_err(x1, torch.linalg.solve(_dense(*A1), b)) < 1e-5
     assert _rel_err(x2, torch.linalg.solve(_dense(*A2), b)) < 1e-5
     assert not any("converge" in str(w.message) for w in rec)
+
+
+@needs_pyamg
+@pytest.mark.parametrize("requires_grad", [False, True], ids=["no-grad", "requires-grad"])
+@pytest.mark.parametrize("wrap", ["from_numpy", "as_tensor"])
+def test_pyamg_regression_shared_numpy_buffer_edit(wrap, requires_grad):
+    """Editing a NumPy array wrapped via torch.from_numpy / torch.as_tensor
+    does not increment _version; the cache must still compare contents and
+    solve the updated system."""
+    n = 30
+    v0, r, c, shape = _tridiagonal(torch.full((n,), 4.0, dtype=torch.float64), -1.0, -1.0)
+    arr = v0.numpy().copy()
+    v = torch.from_numpy(arr) if wrap == "from_numpy" else torch.as_tensor(arr)
+    if requires_grad:
+        v.requires_grad_(True)
+    b = torch.ones(n, dtype=torch.float64)
+    A = SparseTensor(v, r, c, shape)
+    SOLVER_CACHE.clear()
+
+    x1, info1 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    assert info1.converged
+    assert _rel_err(x1.detach(), torch.linalg.solve(_dense(v.detach(), r, c, shape), b)) < 1e-10
+
+    arr[0] = 20.0
+    arr[7] = 12.0
+    x2, info2 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    ref2 = torch.linalg.solve(_dense(v.detach(), r, c, shape), b)
+    assert info2.converged
+    assert _rel_err(x2.detach(), ref2) < 1e-10
+
+
+@needs_pyamg
+def test_pyamg_regression_numpy_view_edit():
+    """Editing values through ``val.numpy()[i] = ...`` does not increment
+    _version; the second solve must rebuild and match the direct solution."""
+    n = 30
+    v, r, c, shape = _tridiagonal(torch.full((n,), 4.0, dtype=torch.float64), -1.0, -1.0)
+    b = torch.ones(n, dtype=torch.float64)
+    A = SparseTensor(v, r, c, shape)
+    SOLVER_CACHE.clear()
+
+    x1, info1 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    assert info1.converged
+    assert _rel_err(x1, torch.linalg.solve(_dense(v, r, c, shape), b)) < 1e-10
+
+    v.numpy()[0] = 20.0
+    v.numpy()[9] = 15.0
+    x2, info2 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    assert info2.converged
+    assert _rel_err(x2, torch.linalg.solve(_dense(v, r, c, shape), b)) < 1e-10
+
+
+@needs_pyamg
+@pytest.mark.parametrize("requires_grad", [False, True], ids=["no-grad", "requires-grad"])
+@pytest.mark.parametrize("op", ["setitem", "mul_", "copy_"])
+def test_pyamg_regression_dot_data_in_place_edit(op, requires_grad):
+    """Writing through ``val.data[...]`` / ``val.data.mul_`` / ``val.data.copy_``
+    bypasses _version; the cache must still detect the changed values."""
+    n = 30
+    v, r, c, shape = _tridiagonal(torch.full((n,), 4.0, dtype=torch.float64), -1.0, -1.0)
+    if requires_grad:
+        v.requires_grad_(True)
+    b = torch.ones(n, dtype=torch.float64)
+    A = SparseTensor(v, r, c, shape)
+    SOLVER_CACHE.clear()
+
+    x1, info1 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    assert info1.converged
+    assert _rel_err(x1.detach(), torch.linalg.solve(_dense(v.detach(), r, c, shape), b)) < 1e-10
+
+    if op == "setitem":
+        v.data[0] = 20.0
+        v.data[5] = 11.0
+    elif op == "mul_":
+        v.data.mul_(2.5)
+    else:
+        v.data.copy_(v.detach() * 3.0)
+
+    x2, info2 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    ref2 = torch.linalg.solve(_dense(v.detach(), r, c, shape), b)
+    assert info2.converged
+    assert _rel_err(x2.detach(), ref2) < 1e-10
+
+
+@needs_pyamg
+def test_pyamg_regression_row_dot_data_edit():
+    """Editing index entries through ``row.data[i] = ...`` bypasses _version;
+    the cache must still detect the changed sparsity pattern."""
+    n = 30
+    v, r, c, shape = _tridiagonal(torch.full((n,), 6.0, dtype=torch.float64), -1.0, -1.0)
+    b = torch.ones(n, dtype=torch.float64)
+    A = SparseTensor(v, r, c, shape)
+    SOLVER_CACHE.clear()
+
+    x1, info1 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    assert info1.converged
+    assert _rel_err(x1, torch.linalg.solve(_dense(v, r, c, shape), b)) < 1e-10
+
+    # Move one off-diagonal entry to a different row via .data.
+    r.data[n + 4] = 0
+    x2, info2 = solve(A, b, backend="pyamg", atol=1e-10, maxiter=100, return_info=True)
+    ref2 = torch.linalg.solve(_dense(v, r, c, shape), b)
+    assert info2.converged
+    assert _rel_err(x2, ref2) < 1e-10
+
+
+@needs_pyamg
+@pytest.mark.parametrize("requires_grad", [False, True], ids=["no-grad", "requires-grad"])
+@pytest.mark.parametrize("kind", ["new-tensor", "conj-view"])
+def test_pyamg_regression_dot_data_reassignment(kind, requires_grad):
+    """Reassigning ``val.data = new_tensor`` or ``val.data = torch.conj(...)``
+    keeps the same live Tensor object and _version; the cache must rebuild."""
+    n = 30
+    if kind == "conj-view":
+        (v, r, c, shape), _ = _complex_imag_diag_pair(n=n)
+        v = v.clone()
+        # Give diagonal a nonzero imaginary part so conj(v) != v.
+        v[:n] = v[:n] + 2.0j
+        b = torch.ones(n, dtype=torch.complex128)
+        method = "smoothed_aggregation"
+    else:
+        v, r, c, shape = _tridiagonal(torch.full((n,), 4.0, dtype=torch.float64), -1.0, -1.0)
+        b = torch.ones(n, dtype=torch.float64)
+        method = "ruge_stuben"
+    if requires_grad:
+        v.requires_grad_(True)
+    A = SparseTensor(v, r, c, shape)
+    SOLVER_CACHE.clear()
+
+    x1, info1 = solve(A, b, backend="pyamg", method=method, atol=1e-10, maxiter=100,
+                      return_info=True)
+    assert info1.converged
+    assert _rel_err(x1.detach(), torch.linalg.solve(_dense(v.detach(), r, c, shape), b)) < 1e-10
+
+    if kind == "conj-view":
+        v.data = torch.conj(v.detach())
+    else:
+        v.data = v.detach().clone() * 3.0
+
+    x2, info2 = solve(A, b, backend="pyamg", method=method, atol=1e-10, maxiter=100,
+                      return_info=True)
+    ref2 = torch.linalg.solve(_dense(v.detach().resolve_conj(), r, c, shape), b)
+    assert info2.converged
+    assert _rel_err(x2.detach(), ref2) < 1e-10
 
 
 @needs_pyamg

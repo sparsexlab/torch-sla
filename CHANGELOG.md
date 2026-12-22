@@ -231,15 +231,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   magnitudes) collided on the same cache key and silently reused the stale
   hierarchy/solver and matrix. `SOLVER_CACHE` is now thread-safe (`RLock`) and
   reuses an entry only when shape, entry count, value/index dtypes, devices,
-  sparsity pattern, and **all** values match exactly: repeated solves with the
-  same unmodified tensor objects hit in O(1) via weak references and PyTorch
-  `_version` counters (zero tensor reads and zero CUDA syncs; ~1.9 us vs
-  ~597 us at 1e6 float64 non-zeros on CPU), while distinct equal tensors or
-  `inference_mode` tensors fall back to exact `torch.equal` against private
-  detached contiguous copies (never retaining autograd graphs, evicted with
-  the existing LRU `max_size=8`). With collisions eliminated, the extra
-  true-residual COO matvec workaround in `_pyamg_columns` (which also risked
-  false-negative `converged=False` in float32 near 1e-7) has been removed.
+  sparsity pattern, and **all** values match exactly: every cache hit confirms
+  `val`, `row`, and `col` element-wise via `torch.equal` against private
+  detached contiguous copies taken before `build()` (never retaining autograd
+  graphs, evicted with the existing LRU `max_size=8`), detecting ordinary
+  in-place edits, `.data` writes/reassignments, and shared NumPy buffer edits
+  alike (weak references only prioritise candidate order within a bucket). On
+  CPU at `1e6` non-zeros (Apple Silicon, PyTorch 2.16), a same-object cache
+  hit takes `541 us` vs `588 us` on `main` in `float64` and `520 us` vs
+  `295 us` in `float32`, while on CUDA it replaces 15 host reads with at most
+  3. With collisions eliminated, the extra true-residual COO matvec workaround
+  in `_pyamg_columns` (which also risked false-negative `converged=False` in
+  float32 near 1e-7) has been removed.
 - **The PyAMG V-cycle is a fixed symmetric positive definite preconditioner**
   (`solve(..., method="cg", preconditioner="amg")`, `backend="pyamg"`,
   `pyamg_preconditioner`, `PyAMGHierarchy`). Its point Jacobi smoother of

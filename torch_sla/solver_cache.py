@@ -17,30 +17,32 @@ Backends opt in explicitly via :meth:`SolverCache.get_or_build`; user
 code controls the cache through the module-level singleton
 :data:`SOLVER_CACHE`.
 
-Exact matching and fast path
-----------------------------
+Exact matching
+--------------
 A cached entry is reused only when the matrix shape, entry count, value
 and index dtypes, devices, sparsity pattern, and **all** numerical values
-match the matrix it was built from -- never from a partial sample or
-probabilistic hash:
+match the matrix it was built from -- never from a partial sample,
+probabilistic hash, or version-counter shortcut:
 
-* **O(1) identity fast path**: each cached entry keeps weak references
-  and ``_version`` counters for the ``(val, row, col)`` tensors it last
-  matched. When the caller passes the exact same live tensor objects and
-  none of their ``_version`` counters moved (any PyTorch in-place write
-  to a tensor or any view sharing its storage increments ``_version``),
-  the lookup hits immediately without reading tensor memory or
-  synchronizing CUDA devices.
-* **Exact content fallback**: when new tensor objects are passed (e.g.
-  cloned tensors, conjugate/negated views, or inference tensors which
-  have no ``_version`` counter), or after an in-place edit bumps
-  ``_version``, the cache compares all entries with ``torch.equal``
-  against detached, contiguous private copies stored in the entry.
-* **Caveat shared with PyTorch autograd**: mutations that deliberately
-  bypass PyTorch's version counter (writing through deprecated ``.data``,
-  a NumPy buffer sharing the memory, or raw ``data_ptr()``) are not
-  visible to the version counter; call :meth:`SOLVER_CACHE.clear` after
-  such writes.
+* **Hash bucketing**: immutable metadata ``(shape, dtypes, devices, nnz,
+  tensor shapes)`` selects the candidate bucket in O(1) without reading
+  tensor memory.
+* **Exact confirmation on every hit**: every lookup compares ``val``,
+  ``row``, and ``col`` element-wise with ``torch.equal`` against private
+  detached, resolved, contiguous snapshots stored in the cache entry
+  (checking values first so fixed-pattern value updates reject without
+  reading indices). Weak references to the most recently matched tensor
+  objects are used only to pick which candidate in a bucket to compare
+  first, never to accept a hit without comparing contents -- so edits
+  through shared NumPy buffers (``torch.from_numpy``, ``torch.as_tensor``,
+  ``.numpy()``), ``.data`` writes or reassignments, and ordinary in-place
+  PyTorch operations are all detected reliably.
+* **Build snapshot integrity**: clones are taken *before* ``build()``
+  runs, and after ``build()`` finishes the cache confirms (via ``_version``
+  when available and exact ``torch.equal`` against the pre-build clones)
+  that the caller's tensors did not change while ``build()`` ran; if they
+  did, or if :meth:`SolverCache.clear` ran concurrently, the result is
+  returned without being inserted into the cache.
 
 Memory and eviction
 -------------------
@@ -178,8 +180,9 @@ def make_key(val: Tensor, row: Tensor, col: Tensor,
 
 
 class _MatrixSnapshot:
-    """Detached copy of ``(val, row, col)`` plus weakrefs and ``_version``
-    counters for O(1) identity hits on unchanged caller tensors."""
+    """Detached copy of ``(val, row, col)`` for exact ``torch.equal`` matching,
+    plus weak references used solely to prioritise candidate ordering within a
+    bucket (never to accept a hit without comparing contents)."""
 
     __slots__ = (
         "val_clone",
@@ -188,9 +191,6 @@ class _MatrixSnapshot:
         "val_ref",
         "row_ref",
         "col_ref",
-        "val_version",
-        "row_version",
-        "col_version",
     )
 
     def __init__(self, val: Tensor, row: Tensor, col: Tensor):
@@ -200,85 +200,45 @@ class _MatrixSnapshot:
         self.val_ref: Optional[weakref.ref] = None
         self.row_ref: Optional[weakref.ref] = None
         self.col_ref: Optional[weakref.ref] = None
-        self.val_version: Optional[int] = None
-        self.row_version: Optional[int] = None
-        self.col_version: Optional[int] = None
         self.remember(val, row, col)
 
     def remember(self, val: Tensor, row: Tensor, col: Tensor) -> None:
-        """Record weak references and ``_version`` counters for the O(1) fast
-        path (skipped for inference tensors or wrappers without ``_version``)."""
-        vv = _tensor_version(val)
-        if vv is not None:
-            ref = _weakref_or_none(val)
-            self.val_ref = ref
-            self.val_version = vv if ref is not None else None
-        else:
-            self.val_ref = None
-            self.val_version = None
+        """Record weak references to prioritise this entry on future lookups
+        with the same tensor objects."""
+        self.val_ref = _weakref_or_none(val)
+        self.row_ref = _weakref_or_none(row)
+        self.col_ref = _weakref_or_none(col)
 
-        rv = _tensor_version(row)
-        if rv is not None:
-            ref = _weakref_or_none(row)
-            self.row_ref = ref
-            self.row_version = rv if ref is not None else None
-        else:
-            self.row_ref = None
-            self.row_version = None
-
-        cv = _tensor_version(col)
-        if cv is not None:
-            ref = _weakref_or_none(col)
-            self.col_ref = ref
-            self.col_version = cv if ref is not None else None
-        else:
-            self.col_ref = None
-            self.col_version = None
-
-    def _same_val(self, val: Tensor) -> bool:
-        ref = self.val_ref
+    def matches_objects(self, val: Tensor, row: Tensor, col: Tensor) -> bool:
+        """Whether ``(val, row, col)`` are the exact tensor objects this
+        snapshot last matched. Used only for candidate ordering, never to
+        accept a cache hit."""
+        vr, rr, cr = self.val_ref, self.row_ref, self.col_ref
         return (
-            ref is not None
-            and ref() is val
-            and val._version == self.val_version
-        )
-
-    def _same_row(self, row: Tensor) -> bool:
-        ref = self.row_ref
-        return (
-            ref is not None
-            and ref() is row
-            and row._version == self.row_version
-        )
-
-    def _same_col(self, col: Tensor) -> bool:
-        ref = self.col_ref
-        return (
-            ref is not None
-            and ref() is col
-            and col._version == self.col_version
-        )
-
-    def same_objects(self, val: Tensor, row: Tensor, col: Tensor) -> bool:
-        """O(1) identity + version-counter match (no tensor reads, no sync)."""
-        return (
-            self._same_val(val)
-            and self._same_row(row)
-            and self._same_col(col)
+            vr is not None and vr() is val
+            and rr is not None and rr() is row
+            and cr is not None and cr() is col
         )
 
     def same_content(self, val: Tensor, row: Tensor, col: Tensor) -> bool:
-        """Exact element-wise comparison, skipping tensors already verified by
-        identity. Checks values first so fixed-pattern value updates reject
-        without reading the index arrays."""
+        """Exact element-wise comparison of values and both index tensors.
+        Checks values first so fixed-pattern value updates reject without
+        reading the index arrays."""
+        if (
+            val.dtype != self.val_clone.dtype
+            or row.dtype != self.row_clone.dtype
+            or col.dtype != self.col_clone.dtype
+            or val.device != self.val_clone.device
+            or row.device != self.row_clone.device
+            or col.device != self.col_clone.device
+        ):
+            return False
         with torch.no_grad():
-            if not self._same_val(val) and not torch.equal(val, self.val_clone):
-                return False
-            if not self._same_row(row) and not torch.equal(row, self.row_clone):
-                return False
-            if not self._same_col(col) and not torch.equal(col, self.col_clone):
-                return False
-        return True
+            return (
+                torch.equal(val, self.val_clone)
+                and torch.equal(row, self.row_clone)
+                and torch.equal(col, self.col_clone)
+            )
 
     def equals_snapshot(self, other: "_MatrixSnapshot") -> bool:
         with torch.no_grad():
@@ -336,9 +296,8 @@ class SolverCache:
     ``(backend_label, SparsityKey, frozen_config)``) and a thunk that
     constructs the expensive state on a cache miss.
 
-    Repeated calls with the same unmodified tensor objects hit in O(1)
-    without reading tensor memory; equal copies hit via exact
-    ``torch.equal`` comparison against private detached snapshots.
+    Every matrix cache hit is confirmed by exact ``torch.equal`` comparison
+    of the values and both index tensors against private detached snapshots.
     The lock is not held while ``build()`` executes.
 
     Eviction policy: least-recently-used; LRU order tracked via
@@ -352,6 +311,8 @@ class SolverCache:
         self._entries: OrderedDict[int, _CacheEntry] = OrderedDict()
         self._buckets: Dict[Any, List[int]] = {}
         self._ids = itertools.count()
+        self._clear_epoch = 0
+        self._insert_epoch = 0
         self._max_size = max_size
         self._hits = 0
         self._misses = 0
@@ -377,17 +338,28 @@ class SolverCache:
             return None
 
         n_probes = len(probes)
-        # Pass 1 (O(1)): identity + _version check over all candidates, MRU first.
+        checked: set[int] = set()
+
+        # Check entries whose weakrefs match the caller's tensor objects first
+        # (still confirmed by exact torch.equal -- identity is never used to
+        # accept a hit).
         for eid in reversed(bucket):
             entry = self._entries[eid]
             if len(entry.snapshots) == n_probes and all(
-                snap.same_objects(val, row, col)
+                snap.matches_objects(val, row, col)
                 for snap, (val, row, col) in zip(entry.snapshots, probes)
             ):
-                return entry
+                checked.add(eid)
+                if all(
+                    snap.same_content(val, row, col)
+                    for snap, (val, row, col) in zip(entry.snapshots, probes)
+                ):
+                    return entry
 
-        # Pass 2 (exact): element-wise comparison against detached clones, MRU first.
+        # Check remaining entries in the bucket (MRU first) by exact content.
         for eid in reversed(bucket):
+            if eid in checked:
+                continue
             entry = self._entries[eid]
             if len(entry.snapshots) == n_probes and all(
                 snap.same_content(val, row, col)
@@ -453,61 +425,67 @@ class SolverCache:
                 self._touch(entry)
                 return entry.value
             self._misses += 1
+            clear_epoch = self._clear_epoch
+            insert_epoch = self._insert_epoch
 
-        # Record versions before build(); snapshot inference tensors (which
-        # have no version counter) up front so mutations inside build()
-        # cannot desynchronise the snapshot.
-        pre_versions: List[Tuple[Optional[int], Optional[int], Optional[int]]] = []
-        pre_snapshots: List[Optional[_MatrixSnapshot]] = []
-        for val, row, col in probes:
-            vers = (_tensor_version(val), _tensor_version(row), _tensor_version(col))
-            pre_versions.append(vers)
-            if None in vers:
-                pre_snapshots.append(_MatrixSnapshot(val, row, col))
-            else:
-                pre_snapshots.append(None)
+        # Snapshot detached copies BEFORE build() so the stored clones match
+        # the matrix build() reads. Record _version counters too so ABA edits
+        # during build() are refused.
+        pre_versions: List[Tuple[Optional[int], Optional[int], Optional[int]]] = [
+            (_tensor_version(val), _tensor_version(row), _tensor_version(col))
+            for val, row, col in probes
+        ]
+        pre_snapshots: List[_MatrixSnapshot] = [
+            _MatrixSnapshot(val, row, col)
+            for val, row, col in probes
+        ]
 
         value = build()
 
-        snapshots_list: List[_MatrixSnapshot] = []
+        # Confirm after build() that caller tensors still equal the pre-build
+        # snapshots (both _version when available and exact torch.equal).
         cacheable = True
         for (val, row, col), vers, snap in zip(probes, pre_versions, pre_snapshots):
-            if snap is not None:
-                snapshots_list.append(snap)
-            else:
-                if (_tensor_version(val), _tensor_version(row), _tensor_version(col)) != vers:
-                    cacheable = False
-                    break
-                new_snap = _MatrixSnapshot(val, row, col)
-                # Guard against a concurrent in-place edit during cloning.
-                if (_tensor_version(val), _tensor_version(row), _tensor_version(col)) != vers:
-                    cacheable = False
-                    break
-                snapshots_list.append(new_snap)
+            if None not in vers and (
+                _tensor_version(val), _tensor_version(row), _tensor_version(col)
+            ) != vers:
+                cacheable = False
+                break
+            if not snap.same_content(val, row, col):
+                cacheable = False
+                break
 
         if not cacheable:
             return value
 
-        snapshots = tuple(snapshots_list)
+        snapshots = tuple(pre_snapshots)
         with self._lock:
-            if probes:
-                existing = self._find_entry_by_snapshots(bucket_key, snapshots)
-            else:
-                existing = self._find_entry(bucket_key, (), remember=False)
-            if existing is not None:
-                self._touch(existing)
-                return existing.value
+            # If clear() ran while build() was in flight, do not insert stale state.
+            if self._clear_epoch != clear_epoch:
+                return value
+            # Re-scan the bucket for concurrent duplicates only when another
+            # thread inserted an entry while build() was running.
+            if self._insert_epoch != insert_epoch:
+                if probes:
+                    existing = self._find_entry_by_snapshots(bucket_key, snapshots)
+                else:
+                    existing = self._find_entry(bucket_key, (), remember=False)
+                if existing is not None:
+                    self._touch(existing)
+                    return existing.value
 
             entry_id = next(self._ids)
             entry = _CacheEntry(entry_id, bucket_key, snapshots, value)
             self._entries[entry_id] = entry
             self._buckets.setdefault(bucket_key, []).append(entry_id)
+            self._insert_epoch += 1
             self._evict()
             return value
 
     def clear(self) -> None:
         """Drop all entries. Cumulative hit/miss counters are preserved."""
         with self._lock:
+            self._clear_epoch += 1
             self._entries.clear()
             self._buckets.clear()
 

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Benchmark per-solve cache-hit lookup cost of ``torch_sla.solver_cache``.
+"""Benchmark per-solve lookup cost of ``torch_sla.solver_cache``.
 
 Measures, for ``float64`` and ``float32`` COO matrices from ``1e3`` up to
 ``1e6`` non-zeros on CPU or CUDA:
 
-* **same-obj**: repeated cache hit with the exact same unmodified
-  ``(val, row, col)`` tensors (the common case of multi-RHS solves and
-  reused matrices).
+* **same-obj**: repeated cache hit with the exact same ``(val, row, col)``
+  tensors (confirmed via exact ``torch.equal`` on all three tensors).
 * **8-in-bucket**: cache hit rotating across 8 distinct cached matrices
-  sharing the exact same ``(shape, dtype, device, nnz)`` bucket.
+  sharing the exact same ``(shape, dtype, device, nnz)`` bucket (weakref
+  ordering compares the matching entry first).
 * **cloned-obj**: cache hit when distinct tensor objects with identical
-  values and indices are passed (forces the exact ``torch.equal`` path).
+  values and indices are passed.
+* **miss-8-bucket**: cache miss against an 8-entry bucket of distinct
+  matrices sharing the same ``(shape, dtype, device, nnz)`` (new ``val``
+  tensor differing at index 0, including snapshot cloning & eviction).
 * **pyamg-solve** (optional, when PyAMG is installed): end-to-end
   cache-hit ``torch_sla.solve(..., backend="pyamg")`` latency on 3-D
   Poisson matrices.
@@ -66,8 +69,8 @@ def bench_lookup(device: torch.device, sizes: list[int]) -> None:
         f"torch_sla={torch_sla.__file__})"
     )
     print(
-        f"{'dtype':8s} {'nnz':>10s} {'same-obj (us)':>15s} "
-        f"{'8-in-bucket (us)':>18s} {'cloned-obj (us)':>17s}"
+        f"{'dtype':8s} {'nnz':>10s} {'same-obj (us)':>14s} "
+        f"{'8-in-bkt (us)':>14s} {'cloned (us)':>13s} {'miss-8 (us)':>13s}"
     )
 
     for dtype in (torch.float64, torch.float32):
@@ -86,8 +89,8 @@ def bench_lookup(device: torch.device, sizes: list[int]) -> None:
                 lambda: 1,
             )
 
-            iters = 2000 if nnz <= 100_000 else 500
-            for _ in range(20):
+            iters = 1000 if nnz <= 10_000 else (300 if nnz <= 100_000 else 60)
+            for _ in range(10):
                 cache.get_or_build(
                     ("pyamg-hierarchy", make_key(val, row, col, shape), dev_idx, "ruge_stuben", ()),
                     lambda: 1,
@@ -124,7 +127,7 @@ def bench_lookup(device: torch.device, sizes: list[int]) -> None:
             t_bucket = (time.perf_counter() - t0) * 1e6 / iters
 
             val_c, row_c, col_c = val.clone(), row.clone(), col.clone()
-            iters_c = 500 if nnz <= 100_000 else 50
+            iters_c = max(25, iters // 2)
             _sync(device)
             t0 = time.perf_counter()
             for _ in range(iters_c):
@@ -139,9 +142,26 @@ def bench_lookup(device: torch.device, sizes: list[int]) -> None:
             _sync(device)
             t_clone = (time.perf_counter() - t0) * 1e6 / (2 * iters_c)
 
+            # Miss against a full 8-entry bucket (new values each step, fixed pattern).
+            iters_m = 200 if nnz <= 10_000 else (60 if nnz <= 100_000 else 20)
+            miss_vals = []
+            for k in range(iters_m):
+                vm = val.clone()
+                vm[0] = float(1000 + k)
+                miss_vals.append(vm)
+            _sync(device)
+            t0 = time.perf_counter()
+            for vm in miss_vals:
+                cache8.get_or_build(
+                    ("pyamg-hierarchy", make_key(vm, row, col, shape), dev_idx, "ruge_stuben", ()),
+                    lambda: 0,
+                )
+            _sync(device)
+            t_miss = (time.perf_counter() - t0) * 1e6 / iters_m
+
             print(
                 f"{str(dtype).split('.')[1]:8s} {nnz:10d} "
-                f"{t_same:15.2f} {t_bucket:18.2f} {t_clone:17.2f}"
+                f"{t_same:14.2f} {t_bucket:14.2f} {t_clone:13.2f} {t_miss:13.2f}"
             )
 
 
@@ -149,7 +169,7 @@ def bench_pyamg_solve(device: torch.device, grids: list[int]) -> None:
     if not is_pyamg_available():
         print("\nPyAMG not installed; skipping end-to-end pyamg solve benchmark.")
         return
-    print("\nEnd-to-end PyAMG cache-hit solve (3-D Poisson, tol=1e-8):")
+    print("\nEnd-to-end PyAMG cache-hit solve (3-D Poisson, tol=1e-8 / 1e-5):")
     print(f"{'grid':8s} {'n':>8s} {'nnz':>10s} {'dtype':8s} {'solve (ms)':>12s} {'iters':>6s}")
     for m in grids:
         A_coo = _poisson_3d(m)
