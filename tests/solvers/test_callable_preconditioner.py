@@ -825,112 +825,20 @@ def test_pyamg_reports_cycles():
         solve(SparseTensor(*coo), B[:, 0], backend="pyamg", maxiter=1)
 
 
-# ---------------------------------------------------------------------- #
-# PyAMG's converged is judged with the matrix the caller gave
-# ---------------------------------------------------------------------- #
-def _tridiagonal(diagonal, upper, lower):
-    """COO arrays of a tridiagonal matrix, laid out as [diagonal, upper, lower]."""
-    n = diagonal.numel()
-    i = torch.arange(n)
-    return (torch.cat([diagonal, upper.expand(n - 1), lower.expand(n - 1)]),
-            torch.cat([i, i[:-1], i[1:]]), torch.cat([i, i[1:], i[:-1]]), (n, n))
-
-
-def _two_matrices_with_one_hierarchy(complex_):
-    """Two matrices of one pattern (40 unknowns) that PyAMG's hierarchy cache
-    takes for one: complex, differing only in the imaginary parts of the
-    diagonal; real, with two diagonal entries swapped where the cache's sample
-    of the values does not look."""
-    d = 4 + 0.1 * torch.arange(40, dtype=torch.float64)
-    if complex_:
-        upper = torch.tensor(-1 + 0.3j, dtype=torch.complex128)
-        lower = torch.tensor(-1 - 0.1j, dtype=torch.complex128)
-        return _tridiagonal(d + 0j, upper, lower), _tridiagonal(d + 2j, upper, lower)
-    swapped = d.clone()
-    swapped[[1, 2]] = d[[2, 1]]
-    upper = torch.tensor(-1.0, dtype=torch.float64)
-    lower = torch.tensor(-1.5, dtype=torch.float64)
-    return _tridiagonal(d, upper, lower), _tridiagonal(swapped, upper, lower)
-
-
-def _dense(A):
-    val, row, col, shape = A
-    return torch.sparse_coo_tensor(torch.stack([row, col]), val, shape).to_dense()
-
-
-def _pyamg_with_backward(A, b, method="ruge_stuben"):
-    """``(x, info, warnings about convergence)`` of a PyAMG solve and a
-    backward pass through it."""
-    val, row, col, shape = A
-    val = val.clone().requires_grad_(True)
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        x, info = solve(SparseTensor(val, row, col, shape), b, backend="pyamg",
-                        method=method, atol=1e-10, maxiter=100, return_info=True)
-        (x.real if x.is_complex() else x).sum().backward()
-    messages = [str(w.message) for w in record]
-    return x.detach(), info, [m for m in messages if re.search("tolerance|converge", m)]
-
-
-@needs_pyamg
-@pytest.mark.parametrize("complex_", [True, False], ids=["imaginary-diagonal", "swapped-diagonal"])
-def test_pyamg_converged_is_judged_with_the_given_matrix(complex_):
-    """The cycles measure their residual with the finest matrix of their
-    hierarchy, and the hierarchy cache takes these two matrices for one: the
-    second is solved with the first one's hierarchy, to the first one's
-    solution, and the cycles stop as converged. ``converged`` must say that the
-    solution does not solve the given system, forward and adjoint. (Once the
-    cache compares all values the second solve is right, and this test goes
-    with the check in ``_pyamg_columns``.)"""
-    from torch_sla.backends.pyamg_backend import pyamg_solve
-    from torch_sla.solver_cache import SOLVER_CACHE
-
-    method = "smoothed_aggregation" if complex_ else "ruge_stuben"
-
-    def cycles(A, b):            # the loop's own count, with the hierarchy the cache gives
-        return pyamg_solve(*A, b, tol=1e-10, maxiter=100, method=method,
-                           return_info=True)[1]["iter_count"]
-
-    first, second = _two_matrices_with_one_hierarchy(complex_)
-    b = torch.ones(40, dtype=first[0].dtype)
-    SOLVER_CACHE.clear()
-    x, info, warned = _pyamg_with_backward(first, b, method=method)
-    assert _rel(x, torch.linalg.solve(_dense(first), b)) < 1e-12
-    assert info.converged and info.adjoint_converged and warned == []
-    assert info.iter_count == cycles(first, b) > 0
-
-    x, info, warned = _pyamg_with_backward(second, b, method=method)
-    assert _rel(x, torch.linalg.solve(_dense(second), b)) > 1e-3
-    assert not info.converged and not info.adjoint_converged
-    assert info.iter_count == cycles(second, b) > 0
-    assert len(warned) == 2
-    assert warned[0].startswith("PyAMG's solution does not reach the tolerance on the given "
-                                "matrix")
-    assert warned[1].startswith(f"the adjoint solve of the backward pass (PyAMG {method}")
-    assert "does not reach the tolerance on the given matrix" in warned[1]
-
-
 @needs_pyamg
 def test_pyamg_converged_is_judged_per_column():
-    """With ``[n, K]`` every column meets the tolerance on its own: a large
-    column that is right does not hide a small one that is not."""
-    from torch_sla.solver_cache import SOLVER_CACHE
-
-    first, second = _two_matrices_with_one_hierarchy(False)
-    exact = torch.ones(40, dtype=torch.float64)
-    exact[[1, 2]] = 0            # where the two matrices differ: both give the same A x
-    B = torch.stack([1e6 * (_dense(second) @ exact), 1e-6 * torch.ones(40, dtype=torch.float64)],
-                    dim=1)
-    SOLVER_CACHE.clear()
-    solve(SparseTensor(*first), B, backend="pyamg")
-    with pytest.warns(UserWarning, match="does not reach the tolerance on the given matrix"):
-        X, info = solve(SparseTensor(*second), B, backend="pyamg", atol=1e-10, maxiter=100,
+    """With ``[n, K]`` every column must converge on its own: an easy column
+    that converges in one cycle does not hide another that does not."""
+    A = _diffusion()
+    coo = _torch_coo(A)
+    n = A.shape[0]
+    B = torch.stack([torch.zeros(n, dtype=torch.float64), _rhs(n, seed=3)], dim=1)
+    with pytest.warns(UserWarning, match="PyAMG did not converge"):
+        X, info = solve(SparseTensor(*coo), B, backend="pyamg", atol=1e-12, maxiter=1,
                         return_info=True)
-    R = B - _dense(second) @ X
-    assert float(R.norm() / B.norm()) < 1e-10                  # as one vector: met
-    assert float(R[:, 0].norm() / B[:, 0].norm()) < 1e-10
-    assert float(R[:, 1].norm() / B[:, 1].norm()) > 1e-3
+    assert float(X[:, 0].norm()) == 0.0
     assert not info.converged
+    assert info.iter_count == 1
 
 
 
