@@ -65,7 +65,7 @@
    ``torch-strumpack``\ （STRUMPACK）—— **不在 PyPI 上**，也\ **不是 pip extras**。
    特别地，``torch-sla[all]`` **不会**\ 把它们装进来。它们是 PyTorch 的
    C++/CUDA 扩展，以预编译 wheel 形式发布在 **GitHub Releases**。选 wheel 时
-   必须同时匹配你的 CUDA 版本*和*已安装的 PyTorch 版本 —— 见下方
+   必须同时匹配你的 CUDA 版本\ *和*\ 已安装的 PyTorch 版本 —— 见下方
    :ref:`prebuilt-native-wheels-zh`。
 
 .. _prebuilt-native-wheels-zh:
@@ -74,7 +74,7 @@
 预编译 wheel：torch-amgx 与 torch-strumpack
 -------------------------------------------
 
-``torch-amgx`` 与 ``torch-strumpack`` 是编译型 PyTorch 扩展，因此**没有 PyPI
+``torch-amgx`` 与 ``torch-strumpack`` 是编译型 PyTorch 扩展，因此\ **没有 PyPI
 包**。请从 GitHub Releases 下载与你环境匹配的 wheel：
 
 * **torch-amgx** —— https://github.com/sparsexlab/torch-amgx/releases ——

@@ -796,9 +796,9 @@ each op exercises is shown in every plot legend.
 **Latency** (wall time) is the primary y-axis — throughput in ``DOF/s`` mixes
 work-units across ops (matvec ~ ``nnz``, solve ~ ``iter·nnz``) and reads ambiguously.
 
-**Per-op test environment** (recorded in each run's JSON ``env`` block; all
-timings **eager**, no ``torch.compile``). This is a *different* machine from the
-large-scale H200 runs above:
+**Per-op test environment** (recorded in each run's JSON ``device_label`` block;
+all timings **eager**, no ``torch.compile``). This is a *different* machine from
+the large-scale H200 runs above:
 
 .. list-table::
    :widths: 14 86
@@ -810,6 +810,12 @@ large-scale H200 runs above:
      - NVIDIA RTX 4070 Ti SUPER (torch 2.6 + cu124)
    * - **ROCm**
      - AMD Radeon 780M iGPU (torch 2.10 + rocm7.2, ``HSA_OVERRIDE_GFX_VERSION=11.0.0``)
+
+In ``assets/benchmarks/cuda/``, ``cg``, ``logdet``, ``matmat``, and ``transpose``
+were captured on the RTX 4070 Ti SUPER (torch 2.6 + cu124) above;
+``connected_components``, ``eigsh``, ``norm``, and ``spmv`` were regenerated on
+an NVIDIA GH200 120GB (torch 2.12.1 + cu130), and ``det`` / ``svd`` on its
+``aarch64`` CPU host.
 
 Measured on the Ryzen 7 255 CPU, 2-D Poisson sweep to ~10\ :sup:`6` DOF:
 

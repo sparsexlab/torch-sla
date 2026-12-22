@@ -40,9 +40,11 @@
    * - 多 GPU / 多节点
      - :class:`~torch_sla.DSparseTensor`
      - 按行分片并自动做 halo 交换
-   * - SPD 矩阵
-     - ``cholesky``\ （通过 ``matrix_type="auto"`` 或 ``"spd"``）
-     - 约比 ``lu`` 快一倍;传入 ``matrix_type="spd"`` 可跳过属性检测
+   * - SPD 矩阵（NVIDIA CUDA）
+     - ``cudss+cholesky``\ （通过 ``A.solve`` / ``A.factorize`` 配
+       ``matrix_type="auto"`` 或 ``"spd"``,或显式指定 ``method="cholesky"``）
+     - 约比 ``lu`` 快一倍;传入 ``matrix_type="spd"`` 可跳过属性检测（SciPy
+       始终走 ``lu``;CPU 上做 Cholesky 请用 ``backend="pardiso"``）
 
 .. tip::
 
@@ -107,18 +109,24 @@
 精度 vs 速度
 ------------
 
-PyTorch 后端的迭代求解器（MINRES 除外,它按自身相对 :math:`\lVert A \rVert \lVert x \rVert`
-的后向误差准则停止）在残差满足下式时立即停止:
+PyTorch 后端的迭代求解器（CG、BiCGStab 与 GMRES;其中 GMRES 使用 ``<=``）在
+残差满足下式时立即停止:
 
 .. math::
 
    \lVert b - A x_k \rVert_2 \;<\; \max\!\bigl(\mathrm{atol},\;\mathrm{rtol}\,\lVert b \rVert_2\bigr) .
 
-PyTorch 后端的默认值是 ``atol=1e-10`` 与 ``rtol=1e-10``\ （分布式求解默认
-``rtol=1e-6``;SciPy 的 Krylov 方法使用 SciPy 默认相对容差 ``1e-5`` 或 ``atol``）。
-容差是一个\ *停止点,而非精度上限* —— 需要更多位数时把 ``atol`` 与 ``rtol`` 收紧到
-``1e-12``,代价是更多迭代。直接求解器忽略容差并返回机器精度（约 :math:`10^{-14}`）;
-见 :ref:`直接法 vs 迭代法 <direct-vs-iterative>`。
+MINRES 按自身相对 :math:`\lVert A \rVert \lVert x \rVert` 的后向误差准则停止,
+LSQR / LSMR 则使用 Paige--Saunders 最小二乘停止准则。PyTorch 后端的默认值是
+``atol=1e-10`` 与 ``rtol=1e-10``。分布式求解中, :func:`torch_sla.solve` 默认
+``rtol=1e-6``\ （``atol=1e-10``）,而 :meth:`D.solve() <torch_sla.DSparseTensor.solve>`
+默认 ``rtol=0.0``\ （未传入 ``rtol`` 时仅按 ``atol=1e-10`` 停止）。SciPy 的
+Krylov 方法（``cg``、``bicgstab``、``gmres``、``lgmres``、``qmr``）使用 SciPy
+默认相对容差 ``1e-5`` 或 ``atol``;SciPy 的 ``minres`` 则把 ``atol``\ （默认
+``1e-10``）作为其相对容差 ``rtol`` 传入。容差是一个\ *停止点,而非精度上限* ——
+需要更多位数时把 ``atol`` 与 ``rtol`` 收紧到 ``1e-12``,代价是更多迭代。直接
+求解器忽略容差并返回机器精度（约 :math:`10^{-14}`）;见
+:ref:`直接法 vs 迭代法 <direct-vs-iterative>`。
 
 - **直接法** 也不总能达到机器精度:cuDSS 对少数病态系统的因子给出 1e-10 甚至更差的
   相对残差,而且同一组因子每次求解的残差略有不同。一步迭代精化,

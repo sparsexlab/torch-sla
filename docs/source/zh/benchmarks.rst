@@ -791,7 +791,7 @@ CPU (4 进程, Gloo)
 **延迟**\ (墙钟时间)是主 y 轴 —— 以 ``DOF/s`` 表示的吞吐会把不同运算的工作单元
 (matvec ~ ``nnz``,solve ~ ``iter·nnz``)混在一起,读起来有歧义。
 
-**逐运算测试环境**\ （记录在每次运行 JSON 的 ``env`` 块中;所有计时均为
+**逐运算测试环境**\ （记录在每次运行 JSON 的 ``device_label`` 块中;所有计时均为
 **eager**,无 ``torch.compile``）。这台机器\ *不同于*\ 上文的大规模 H200
 测试机:
 
@@ -805,6 +805,12 @@ CPU (4 进程, Gloo)
      - NVIDIA RTX 4070 Ti SUPER（torch 2.6 + cu124）
    * - **ROCm**
      - AMD Radeon 780M iGPU（torch 2.10 + rocm7.2, ``HSA_OVERRIDE_GFX_VERSION=11.0.0``）
+
+在 ``assets/benchmarks/cuda/`` 中, ``cg``、``logdet``、``matmat`` 和
+``transpose`` 采集自上表的 RTX 4070 Ti SUPER（torch 2.6 + cu124）;
+``connected_components``、``eigsh``、``norm`` 和 ``spmv`` 是在 NVIDIA GH200
+120GB（torch 2.12.1 + cu130）上重新生成的, ``det`` / ``svd`` 则来自其
+``aarch64`` CPU 主机。
 
 在 Ryzen 7 255 CPU 上测量,二维 Poisson 扫描至 ~10\ :sup:`6` DOF:
 

@@ -41,9 +41,12 @@ when you want the *fastest* option for a known regime.
    * - Multi-GPU / multi-node
      - :class:`~torch_sla.DSparseTensor`
      - row-sharded with halo exchange
-   * - SPD matrix
-     - ``cholesky`` (via ``matrix_type="auto"`` or ``"spd"``)
+   * - SPD matrix (NVIDIA CUDA)
+     - ``cudss+cholesky`` (via ``A.solve`` / ``A.factorize`` with
+       ``matrix_type="auto"`` or ``"spd"``, or ``method="cholesky"``)
      - ~2x faster than ``lu``; passing ``matrix_type="spd"`` skips detection
+       (SciPy always runs ``lu``; on CPU use ``backend="pardiso"`` for
+       Cholesky)
 
 .. tip::
 
@@ -112,21 +115,27 @@ Reusing work across solves
 Accuracy vs. speed
 ------------------
 
-The PyTorch backend's iterative solvers (except MINRES, which uses its own
-backward-error criterion relative to :math:`\lVert A \rVert \lVert x \rVert`)
-stop as soon as the residual meets
+The PyTorch backend's iterative solvers (CG, BiCGStab, and GMRES; GMRES uses
+``<=``) stop as soon as the residual meets
 
 .. math::
 
    \lVert b - A x_k \rVert_2 \;<\; \max\!\bigl(\mathrm{atol},\;\mathrm{rtol}\,\lVert b \rVert_2\bigr) .
 
-The defaults on the PyTorch backend are ``atol=1e-10`` and ``rtol=1e-10``
-(``rtol=1e-6`` for distributed solves; SciPy's Krylov methods use SciPy's
-relative tolerance, default ``1e-5``, or ``atol``). The tolerance is a
-*stopping point, not a ceiling* --- tighten ``atol`` and ``rtol`` toward
-``1e-12`` for more digits, at the cost of iterations. Direct solvers ignore
-tolerance and return machine precision (~\ :math:`10^{-14}`); see
-:ref:`Direct vs iterative <direct-vs-iterative>`.
+MINRES uses its own backward-error criterion relative to
+:math:`\lVert A \rVert \lVert x \rVert`, and LSQR / LSMR use Paige--Saunders
+least-squares stopping criteria. The defaults on the PyTorch backend are
+``atol=1e-10`` and ``rtol=1e-10``. For distributed solves,
+:func:`torch_sla.solve` defaults to ``rtol=1e-6`` (with ``atol=1e-10``),
+whereas :meth:`D.solve() <torch_sla.DSparseTensor.solve>` defaults to
+``rtol=0.0`` and stops on ``atol=1e-10`` alone unless ``rtol`` is given.
+SciPy's Krylov methods (``cg``, ``bicgstab``, ``gmres``, ``lgmres``, ``qmr``)
+use SciPy's default relative tolerance (``1e-5``) or ``atol``; SciPy
+``minres`` passes ``atol`` (default ``1e-10``) as its relative tolerance
+``rtol``. The tolerance is a *stopping point, not a ceiling* --- tighten
+``atol`` and ``rtol`` toward ``1e-12`` for more digits, at the cost of
+iterations. Direct solvers ignore tolerance and return machine precision
+(~\ :math:`10^{-14}`); see :ref:`Direct vs iterative <direct-vs-iterative>`.
 
 - A **direct** solve is not always accurate to machine precision: cuDSS's
   factors of a few ill-behaved systems give relative residuals of 1e-10 or

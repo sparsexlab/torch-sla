@@ -7,6 +7,9 @@
 # RGBA transparency via FASTOCTREE when Pillow is used) -- visually lossless
 # for the line/scatter/spy plots here, typically ~55% smaller overall.
 #
+# Already-palettised PNGs within 1400x1400 are skipped so a second run leaves
+# every file untouched (byte-idempotent).
+#
 # Run after any benchmark regeneration:
 #     bash benchmarks/optimize_figures.sh
 #
@@ -37,6 +40,10 @@ for path in sorted(root.rglob("*.png")):
     tmp = path.with_suffix(".png.tmp")
     try:
         with Image.open(path) as im:
+            # Skip already-palettised PNGs within the dimension cap so repeat
+            # runs are strictly byte-idempotent.
+            if im.mode == "P" and im.width <= 1400 and im.height <= 1400:
+                continue
             im.load()
             if im.width > 1400 or im.height > 1400:
                 im.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
@@ -77,17 +84,35 @@ PY
 )
 else
   im_cmd=""
+  id_cmd=""
   if command -v magick >/dev/null 2>&1; then
     im_cmd="magick"
-  elif command -v convert >/dev/null 2>&1; then
+    id_cmd="magick identify"
+  elif command -v convert >/dev/null 2>&1 && command -v identify >/dev/null 2>&1; then
     im_cmd="convert"
+    id_cmd="identify"
   else
-    echo "needs Pillow (python3 -m pip install pillow) or ImageMagick (magick/convert)" >&2
+    echo "needs Pillow (python3 -m pip install pillow) or ImageMagick (magick/convert + identify)" >&2
     exit 1
   fi
+  skipped_transparent=0
   while IFS= read -r -d '' f; do
-    "$im_cmd" "$f" -strip -resize '1400x1400>' -colors 256 \
-      -define png:compression-level=9 "PNG8:$f.tmp" 2>/dev/null || { rm -f "$f.tmp"; continue; }
+    read -r im_type im_w im_h im_opaque < <($id_cmd -format '%[type] %w %h %[opaque]\n' "$f" | head -n 1)
+    # Skip already-palettised PNGs within the dimension cap (byte-idempotent).
+    if [[ "$im_type" == Palette* ]] && [ "$im_w" -le 1400 ] && [ "$im_h" -le 1400 ]; then
+      continue
+    fi
+    if [ "$im_opaque" = "False" ] || [ "$im_opaque" = "false" ]; then
+      # PNG8 in ImageMagick reduces alpha to 1-bit binary transparency; keep
+      # full 8-bit alpha losslessly here (use Pillow for alpha-preserving 256-colour
+      # palette quantization).
+      "$im_cmd" "$f" -strip -resize '1400x1400>' \
+        -define png:compression-level=9 "PNG32:$f.tmp" 2>/dev/null || { rm -f "$f.tmp"; continue; }
+      skipped_transparent=$((skipped_transparent+1))
+    else
+      "$im_cmd" "$f" -strip -resize '1400x1400>' -colors 256 \
+        -define png:compression-level=9 "PNG8:$f.tmp" 2>/dev/null || { rm -f "$f.tmp"; continue; }
+    fi
     if [ "$(file_size "$f.tmp")" -lt "$(file_size "$f")" ]; then
       mv "$f.tmp" "$f"
       n=$((n+1))
@@ -95,6 +120,9 @@ else
       rm -f "$f.tmp"
     fi
   done < <(find "$dir" -name '*.png' -print0)
+  if [ "$skipped_transparent" -gt 0 ]; then
+    echo "note: kept smooth 8-bit alpha (PNG32) on $skipped_transparent transparent PNGs; install Pillow for alpha-preserving 256-colour palette quantization" >&2
+  fi
 fi
 
 after=$(du -sk "$dir" | cut -f1)
