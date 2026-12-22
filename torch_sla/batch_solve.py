@@ -74,7 +74,7 @@ class BatchSparseLinearSolveSameLayout(Function):
                 atol: float,
                 maxiter: int,
                 config=None,               # frozen cuDSS configuration (cudss_* only)
-                rtol: float = 1e-10):
+                rtol: float = 1e-6):
         ctx.config = config
 
         batch_size = val_batch.size(0)
@@ -185,8 +185,7 @@ class BatchSparseLinearSolveSameLayout(Function):
                 # Match single solve (SparseLinearSolveStrumpack.backward): build
                 # A^T directly in COO by swapping (col, row), factor once, and solve.
                 from .backends import strumpack_backend as _sp
-                crow, ccol, cval = _sp._coo_to_csr(
-                    torch.conj_physical(val), col, row, (n, m))
+                crow, ccol, cval = _sp._coo_to_csr(val, col, row, (n, m))
                 fac_t = _sp.factor(crow, ccol, cval, n)
                 gradb = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), gradu)
             elif method in _CUDSS_MATRIX_TYPES:
@@ -249,17 +248,24 @@ def spsolve_batch_same_layout(
     method : str
         Solver method (same options as spsolve)
     atol : float
-        Absolute tolerance for iterative solvers
+        Absolute tolerance forwarded to :func:`~torch_sla.spsolve` (which
+        dispatches with ``backend="auto"``, selecting SciPy on CPU where
+        Krylov methods use SciPy's own relative tolerance defaults).
     maxiter : int
         Maximum iterations for iterative solvers
     cudss_options : CudssOptions, optional
         Named cuDSS settings of the ``cudss_*`` methods (forward and adjoint
         solves); ignored by the other methods.
     rtol : float, optional
-        Relative tolerance for PyTorch iterative solvers. Defaults to ``1e-10``
-        (matching :func:`~torch_sla.spsolve` on the PyTorch backend), stopping
-        at ``||r||_2 <= max(atol, rtol * ||b||_2)``. Pass ``rtol=0.0`` to stop
-        on ``atol`` alone.
+        Relative tolerance for PyTorch iterative solvers. Defaults to ``1e-6``
+        (preserving the existing default). For ``cg``, ``bicgstab``, and
+        ``gmres`` the loop stops once ``||r||_2 <= max(atol, rtol * ||b||_2)``
+        (``bicgstab`` uses strict ``<``); ``minres`` uses its backward-error
+        criterion and ``lsqr`` / ``lsmr`` use Paige--Saunders criteria. Because
+        the default ``rtol`` is ``1e-6``, passing a tight ``atol`` alone has no
+        effect whenever ``1e-6 * ||b||_2 > atol`` — pass ``rtol=1e-10`` (to
+        match single-solve :func:`~torch_sla.spsolve`) or ``rtol=0.0`` (to stop
+        on ``atol`` alone).
 
     Returns
     -------
@@ -309,7 +315,7 @@ def spsolve_batch_same_layout(
         _sp._check_real(val_batch, "val_batch")
         _sp._check_real(b_batch, "b_batch")
 
-    eff_rtol = 1e-10 if rtol is None else float(rtol)
+    eff_rtol = 1e-6 if rtol is None else float(rtol)
     return BatchSparseLinearSolveSameLayout.apply(
         val_batch, row, col, shape, b_batch, method, atol, maxiter, config, eff_rtol
     )
@@ -322,7 +328,6 @@ def spsolve_batch_different_layout(
     atol: float = 1e-10,
     maxiter: int = 10000,
     cudss_options=None,
-    rtol: Optional[float] = None,
 ) -> List[torch.Tensor]:
     """
     Batch solve sparse linear systems with DIFFERENT sparsity patterns.
@@ -345,7 +350,9 @@ def spsolve_batch_different_layout(
     method : str
         Solver method (same options as spsolve)
     atol : float
-        Absolute tolerance for iterative solvers
+        Absolute tolerance forwarded to :func:`~torch_sla.spsolve` (which
+        dispatches with ``backend="auto"``, selecting SciPy on CPU where
+        Krylov methods use SciPy's own relative tolerance defaults).
     maxiter : int
         Maximum iterations for iterative solvers
     cudss_options : CudssOptions, optional
@@ -382,7 +389,7 @@ def spsolve_batch_different_layout(
     results = []
     for (val, row, col, shape), b in zip(matrices, b_list):
         x = spsolve(val, row, col, shape, b, method=method, atol=atol, maxiter=maxiter,
-                    cudss_options=cudss_options, rtol=rtol)
+                    cudss_options=cudss_options)
         results.append(x)
     
     return results
@@ -537,7 +544,8 @@ class ParallelBatchSolver:
         maxiter : int
             Maximum iterations
         rtol : float, optional
-            Relative tolerance for iterative solvers (default ``1e-10``).
+            Relative tolerance for iterative solvers (default ``1e-6``; pass
+            ``rtol=1e-10`` or ``rtol=0.0`` to tighten).
             
         Returns
         -------

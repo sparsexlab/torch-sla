@@ -609,17 +609,16 @@ class SparseLinearSolveStrumpack(Function):
         from .backends import strumpack_backend as _sp
         val, row, col, u = ctx.saved_tensors
         n = ctx.shape[0]
-        # Adjoint: solve A^H grad_b = grad_u, then grad_val = -grad_b[i] conj(u[j]).
-        # A^H = conj(A)^T -> COO (col, row, conj(val)). ``.conj()`` is a no-op on
-        # real (recovers the A^T / -grad_b[row]*u[col] real adjoint), correct for
-        # complex. STRUMPACK re-factors A^H (a different matrix when complex).
-        crow, ccol, cvals = _sp._coo_to_csr(torch.conj_physical(val), col, row, (n, n))
-        fac_h = _sp.factor(crow, ccol, cvals, n)
-        grad_b = _adjoint_solve(lambda rhs: _sp.solve(fac_h, rhs), grad_u)
+        # Adjoint for real A: solve A^T grad_b = grad_u, then
+        # grad_val = -grad_b[i] * u[j]. Build A^T directly in COO by swapping
+        # (col, row) and factor once.
+        crow, ccol, cvals = _sp._coo_to_csr(val, col, row, (n, n))
+        fac_t = _sp.factor(crow, ccol, cvals, n)
+        grad_b = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), grad_u)
         if ctx.b_dim == 1:
-            grad_val = -(grad_b[row] * torch.conj_physical(u[col]))
+            grad_val = -(grad_b[row] * u[col])
         else:  # multiple RHS: sum over the rhs columns
-            grad_val = -(grad_b[row, :] * torch.conj_physical(u[col, :])).sum(dim=1)
+            grad_val = -(grad_b[row, :] * u[col, :]).sum(dim=1)
         return grad_val, None, None, None, grad_b
 
 

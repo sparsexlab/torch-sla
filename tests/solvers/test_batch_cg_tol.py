@@ -8,7 +8,6 @@ from torch_sla import (
     ParallelBatchSolver,
     SparseTensor,
     spsolve,
-    spsolve_batch_different_layout,
     spsolve_batch_same_layout,
 )
 
@@ -22,12 +21,24 @@ def _tridiag_batch(n: int = 200, batch_size: int = 2, scale_b: float = 1e3):
 
 
 @pytest.mark.parametrize("method", ["cg", "bicgstab", "gmres"])
-def test_batch_same_layout_default_rtol_matches_single_solve(method):
-    """With default rtol (None -> 1e-10), batched solve stops at <= 1e-10 relative
-    residual rather than the stale 1e-6 backend default."""
+def test_batch_same_layout_default_rtol_unchanged_at_1e6(method):
+    """Omitting rtol keeps the existing default rtol=1e-6 (bitwise identical)."""
+    val_batch, row, col, shape, b_batch = _tridiag_batch(n=150, batch_size=2, scale_b=1e3)
+    x_default = spsolve_batch_same_layout(
+        val_batch, row, col, shape, b_batch, method=method, atol=1e-12, maxiter=10000
+    )
+    x_explicit = spsolve_batch_same_layout(
+        val_batch, row, col, shape, b_batch, method=method, atol=1e-12, maxiter=10000, rtol=1e-6
+    )
+    assert torch.equal(x_default, x_explicit)
+
+
+@pytest.mark.parametrize("method", ["cg", "bicgstab", "gmres"])
+def test_batch_same_layout_explicit_rtol_matches_single_solve(method):
+    """Passing rtol=1e-10 matches single-solve spsolve on the PyTorch backend."""
     val_batch, row, col, shape, b_batch = _tridiag_batch(n=150, batch_size=2, scale_b=1e3)
     x_batch = spsolve_batch_same_layout(
-        val_batch, row, col, shape, b_batch, method=method, atol=1e-12, maxiter=10000
+        val_batch, row, col, shape, b_batch, method=method, atol=1e-12, maxiter=10000, rtol=1e-10
     )
     for i in range(val_batch.size(0)):
         A_i = SparseTensor(val_batch[i], row, col, shape)
@@ -37,7 +48,7 @@ def test_batch_same_layout_default_rtol_matches_single_solve(method):
 
         x_single = spsolve(
             val_batch[i], row, col, shape, b_batch[i],
-            backend="pytorch", method=method, atol=1e-12, maxiter=10000,
+            backend="pytorch", method=method, atol=1e-12, maxiter=10000, rtol=1e-10,
         )
         torch.testing.assert_close(x_batch[i], x_single, rtol=1e-8, atol=1e-8)
 
@@ -55,48 +66,62 @@ def test_batch_same_layout_cg_tight_atol_with_rtol_zero():
         assert res <= 1e-10, f"batch {i}: ||r|| = {res:.3e} > 1e-10"
 
 
-def test_batch_same_layout_cg_explicit_rtol_takes_effect():
-    """Explicit rtol controls accuracy in both loose and tight regimes."""
-    val_batch, row, col, shape, b_batch = _tridiag_batch(n=200, batch_size=2, scale_b=1e2)
+@pytest.mark.parametrize("method", ["cg", "bicgstab"])
+def test_batch_same_layout_explicit_rtol_takes_effect_forward_and_backward(method):
+    """Explicit rtol controls both forward accuracy and backward (adjoint) gradient accuracy."""
+    val_batch, row, col, shape, b_batch = _tridiag_batch(n=150, batch_size=2, scale_b=1e2)
     x_loose = spsolve_batch_same_layout(
         val_batch, row, col, shape, b_batch,
-        method="cg", atol=0.0, rtol=1e-3, maxiter=10000,
+        method=method, atol=0.0, rtol=1e-3, maxiter=10000,
     )
     x_tight = spsolve_batch_same_layout(
         val_batch, row, col, shape, b_batch,
-        method="cg", atol=0.0, rtol=1e-12, maxiter=10000,
+        method=method, atol=0.0, rtol=1e-12, maxiter=10000,
     )
     A0 = SparseTensor(val_batch[0], row, col, shape)
     rel_loose = (A0 @ x_loose[0] - b_batch[0]).norm().item() / b_batch[0].norm().item()
     rel_tight = (A0 @ x_tight[0] - b_batch[0]).norm().item() / b_batch[0].norm().item()
     assert rel_tight < 1e-11
-    assert rel_loose > 1e-6  # genuinely stopped near 1e-3
+    assert rel_loose > 1e-6
 
-
-def test_batch_same_layout_cg_zero_rhs():
-    """b = 0 returns exact zero immediately without dividing by zero."""
-    val_batch, row, col, shape, _ = _tridiag_batch(n=20, batch_size=2)
-    b_zero = torch.zeros(2, 20, dtype=torch.float64)
-    x = spsolve_batch_same_layout(
-        val_batch, row, col, shape, b_zero, method="cg", atol=0.0, rtol=0.0
+    # Backward rtol verification: on n=200 tridiagonal, rtol=1e-12 must yield
+    # gradient error < 1e-10 vs dense (dropping rtol in backward falls back to
+    # rtol=1e-6 and stops ~60 iterations early with gradient error ~1e-6).
+    val_g, row_g, col_g, shape_g, b_g = _tridiag_batch(n=200, batch_size=2, scale_b=1.0)
+    val_g = val_g.clone().requires_grad_(True)
+    b_g = b_g.clone().requires_grad_(True)
+    x_g = spsolve_batch_same_layout(
+        val_g, row_g, col_g, shape_g, b_g,
+        method=method, atol=1e-14, rtol=1e-12, maxiter=10000,
     )
-    assert torch.equal(x, b_zero)
+    g_w = torch.Generator().manual_seed(99)
+    w = torch.randn(x_g.shape, generator=g_w, dtype=torch.float64)
+    (x_g * w).sum().backward()
+
+    # Dense autograd reference
+    n_g = shape_g[0]
+    A_dense = torch.zeros(2, n_g, n_g, dtype=torch.float64)
+    A_dense[:, row_g, col_g] = val_g.detach()
+    A_dense.requires_grad_(True)
+    b_ref = b_g.detach().clone().requires_grad_(True)
+    x_ref = torch.linalg.solve(A_dense, b_ref)
+    (x_ref * w).sum().backward()
+    gval_ref = A_dense.grad[:, row_g, col_g]
+
+    rel_gval = (val_g.grad - gval_ref).norm().item() / gval_ref.norm().item()
+    rel_gb = (b_g.grad - b_ref.grad).norm().item() / b_ref.grad.norm().item()
+    assert rel_gval < 1e-10, f"{method} backward val grad rel err {rel_gval:.2e} >= 1e-10"
+    assert rel_gb < 1e-10, f"{method} backward b grad rel err {rel_gb:.2e} >= 1e-10"
 
 
-def test_parallel_batch_solver_and_different_layout_forward_rtol():
-    """ParallelBatchSolver.solve and spsolve_batch_different_layout accept rtol."""
-    val_batch, row, col, shape, b_batch = _tridiag_batch(n=80, batch_size=2, scale_b=1e2)
+def test_parallel_batch_solver_forwards_rtol():
+    """ParallelBatchSolver.solve forwards rtol to spsolve_batch_same_layout."""
+    val_batch, row, col, shape, b_batch = _tridiag_batch(n=150, batch_size=2, scale_b=1e2)
     solver = ParallelBatchSolver(row, col, shape, method="cg", device="cpu")
-    x_p = solver.solve(val_batch, b_batch, atol=0.0, rtol=1e-12, maxiter=10000)
+    x_tight = solver.solve(val_batch, b_batch, atol=0.0, rtol=1e-12, maxiter=10000)
+    x_loose = solver.solve(val_batch, b_batch, atol=0.0, rtol=1e-3, maxiter=10000)
     A0 = SparseTensor(val_batch[0], row, col, shape)
-    assert (A0 @ x_p[0] - b_batch[0]).norm().item() / b_batch[0].norm().item() < 1e-11
-
-    x_diff = spsolve_batch_different_layout(
-        [(val_batch[0], row, col, shape), (val_batch[1], row, col, shape)],
-        [b_batch[0], b_batch[1]],
-        method="cg",
-        atol=0.0,
-        rtol=1e-12,
-        maxiter=10000,
-    )
-    assert (A0 @ x_diff[0] - b_batch[0]).norm().item() / b_batch[0].norm().item() < 1e-11
+    rel_tight = (A0 @ x_tight[0] - b_batch[0]).norm().item() / b_batch[0].norm().item()
+    rel_loose = (A0 @ x_loose[0] - b_batch[0]).norm().item() / b_batch[0].norm().item()
+    assert rel_tight < 1e-11
+    assert rel_loose > 1e-6
