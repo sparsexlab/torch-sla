@@ -202,6 +202,15 @@ def scipy_solve(
         x_np = _iterative_solve(spla.lgmres, A, b_np, atol=atol, maxiter=maxiter, M=M_scipy)
 
     elif method == "minres":
+        if np.iscomplexobj(A) or np.iscomplexobj(b_np):
+            import scipy as _scipy
+            _ver = tuple(int(p) for p in _scipy.__version__.split(".")[:2] if p.isdigit())
+            if _ver < (1, 18):
+                raise TypeError(
+                    f"scipy backend method='minres' requires SciPy >= 1.18 for "
+                    f"complex inputs (installed: {_scipy.__version__}); use "
+                    f"backend='pytorch', method='minres', or method='gmres' / 'lu'."
+                )
         # scipy>=1.14 removed the ``tol`` kwarg on minres; it takes ``rtol``.
         x_np = _iterative_solve(spla.minres, A, b_np, rtol=atol, maxiter=maxiter, M=M_scipy)
 

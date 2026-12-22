@@ -318,5 +318,213 @@ def test_dsparse_complex_hpd_cg_logdet_and_eigsh_2procs():
     assert abs(dist_grad[(0, 1)].imag) > 1e-2
 
 
+def _complex_entry_points_worker(rank: int, world: int):
+    from torch_sla import SparseTensor
+    from torch_sla.distributed import DSparseTensor
+
+    out = {"rank": rank, "errors": {}, "refusals": {}}
+
+    # 1. 6x6 complex HPD tridiagonal (CG + preconditioners + gather fallbacks)
+    val_hpd, row6, col6, shape6 = _complex_hpd_tridiag(6)
+    A_hpd = SparseTensor(val_hpd.clone(), row6, col6, shape6)
+    D_hpd = DSparseTensor.from_global_distributed(
+        val_hpd.clone(), row6, col6, shape6, rank=rank, world_size=world
+    )
+    owned6 = D_hpd._spec.placement.partition.owned_nodes.long()
+    b6 = torch.tensor(
+        [1 + 2j, -0.5 + 1j, 2 - 0.3j, 0.7 + 0.9j, -1.2 - 0.4j, 0.3 + 1.5j],
+        dtype=torch.complex128,
+    )
+    x_hpd_ref = torch.linalg.solve(A_hpd.to_dense(), b6)[owned6]
+
+    # shard_matvec (D @ x)
+    y_mv = (D_hpd @ D_hpd.scatter(b6)).to_local()
+    y_mv_ref = (A_hpd.to_dense() @ b6)[owned6]
+    out["errors"]["shard_matvec"] = float((y_mv - y_mv_ref).abs().max().item())
+
+    # CG with supported preconditioners
+    for pre_name, pre_arg in [
+        ("none", "none"),
+        ("block_jacobi", "block_jacobi"),
+        ("polynomial", "polynomial"),
+        ("callable", lambda r: 0.5 * r),
+    ]:
+        x = D_hpd.solve(b6[owned6], method="cg", preconditioner=pre_arg, atol=1e-12, rtol=1e-12, maxiter=300)
+        out["errors"][f"cg_{pre_name}"] = float((x - x_hpd_ref).abs().max().item())
+
+    # Refused preconditioners on complex must raise TypeError naming the precond
+    for pre_bad in ("jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx"):
+        try:
+            D_hpd.solve(b6[owned6], method="cg", preconditioner=pre_bad)
+            out["refusals"][f"pre_{pre_bad}"] = "UNEXPECTED_PASS"
+        except TypeError as exc:
+            out["refusals"][f"pre_{pre_bad}"] = str(exc)
+
+    # Refused method='minres' on complex must raise TypeError naming minres
+    try:
+        D_hpd.solve(b6[owned6], method="minres", preconditioner="none")
+        out["refusals"]["method_minres"] = "UNEXPECTED_PASS"
+    except TypeError as exc:
+        out["refusals"]["method_minres"] = str(exc)
+
+    # Gather fallbacks on complex
+    out["errors"]["det"] = float((D_hpd.det() - A_hpd.det()).abs().item())
+    _, S_d, _ = D_hpd.svd(k=2)
+    out["svd_S_dtype"] = str(S_d.dtype)
+    out["cond_dtype"] = str(D_hpd.condition_number().dtype)
+    out["norm_err"] = float((D_hpd.norm() - A_hpd.to_dense().norm()).abs().item())
+    out["is_herm"] = bool(D_hpd.is_hermitian())
+
+    # 2. 4x4 block-diagonal [[1j, 1], [1, 1j]] with b=[1, 0, 0, 0]:
+    #    beta=1 exact, H[0,0]=1j, H[1,0]=1 -> real Givens gives sqrt(i^2 + 1^2) = 0
+    #    exact and returns a 70.7% wrong solution in gmres/fgmres/gmres_shard_op;
+    #    unitary Givens gives machine precision!
+    B2 = torch.tensor([[1j, 1.0], [1.0, 1j]], dtype=torch.complex128)
+    A_ij_d = torch.block_diag(B2, B2)
+    st_ij = SparseTensor.from_dense(A_ij_d)
+    D_ij = DSparseTensor.from_global_distributed(
+        st_ij.values.clone(), st_ij.row_indices, st_ij.col_indices, (4, 4),
+        rank=rank, world_size=world,
+    )
+    owned4 = D_ij._spec.placement.partition.owned_nodes.long()
+    b4_givens = torch.tensor([1.0 + 0j, 0.0 + 0j, 0.0 + 0j, 0.0 + 0j], dtype=torch.complex128)
+    x_ij_g_ref = torch.linalg.solve(A_ij_d, b4_givens)[owned4]
+    for m in ("gmres", "fgmres"):
+        x = D_ij.solve(b4_givens[owned4], method=m, preconditioner="none", atol=1e-12, rtol=1e-12, maxiter=200)
+        out["errors"][f"ij_{m}"] = float((x - x_ij_g_ref).abs().max().item())
+    # Also exercise gmres_shard_op via D_ij.nonlinear_solve on b4_givens:
+    # a linear residual with line_search=False must converge in max_iter=1
+    # when gmres_shard_op is exact.
+    u_ij_nl = D_ij.nonlinear_solve(
+        lambda u_o, D_: D_._shard_matvec(u_o) - b4_givens[owned4],
+        torch.zeros_like(b4_givens[owned4]),
+        jac_diag_fn=lambda u_o, D_: torch.zeros_like(u_o),
+        tol=1e-12, atol=1e-12, max_iter=1, line_search=False,
+    )
+    out["errors"]["ij_nl_gmres_op"] = float((u_ij_nl - x_ij_g_ref).abs().max().item())
+
+    # Diagonal complex system where t = A s = [4/9, -4i/9, 4/9, -4i/9] has
+    # t^T t = 0 (unconjugated torch.dot -> omega=NaN on iter 0) while Hermitian
+    # t^H t = 64/81 converges in 1 step (kills bicgstab_shard _local_dot mutation).
+    A_diag4 = torch.diag(torch.tensor([1.0 + 0j, 2.0 + 0j, 1.0 + 0j, 2.0 + 0j], dtype=torch.complex128))
+    st_d4 = SparseTensor.from_dense(A_diag4)
+    D_d4 = DSparseTensor.from_global_distributed(
+        st_d4.values.clone(), st_d4.row_indices, st_d4.col_indices, (4, 4),
+        rank=rank, world_size=world,
+    )
+    owned_d4 = D_d4._spec.placement.partition.owned_nodes.long()
+    b_d4 = torch.tensor([1.0 + 0j, 2.0j, 1.0 + 0j, 2.0j], dtype=torch.complex128)
+    x_d4_ref = torch.linalg.solve(A_diag4, b_d4)[owned_d4]
+    x_d4_bicg = D_d4.solve(b_d4[owned_d4], method="bicgstab", preconditioner="none", atol=1e-12, rtol=1e-12, maxiter=50)
+    out["errors"]["d4_bicgstab_tTt0"] = float((x_d4_bicg - x_d4_ref).abs().max().item())
+
+    # 3. 6x6 complex Hermitian indefinite (GMRES / FGMRES / BiCGStab)
+    i6, o6 = torch.arange(6), torch.arange(5)
+    u6 = torch.full((5,), -0.4 + 0.7j, dtype=torch.complex128)
+    v_hind = torch.cat([
+        torch.tensor([3.0, -2.5, 4.0, -3.5, 2.0, -1.5], dtype=torch.complex128), u6, u6.conj()
+    ])
+    A_hind = SparseTensor(v_hind.clone(), row6, col6, shape6)
+    D_hind = DSparseTensor.from_global_distributed(
+        v_hind.clone(), row6, col6, shape6, rank=rank, world_size=world
+    )
+    owned_hi = D_hind._spec.placement.partition.owned_nodes.long()
+    x_hi_ref = torch.linalg.solve(A_hind.to_dense(), b6)[owned_hi]
+    for m in ("gmres", "fgmres", "bicgstab"):
+        x = D_hind.solve(b6[owned_hi], method=m, preconditioner="none", atol=1e-12, rtol=1e-12, maxiter=300)
+        out["errors"][f"hind_{m}"] = float((x - x_hi_ref).abs().max().item())
+
+    # 4. 6x6 general complex non-Hermitian (BiCGStab + preconds, GMRES/FGMRES,
+    #    LSQR/LSMR via A^H shard_rmatvec, and nonlinear_solve + adjoint_dLdu)
+    v_nh = torch.cat([
+        torch.tensor([4.5 + 0.6j, 5.0 - 0.8j, 4.2 + 0.5j, 4.8 - 0.4j, 5.1 + 0.7j, 4.6 - 0.5j],
+                     dtype=torch.complex128),
+        torch.full((5,), -0.4 + 0.9j, dtype=torch.complex128),
+        torch.full((5,), -0.3 + 0.6j, dtype=torch.complex128),
+    ])
+    A_nh = SparseTensor(v_nh.clone(), row6, col6, shape6)
+    D_nh = DSparseTensor.from_global_distributed(
+        v_nh.clone(), row6, col6, shape6, rank=rank, world_size=world
+    )
+    owned_nh = D_nh._spec.placement.partition.owned_nodes.long()
+    A_nh_d = A_nh.to_dense()
+    x_nh_ref = torch.linalg.solve(A_nh_d, b6)[owned_nh]
+
+    for pre_name, pre_arg in [
+        ("none", "none"),
+        ("block_jacobi", "block_jacobi"),
+        ("polynomial", "polynomial"),
+        ("callable", lambda r: 0.25 * r),
+    ]:
+        for m in ("bicgstab", "gmres", "fgmres"):
+            x = D_nh.solve(
+                b6[owned_nh], method=m, preconditioner=pre_arg,
+                atol=1e-12, rtol=1e-12, maxiter=300,
+            )
+            out["errors"][f"nh_{m}_{pre_name}"] = float((x - x_nh_ref).abs().max().item())
+
+    # LSQR and LSMR (via D.solve and D.lsqr / D.lsmr sugar)
+    x_lsqr = D_nh.solve(b6[owned_nh], method="lsqr", atol=1e-12, rtol=1e-12, maxiter=500)
+    x_lsmr = D_nh.solve(b6[owned_nh], method="lsmr", atol=1e-12, rtol=1e-12, maxiter=500)
+    x_lsqr_s = D_nh.lsqr(b6[owned_nh], atol=1e-12, btol=1e-12, maxiter=500)
+    x_lsmr_s = D_nh.lsmr(b6[owned_nh], atol=1e-12, btol=1e-12, maxiter=500)
+    out["errors"]["nh_lsqr"] = float((x_lsqr - x_nh_ref).abs().max().item())
+    out["errors"]["nh_lsmr"] = float((x_lsmr - x_nh_ref).abs().max().item())
+    out["errors"]["nh_lsqr_sugar"] = float((x_lsqr_s - x_nh_ref).abs().max().item())
+    out["errors"]["nh_lsmr_sugar"] = float((x_lsmr_s - x_nh_ref).abs().max().item())
+
+    # Distributed nonlinear_solve + adjoint_dLdu on complex non-Hermitian with complex diag shift
+    c_nl = 0.1 + 0.15j
+    b_own = b6[owned_nh]
+    dLdu_global = torch.tensor(
+        [0.5 - 0.8j, 1.2 + 0.3j, -0.4 + 0.9j, 0.7 - 0.6j, -1.0 - 0.2j, 0.3 + 1.1j],
+        dtype=torch.complex128,
+    )
+    u_nl, lam_nl = D_nh.nonlinear_solve(
+        lambda u_o, D_: D_._shard_matvec(u_o) + c_nl * (u_o ** 2) - b_own,
+        torch.zeros_like(b_own),
+        jac_diag_fn=lambda u_o, D_: 2.0 * c_nl * u_o,
+        adjoint_dLdu=dLdu_global[owned_nh],
+        tol=1e-12, atol=1e-12, max_iter=30,
+    )
+    # Dense Newton + J^H adjoint reference
+    u_ref = torch.zeros(6, dtype=torch.complex128)
+    for _ in range(30):
+        F_r = A_nh_d @ u_ref + c_nl * (u_ref ** 2) - b6
+        if F_r.norm() < 1e-13:
+            break
+        J_r = A_nh_d + torch.diag(2.0 * c_nl * u_ref)
+        u_ref = u_ref - torch.linalg.solve(J_r, F_r)
+    J_star = A_nh_d + torch.diag(2.0 * c_nl * u_ref)
+    lam_ref = torch.linalg.solve(J_star.mH, dLdu_global)[owned_nh]
+    out["errors"]["nl_fwd"] = float((u_nl - u_ref[owned_nh]).abs().max().item())
+    out["errors"]["nl_adjoint"] = float((lam_nl - lam_ref).abs().max().item())
+
+    return out
+
+
+@pytest.mark.skipif(not dist.is_available(),
+                    reason="torch.distributed not available")
+def test_dsparse_complex_entry_points_and_refusals_2procs():
+    """2-rank comprehensive test of every distributed complex entry point:
+    supported methods/preconditioners match single-process dense references;
+    unsupported ones refuse cleanly at entry with TypeError."""
+    results = run_multiprocess(_complex_entry_points_worker, world_size=2, timeout=180.0)
+    assert len(results) == 2
+    for r in results:
+        for k, err in r["errors"].items():
+            assert err < 1e-9, f"rank {r['rank']} {k}: err={err:.3e}"
+        assert r["svd_S_dtype"] == "torch.float64"
+        assert r["cond_dtype"] == "torch.float64"
+        assert r["norm_err"] < 1e-12
+        assert r["is_herm"] is True
+        for k, msg in r["refusals"].items():
+            assert msg != "UNEXPECTED_PASS", f"rank {r['rank']} {k} should have raised TypeError"
+            assert "real" in msg.lower(), f"rank {r['rank']} {k}: unclear message {msg!r}"
+        assert "minres" in r["refusals"]["method_minres"].lower()
+        for pre_bad in ("jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx"):
+            assert pre_bad in r["refusals"][f"pre_{pre_bad}"].lower()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-xvs"])

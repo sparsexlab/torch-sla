@@ -421,9 +421,14 @@ def ic0_preconditioner(A: CachedSparseMatrix, num_sweeps: int = 2) -> Callable[[
                                         device=device, dtype=dtype)
         L_csr = L_coo.to_sparse_csr()
         
-        # Upper triangular (transpose)
+        # Upper triangular (conjugate transpose L^H for Hermitian A; no-op on real)
         U_indices = torch.stack([L_col, L_row], dim=0)
-        U_coo = torch.sparse_coo_tensor(U_indices, L_val, (n, n),
+        if L_val.is_complex():
+            from .._materialize import materialize_tensor
+            U_val = materialize_tensor(L_val.conj())
+        else:
+            U_val = L_val
+        U_coo = torch.sparse_coo_tensor(U_indices, U_val, (n, n),
                                         device=device, dtype=dtype)
         U_csr = U_coo.to_sparse_csr()
         has_offdiag = True
@@ -849,7 +854,8 @@ def estimate_condition_number(A: CachedSparseMatrix, num_iters: int = 20) -> flo
         w = D_inv * v  # M^{-1} v approximates A^{-1} v
         w = w / torch.norm(w)
         Aw = A.matvec(w)
-        lambda_est = torch.vdot(w, Aw).item()
+        est = torch.vdot(w, Aw)
+        lambda_est = est.real.item() if est.is_complex() else est.item()
         if lambda_est > 0:
             lambda_min = min(lambda_min, lambda_est)
         v = w

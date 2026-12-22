@@ -499,11 +499,17 @@ class NonlinearSolveFunction(Function):
             if jac_fn is not None:
                 return jac_fn(u, val_d, *params_d)
             if u.is_complex():
+                from .._materialize import materialize_tensor
                 with torch.enable_grad():
-                    u_real = torch.view_as_real(u.detach().contiguous()).reshape(2 * n).requires_grad_(True)
+                    u_real = torch.view_as_real(
+                        materialize_tensor(u.detach(), contiguous=True)
+                    ).reshape(2 * n).requires_grad_(True)
                     J = torch.autograd.functional.jacobian(
                         lambda ur: torch.view_as_real(
-                            residual_fn(torch.view_as_complex(ur.reshape(n, 2)), val_d, *params_d).contiguous()
+                            materialize_tensor(
+                                residual_fn(torch.view_as_complex(ur.reshape(n, 2)), val_d, *params_d),
+                                contiguous=True,
+                            )
                         ).reshape(2 * n),
                         u_real,
                         create_graph=False, vectorize=True,
@@ -543,7 +549,10 @@ class NonlinearSolveFunction(Function):
                 break
             jval, jrow, jcol, jshape = jacobian(u)
             if jac_fn is None and u.is_complex():
-                rhs_r = torch.view_as_real((-F).contiguous()).reshape(2 * n)
+                from .._materialize import materialize_tensor
+                rhs_r = torch.view_as_real(
+                    materialize_tensor(-F, contiguous=True)
+                ).reshape(2 * n)
                 du_r = spsolve(jval, jrow, jcol, jshape, rhs_r,
                                backend=linear_solver, method=linear_method)
                 du = torch.view_as_complex(du_r.reshape(n, 2).contiguous()).reshape_as(u)
@@ -657,11 +666,17 @@ class NonlinearSolveFunction(Function):
                 # 2n x 2n real Jacobian J_R over (Re u, Im u) -> (Re F, Im F):
                 # solves J_R^T lambda_R = grad_u_R so both holomorphic and
                 # non-holomorphic complex residuals satisfy the exact IFT.
+                from .._materialize import materialize_tensor
                 with torch.enable_grad():
-                    u_real = torch.view_as_real(u.detach().contiguous()).reshape(2 * n).requires_grad_(True)
+                    u_real = torch.view_as_real(
+                        materialize_tensor(u.detach(), contiguous=True)
+                    ).reshape(2 * n).requires_grad_(True)
                     J = torch.autograd.functional.jacobian(
                         lambda ur: torch.view_as_real(
-                            residual_fn(torch.view_as_complex(ur.reshape(n, 2)), val_d, *params_d).contiguous()
+                            materialize_tensor(
+                                residual_fn(torch.view_as_complex(ur.reshape(n, 2)), val_d, *params_d),
+                                contiguous=True,
+                            )
                         ).reshape(2 * n),
                         u_real,
                         create_graph=False, vectorize=True,
@@ -673,7 +688,9 @@ class NonlinearSolveFunction(Function):
                     jcol = jrow.clone()
                 jval = J[jrow, jcol]
                 jshape = (2 * n, 2 * n)
-                grad_u_r = torch.view_as_real(grad_u.detach().contiguous()).reshape(2 * n)
+                grad_u_r = torch.view_as_real(
+                    materialize_tensor(grad_u.detach(), contiguous=True)
+                ).reshape(2 * n)
                 lam_r = _adjoint_solve(
                     lambda rhs: spsolve(jval, jcol, jrow, (jshape[1], jshape[0]), rhs,
                                         backend=ctx.linear_solver, method=ctx.linear_method),

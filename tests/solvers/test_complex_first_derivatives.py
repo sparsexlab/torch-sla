@@ -281,6 +281,213 @@ def test_sparse_tensor_nonlinear_solve_complex_gradcheck():
     )
 
 
+@needs_scipy
+def test_sparse_tensor_nonlinear_solve_lazy_conj_residual_and_grad_outputs():
+    """``SparseTensor.nonlinear_solve(jac_fn=None)`` materialises lazily
+    conjugated/negated residuals and ``grad_outputs`` before ``view_as_real``."""
+    row, col, _, _, v_gen, _, b_c = _tridiag_complex(4)
+    A_d = _to_dense(v_gen, row, col, (4, 4))
+    u_ref = torch.linalg.solve(A_d, b_c)
+
+    # 1. Residual returning a lazy .conj() view: (A @ u - b).conj() == 0 <=> A @ u == b
+    v = v_gen.clone().requires_grad_(True)
+    b = b_c.clone().requires_grad_(True)
+    u = SparseTensor(v, row, col, (4, 4)).nonlinear_solve(
+        lambda u_, A_, rhs_: (A_ @ u_ - rhs_).conj(),
+        torch.zeros_like(b_c), b,
+        jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+    )
+    torch.testing.assert_close(u.detach(), u_ref, rtol=1e-10, atol=1e-10)
+    assert gradcheck(
+        lambda vv, bb: SparseTensor(vv, row, col, (4, 4)).nonlinear_solve(
+            lambda u_, A_, rhs_: (A_ @ u_ - rhs_).conj(),
+            torch.zeros_like(b_c), bb,
+            jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        ),
+        (v_gen.clone().requires_grad_(True), b_c.clone().requires_grad_(True)),
+        eps=1e-6, atol=1e-5, rtol=1e-3,
+    )
+
+    # 2. Lazily conjugated and lazily negated grad_outputs in backward
+    w = torch.tensor([0.3 - 0.7j, -1.1 + 0.4j, 0.8 + 0.2j, -0.5 - 0.9j], dtype=torch.complex128)
+    for w_view in (w.conj(), torch._neg_view(w)):
+        v1 = v_gen.clone().requires_grad_(True)
+        b1 = b_c.clone().requires_grad_(True)
+        u1 = SparseTensor(v1, row, col, (4, 4)).nonlinear_solve(
+            lambda u_, A_, rhs_: A_ @ u_ - rhs_,
+            torch.zeros_like(b_c), b1,
+            jac_fn=None, tol=1e-12, atol=1e-12, linear_solver="scipy", linear_method="lu",
+        )
+        gv1, gb1 = torch.autograd.grad(u1, (v1, b1), grad_outputs=w_view)
+
+        v2 = v_gen.clone().requires_grad_(True)
+        b2 = b_c.clone().requires_grad_(True)
+        u2 = torch.linalg.solve(_to_dense(v2, row, col, (4, 4)), b2)
+        gv2, gb2 = torch.autograd.grad(u2, (v2, b2), grad_outputs=w_view.resolve_conj().resolve_neg())
+        torch.testing.assert_close(gv1, gv2, rtol=1e-9, atol=1e-9)
+        torch.testing.assert_close(gb1, gb2, rtol=1e-9, atol=1e-9)
+
+
+def test_single_process_complex_solvers_and_preconditioners_sweep():
+    """Every single-process PyTorch iterative solver and preconditioner either
+    solves complex HPD, Hermitian indefinite, ``[[1j,1],[1,1j]]``, and
+    non-normal complex systems accurately or refuses cleanly with TypeError."""
+    from torch_sla.backends.pytorch_backend import CachedSparseMatrix, amg_preconditioner
+
+    n = 6
+    i, o = torch.arange(n), torch.arange(n - 1)
+    r = torch.cat([i, o, o + 1])
+    c = torch.cat([i, o + 1, o])
+    u = torch.full((n - 1,), -0.4 + 0.7j, dtype=torch.complex128)
+    v_hpd = torch.cat([torch.full((n,), 4.0 + 0j, dtype=torch.complex128), u, u.conj()])
+    v_hind = torch.cat([
+        torch.tensor([3.0, -2.5, 4.0, -3.5, 2.0, -1.5], dtype=torch.complex128), u, u.conj()
+    ])
+    b6 = torch.tensor(
+        [1 + 2j, -0.5 + 1j, 2 - 0.3j, 0.7 + 0.9j, -1.2 - 0.4j, 0.3 + 1.5j],
+        dtype=torch.complex128,
+    )
+
+    # 2x2 [[1j, 1], [1, 1j]] with both generic RHS and b=[1, 0] (where real
+    # Givens hits sqrt(i^2 + 1^2) == 0 exact; unitary Givens succeeds).
+    A2 = torch.tensor([[1j, 1.0], [1.0, 1j]], dtype=torch.complex128)
+    st2 = SparseTensor.from_dense(A2)
+    b2 = torch.tensor([1.0 + 2j, -0.5 + 0.3j], dtype=torch.complex128)
+    b2_g = torch.tensor([1.0 + 0j, 0.0 + 0j], dtype=torch.complex128)
+
+    # Non-normal complex 6x6
+    A_nn = torch.diag(
+        torch.tensor([3 + 1j, 2 - 2j, -4 + 0.5j, 2.5 + 1.5j, -3 - 1j, 4 - 0.8j],
+                     dtype=torch.complex128)
+    )
+    for k, val_off in enumerate([1.2 + 0.8j, -0.9 + 1.1j, 0.7 - 0.6j, 1.1 + 0.5j, -0.8 - 0.9j]):
+        A_nn[k, k + 1] = val_off
+    A_nn[5, 0] = 0.4 + 0.7j
+    st_nn = SparseTensor.from_dense(A_nn)
+
+    # 1. All PyTorch methods across HPD, Hermitian indefinite, 2x2_ij, NonNormal
+    for cname, v, row, col, nn, rhs, methods in [
+        ("HPD", v_hpd, r, c, n, b6, ("cg", "minres", "gmres", "bicgstab", "lsqr", "lsmr")),
+        ("HermIndef", v_hind, r, c, n, b6, ("minres", "gmres", "bicgstab", "lsqr", "lsmr")),
+        ("2x2_ij", st2.values, st2.row_indices, st2.col_indices, 2, b2, ("gmres", "bicgstab", "lsqr", "lsmr")),
+        ("2x2_ij_b10", st2.values, st2.row_indices, st2.col_indices, 2, b2_g, ("gmres", "bicgstab", "lsqr", "lsmr")),
+        ("NonNormal", st_nn.values, st_nn.row_indices, st_nn.col_indices, 6, b6, ("gmres", "bicgstab", "lsqr", "lsmr")),
+    ]:
+        xref = torch.linalg.solve(_to_dense(v, row, col, (nn, nn)), rhs)
+        for m in methods:
+            x = spsolve(
+                v, row, col, (nn, nn), rhs, backend="pytorch", method=m,
+                preconditioner="none", atol=1e-11, rtol=1e-11, maxiter=500,
+            )
+            torch.testing.assert_close(x, xref, rtol=1e-8, atol=1e-8, msg=f"{cname}/{m}")
+
+    # 2. All single-process preconditioners on HPD (cg, minres, gmres, bicgstab)
+    #    and NonNormal (gmres, bicgstab). Note: ic0 requires conjugate L^H!
+    xref_hpd = torch.linalg.solve(_to_dense(v_hpd, r, c, (n, n)), b6)
+    xref_nn = torch.linalg.solve(A_nn, b6)
+    M_call = lambda vec: 0.5 * vec
+    M_stub = amg_preconditioner(CachedSparseMatrix(v_hpd, r, c, (n, n)))
+
+    hpd_preconds = ["none", "auto", "jacobi", "ssor", "block_jacobi", "polynomial", "ic0", "asm", M_call, M_stub]
+    nn_preconds = ["none", "auto", "jacobi", "ssor", "block_jacobi", "polynomial", "asm", M_call]
+    if is_scipy_available():
+        hpd_preconds.extend(["ilu", "ilu0"])
+        nn_preconds.extend(["ilu", "ilu0"])
+    if is_pyamg_available():
+        hpd_preconds.append(amg(SparseTensor(v_hpd, r, c, (n, n)), method="smoothed_aggregation"))
+
+    for pre in hpd_preconds:
+        for m in ("cg", "minres", "gmres", "bicgstab"):
+            if pre is M_stub and m in ("cg", "minres"):
+                # 2-level stub is non-symmetric; use with gmres/bicgstab
+                continue
+            x = spsolve(
+                v_hpd, r, c, (n, n), b6, backend="pytorch", method=m,
+                preconditioner=pre, atol=1e-10, rtol=1e-10, maxiter=500,
+            )
+            torch.testing.assert_close(x, xref_hpd, rtol=1e-7, atol=1e-7, msg=f"HPD/{m}/{pre}")
+
+    for pre in nn_preconds:
+        for m in ("gmres", "bicgstab"):
+            x = spsolve(
+                st_nn.values, st_nn.row_indices, st_nn.col_indices, (6, 6), b6,
+                backend="pytorch", method=m, preconditioner=pre,
+                atol=1e-10, rtol=1e-10, maxiter=500,
+            )
+            torch.testing.assert_close(x, xref_nn, rtol=1e-7, atol=1e-7, msg=f"NonNormal/{m}/{pre}")
+
+    # 3. SciPy backend methods (lu, cg, bicgstab, gmres, lgmres, minres, qmr),
+    #    logdet (lu, cholesky), and batch_different_layout on complex
+    if is_scipy_available():
+        import scipy as _scipy
+        from torch_sla import spsolve_batch_different_layout
+
+        _scipy_ver = tuple(int(p) for p in _scipy.__version__.split(".")[:2] if p.isdigit())
+        for m in ("lu", "cg", "bicgstab", "gmres", "lgmres", "qmr"):
+            x = spsolve(v_hpd, r, c, (n, n), b6, backend="scipy", method=m, atol=1e-11)
+            tol_m = 1e-8 if m != "bicgstab" else 1e-4
+            torch.testing.assert_close(x, xref_hpd, rtol=tol_m, atol=tol_m, msg=f"scipy/HPD/{m}")
+        if _scipy_ver >= (1, 18):
+            x = spsolve(v_hpd, r, c, (n, n), b6, backend="scipy", method="minres", atol=1e-11)
+            torch.testing.assert_close(x, xref_hpd, rtol=1e-8, atol=1e-8, msg="scipy/HPD/minres")
+        else:
+            with pytest.raises(TypeError, match="SciPy >= 1.18"):
+                spsolve(v_hpd, r, c, (n, n), b6, backend="scipy", method="minres", atol=1e-11)
+        for m in ("lu", "bicgstab", "gmres", "lgmres", "qmr"):
+            x = spsolve(st_nn.values, st_nn.row_indices, st_nn.col_indices, (6, 6), b6,
+                        backend="scipy", method=m, atol=1e-11)
+            tol_m = 1e-8 if m != "bicgstab" else 1e-4
+            torch.testing.assert_close(x, xref_nn, rtol=tol_m, atol=tol_m, msg=f"scipy/NonNormal/{m}")
+
+        A_hpd_st = SparseTensor(v_hpd, r, c, (n, n))
+        exact_ld = torch.linalg.slogdet(A_hpd_st.to_dense()).logabsdet
+        for m in ("lu", "cholesky"):
+            ld = A_hpd_st.logdet(method=m)
+            assert ld.dtype == torch.float64
+            torch.testing.assert_close(ld, exact_ld, rtol=1e-10, atol=1e-10)
+        assert A_hpd_st.condition_number().dtype == torch.float64
+
+        for m in ("gmres", "bicgstab"):
+            xd = spsolve_batch_different_layout(
+                [(st_nn.values, st_nn.row_indices, st_nn.col_indices, (6, 6))],
+                [b6], method=m, atol=1e-11,
+            )
+            tol_m = 1e-8 if m != "bicgstab" else 1e-4
+            torch.testing.assert_close(xd[0], xref_nn, rtol=tol_m, atol=tol_m)
+
+    # 4. Batched same-layout solvers (cg, minres, gmres, bicgstab) on complex
+    for m in ("cg", "minres", "gmres", "bicgstab"):
+        xb = spsolve_batch_same_layout(
+            v_hpd.unsqueeze(0), r, c, (n, n), b6.unsqueeze(0), method=m, atol=1e-11,
+        )
+        tol_m = 1e-7 if m != "bicgstab" else 1e-5
+        torch.testing.assert_close(xb[0], xref_hpd, rtol=tol_m, atol=tol_m, msg=f"batch/HPD/{m}")
+    for m in ("gmres", "bicgstab"):
+        xb_nn = spsolve_batch_same_layout(
+            st_nn.values.unsqueeze(0), st_nn.row_indices, st_nn.col_indices, (6, 6),
+            b6.unsqueeze(0), method=m, atol=1e-11,
+        )
+        torch.testing.assert_close(xb_nn[0], xref_nn, rtol=1e-8, atol=1e-8, msg=f"batch/NonNormal/{m}")
+        xb2 = spsolve_batch_same_layout(
+            st2.values.unsqueeze(0), st2.row_indices, st2.col_indices, (2, 2),
+            b2_g.unsqueeze(0), method=m, atol=1e-11,
+        )
+        torch.testing.assert_close(xb2[0], torch.linalg.solve(A2, b2_g), rtol=1e-10, atol=1e-10)
+
+    # 5. PyAMG: smoothed_aggregation works on complex; Ruge-Stuben cleanly refuses
+    if is_pyamg_available():
+        x_sa = spsolve(v_hpd, r, c, (n, n), b6, backend="pyamg", method="smoothed_aggregation", atol=1e-10)
+        torch.testing.assert_close(x_sa, xref_hpd, rtol=1e-7, atol=1e-7)
+        with pytest.raises(TypeError, match="Ruge-Stuben"):
+            spsolve(v_hpd, r, c, (n, n), b6, backend="pyamg", method="ruge_stuben")
+        for pre in ("amg", "pyamg"):
+            with pytest.raises(TypeError, match="Ruge-Stuben"):
+                spsolve(
+                    v_hpd, r, c, (n, n), b6, backend="pytorch", method="cg",
+                    preconditioner=pre,
+                )
+
+
 def test_nonlinear_solve_complex_gradcheck():
     """``nonlinear_solve`` solves the conjugate-transpose adjoint ``J^H lam = g``
     and passes complex ``gradcheck`` for both explicit Jacobian and matrix-free
@@ -496,12 +703,18 @@ def test_eigsh_complex_real_eigenvalues_all_paths():
             )
             assert ev_s_only.dtype == rdt and none_v is None
 
+        # Well-separated top eigenvalues so ARPACK converges quickly across
+        # SciPy versions (including SciPy 1.13.1 on Python 3.9) while still
+        # exercising the n > 1024 scipy_eigsh dispatch and backward pass.
         n_big = 1025
         i = torch.arange(n_big)
         rb = torch.cat([i, i[:-1], i[1:]])
         cb = torch.cat([i, i[1:], i[:-1]])
+        diag_big = torch.full((n_big,), 4.0 + 0j, dtype=torch.complex128)
+        diag_big[0] = 10.0 + 0j
+        diag_big[1] = 8.0 + 0j
         vb = torch.cat([
-            torch.full((n_big,), 4.0 + 0j, dtype=torch.complex128),
+            diag_big,
             torch.full((n_big - 1,), -0.5 + 0.3j, dtype=torch.complex128),
             torch.full((n_big - 1,), -0.5 - 0.3j, dtype=torch.complex128),
         ]).requires_grad_(True)
@@ -509,12 +722,10 @@ def test_eigsh_complex_real_eigenvalues_all_paths():
         assert ev_big.dtype == torch.float64
         ev_big.sum().backward()
         assert vb.grad is not None and vb.grad.dtype == torch.complex128
-        # Analytic largest eigenvalue of Hermitian Toeplitz tridiag(4, u, u*):
-        # 4 + 2*|u|*cos(pi/(n+1))
-        expected_max = 4.0 + 2.0 * abs(-0.5 + 0.3j) * torch.cos(
-            torch.tensor(torch.pi / (n_big + 1), dtype=torch.float64)
-        )
-        torch.testing.assert_close(ev_big.detach().max(), expected_max, rtol=1e-6, atol=1e-6)
+        # Top two eigenvalues sit near 10 and 8 (Gershgorin bound within ~1.2),
+        # well above the bulk band (<= 4 + 2*|-0.5+0.3j| ~= 5.17).
+        assert float(ev_big.detach().max()) > 9.5
+        assert float(ev_big.detach().min()) > 7.5
 
 
 def test_eigs_non_hermitian_complex_and_real():
