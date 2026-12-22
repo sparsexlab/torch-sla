@@ -5,6 +5,204 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+Minor release adding reusable algebraic multigrid preconditioners
+(`torch_sla.amg` / `AMGPreconditioner`, including systems AMG with
+`block_size` and `near_null_space`), memory-bounded Galerkin triple products
+(`torch_sla.galerkin_product`), the optional Intel oneMKL PARDISO Cholesky
+backend (`backend="pardiso"`), callable preconditioners for the PyTorch
+backend's Krylov solvers, real iteration counts in `SolveInfo`, and a
+bisection line search for the Newton solvers. It also makes the PyAMG V-cycle
+a fixed symmetric positive definite linear operator, fixes second derivatives
+for PyTorch and PyAMG solves, and replaces lossy fingerprinting in
+`SOLVER_CACHE` with exact matrix matching.
+
+### Upgrading from 0.4.2
+
+The changes below affect defaults, numerical results, diagnostics, or error
+behaviour for existing callers:
+
+- **The PyAMG V-cycle is now a fixed symmetric positive definite linear map
+  with l1-Jacobi smoothing and deterministic setup** (`backend="pyamg"`,
+  `preconditioner="amg"`, `PyAMGHierarchy`, `pyamg_preconditioner`).
+  Numerical results and iteration counts change relative to 0.4.2:
+  - The smoother default is l1-Jacobi (`diag(sum_j |a_ij|)`, Baker, Falgout,
+    Kolev and Yang, SIAM J. Sci. Comput. 33, 2011) with weight `4/3` instead
+    of point Jacobi with weight `2/3`. The spectrum of `D^{-1} A_l` lies in
+    `(0, 1]` for every symmetric positive definite matrix, so the smoother
+    converges and the cycle is positive definite without an eigenvalue
+    estimate -- fixing stalls on high-order stiffness matrices where point
+    Jacobi diverged (eigenvalues of `B A` down to -4.3 for Q4 in 3-D and -19
+    for Q6 in 2-D; Q4 in 3-D at 59 k unknowns failed to converge in 2000
+    iterations, now 216). On the interior rows of standard Laplacian stencils
+    the two sweeps are identical, so CG with `preconditioner="amg"` takes the
+    same iterations on Poisson 2-D and 3-D, anisotropic diffusion, and
+    coefficient jumps of 1e6 in 2-D and 3-D (1 M unknowns each: 8, 11, 22, 16
+    and 33) in 20 to 25 % less time (one product with the level matrix less
+    per level and cycle, no least-squares solve; AMD EPYC 7H12, 16 threads,
+    `benchmarks/solvers/benchmark_pyamg_cycle.py`); on high-order matrices
+    where point Jacobi happens to converge, l1-Jacobi can take more
+    iterations (Q4 in 2-D, 261 k unknowns: 1470 against 1228).
+  - The coarsest level is inverted once at setup (from its Cholesky factor, a
+    scaled eigendecomposition pseudo-inverse for singular coarsest matrices
+    such as pure Neumann conditions, or SciPy's SuperLU above 4096 rows)
+    instead of calling `torch.linalg.lstsq` on every cycle (which varied
+    between calls with Intel MKL), making the cycle a fixed linear map
+    (bitwise repeatable on the CPU; on CUDA up to the round-off of the sparse
+    products).
+  - PyAMG setup now seeds NumPy's legacy global RNG (`seed=0`, serialized
+    under a lock so concurrent seeded setups produce identical hierarchies and
+    restore the caller's random sequence afterwards; threads drawing from
+    NumPy's legacy global state outside a setup still interleave with it).
+    Previously two setups of the same matrix gave different hierarchies
+    (smoothed aggregation cycles differing by about 5e-4 relative).
+  - *Previous behaviour*: pass `smoother="jacobi"` (default weight `2/3`, or
+    `omega=...`) and `seed=None` to `PyAMGHierarchy.from_scipy_csr` /
+    `from_coo`, `pyamg_solve`, `pyamg_preconditioner`, or
+    `torch_sla.amg(..., backend="pyamg")` to match 0.4.2 to machine precision
+    (`~1e-15` relative on nonsingular SPD matrices, not bitwise, because the
+    per-cycle `torch.linalg.lstsq` coarse solve is not restored and cannot be
+    restored on singular coarsest matrices). In `solve`,
+    `PreconditionerConfig(kind="amg", amg_smoother="jacobi")` restores the
+    smoother only (it has no `seed` option and uses `seed=0`).
+- **`amgx_backend.amgx_preconditioner` with its defaults now applies the
+  fixed V-cycle of `amg(A, backend="amgx")`** (`torch_sla.multigrid.AMGX_CONFIG`:
+  classical AMG with l1-Jacobi smoothing and no residual-based stopping).
+  Previously it used torch-amgx's preset, which stopped once the absolute
+  residual fell below `tol=1e-3` (returning zero for smaller right-hand
+  sides) with AmgX's default smoother: not a linear map, and indefinite on
+  high-order matrices (eigenvalues of `B A` down to -3.7 for Q4 elements in
+  3-D, 1331 unknowns); CG to a relative residual of 1e-8 did not converge in
+  1000 iterations on Poisson 3-D (10^6 unknowns) and Q4 elements in 3-D
+  (29 791 and 1331 unknowns), and now takes 13, 34 and 28 iterations (RTX
+  4090, float64).
+  *Previous behaviour*: pass explicit `tol=1e-3` or `maxiter=1`, or a
+  non-default `method` or `preconditioner`, or a literal AmgX configuration
+  string as `method` (these follow torch-amgx's preset as in 0.4.2).
+- **`PreconditionerConfig` AMG fields are now honoured, and its defaults
+  changed.** With `kind="amg"`, `amg_coarsening` (`"classical"`,
+  `"smoothed_aggregation"`), `amg_strength`, and `amg_smoother`
+  (`"l1_jacobi"`, `"jacobi"`) now set the hierarchy of the PyTorch backend's
+  AMG preconditioner (`PreconditionerConfig.amg_options()`; they were
+  silently ignored in 0.4.2). `amg_smoother` now defaults to `None`
+  (l1-Jacobi) instead of `"gauss_seidel"`, which was never implemented and is
+  now deprecated (ignored with a `FutureWarning`; will be rejected in a
+  future release). `amg_strength` now defaults to `None` (the default
+  strength of the coarsening, as in `torch_sla.amg`: 0.25 for classical, 0
+  for smoothed aggregation) instead of `0.25`. The default coarsening and
+  strength (classical, 0.25) are unchanged. `amg_options()` now raises
+  `ValueError` for an unknown `amg_coarsening` or `amg_smoother` string or an
+  `amg_strength` that is not a non-negative number (all silently ignored in
+  0.4.2), also when PyAMG is missing and `solve` falls back to its two-level
+  AMG.
+  *Previous behaviour*: pass
+  `PreconditionerConfig(kind="amg", amg_smoother="jacobi", amg_strength=0.25)`
+  to match 0.4.2 CG+AMG to `~1e-15` relative on nonsingular SPD matrices
+  (not bitwise, because `seed=0` and the fixed coarse inverse remain active;
+  ignoring non-default AMG fields as 0.4.2 did cannot be restored).
+- **Complex matrices with PyAMG Ruge-Stuben now raise `TypeError` up front.**
+  PyAMG's Ruge-Stuben coarsening is real only (in 0.4.2 it raised inside
+  PyAMG's C++ code when coarsening, or silently dropped imaginary parts on
+  small matrices). `PyAMGHierarchy.from_scipy_csr` also builds the levels of
+  a complex matrix in `complex128` by default (they were `float64`, without
+  the imaginary part) and refuses a real `dtype` with `TypeError`.
+  *Previous behaviour*: cannot be restored; use
+  `method="smoothed_aggregation"` (with a complex dtype, the default) for
+  complex matrices.
+- **`SolveInfo.iter_count` is now real and `SolveInfo.converged` is the
+  solver loop's verdict**, while `SolveInfo.residual` remains the true
+  residual `||b - A x||_2` computed after the solve. For the PyTorch
+  backend's iterative methods, PyAMG, and SciPy's Krylov methods,
+  `iter_count` now reports the loop's iteration count (it was always `0` in
+  0.4.2); `converged` likewise comes from the loop itself, except for
+  PyTorch's `lsqr` and `lsmr` (which still use the post-hoc residual check).
+  For SciPy's Krylov methods `converged` is SciPy's `info == 0` (`cg`,
+  `bicgstab`, `gmres`, `lgmres`, and `qmr` stop at SciPy's default relative
+  tolerance `1e-5`, while `minres` receives `rtol=atol`, default `1e-10`),
+  instead of comparing `residual < max(atol, rtol * ||b||)` with `solve`'s
+  `rtol` (default `1e-6`), which could mark a converged SciPy solve as not
+  converged.
+  *Previous behaviour*: evaluate
+  `info.residual == info.residual and info.residual < max(atol, rtol * b.norm().item())`
+  (using `rtol = 1e-6` when omitted) to reproduce the exact 0.4.2 boolean
+  check (when the solution `x` is unchanged, `info.residual` is bitwise
+  identical).
+- **`solve(..., rtol=..., x0=...)` and `SolverConfig(rtol=...)` now take
+  effect on the PyTorch backend.** Previously `rtol` was replaced by `1e-10`
+  (which stays the default) and `x0` was ignored; `x0` must now have the
+  shape of `b`.
+  *Previous behaviour*: omit `rtol` and `x0` (or pass `rtol=1e-10`,
+  `x0=None`) in `solve` and `SolverConfig`; for well-conditioned solves this
+  matches 0.4.2 bitwise.
+- **Second derivatives (`create_graph=True`) through SciPy solves now raise
+  `RuntimeError`** instead of silently returning second derivatives without
+  the terms through the adjoint solve (50–100 % off). The backward pass of
+  the PyTorch backend and of PyAMG now solves the adjoint system with its own
+  differentiable solve, so second derivatives come from the adjoint method
+  for every method and preconditioner (in 0.4.2 the PyTorch backend
+  differentiated through the solver iterations -- raising an internal
+  `RuntimeError` for CG and for GMRES with respect to the matrix values, and
+  producing inaccurate second derivatives for MINRES on ill-conditioned
+  matrices -- while PyAMG's left out the terms through the matrix values,
+  30–60 % off). At
+  a stationary point of the loss (`dL/dx = 0`, as at the minimum of a
+  least-squares loss) and for zero columns of an `[n, K]` right-hand side,
+  second derivatives were zero and third derivatives NaN because the
+  unit-norm scaling of the adjoint's right-hand side (0.3.3) was
+  differentiated with it; the scale is now a constant and first derivatives
+  are unchanged. The other backends (cuDSS, AmgX, STRUMPACK) do not support
+  second derivatives yet.
+  *Previous behaviour*: the 0.4.2 SciPy second-derivative numbers cannot be
+  restored; switch to `backend="pytorch"`, `backend="pyamg"`, or
+  `SparseTensor.factorize()` when second derivatives are needed.
+- **`SOLVER_CACHE` (PyAMG and AmgX setup cache) now compares every value and
+  index exactly** and keeps hierarchies and solvers per CUDA device.
+  `solver_cache.make_key` previously fingerprinted matrices from 5 sampled
+  indices, 4 sampled real values, and `|val.real|.sum()`, so two matrices
+  sharing the same sparsity pattern and sampled entries (swapped interior
+  diagonals, complex matrices differing only in imaginary parts, sign-flipped
+  off-diagonal entries, or in-place edits preserving the sum of magnitudes)
+  or the same matrix on a second GPU collided and silently reused a stale
+  hierarchy/solver and matrix. `SOLVER_CACHE` is now thread-safe (`RLock`)
+  and reuses an entry only when shape, entry count, value/index dtypes,
+  devices, sparsity pattern, and **all** values match exactly: every cache
+  hit confirms `val`, `row`, and `col` element-wise via `torch.equal` against
+  private detached contiguous copies taken before `build()` (never retaining
+  autograd graphs, evicted with the existing LRU `max_size=8`), detecting
+  ordinary in-place edits, `.data` writes/reassignments, and shared NumPy
+  buffer edits alike (weak references only prioritise candidate order within
+  a bucket). On CPU at `1e6` non-zeros (Apple Silicon, PyTorch 2.16), a
+  same-object cache hit takes `541 us` vs `588 us` in 0.4.2 in `float64` and
+  `520 us` vs `295 us` in `float32`, while on CUDA it replaces 15 host reads
+  with at most 3. (AmgX 2.5 itself works on one GPU per process; see the
+  documentation.)
+  *Previous behaviour*: cannot be restored; there is no opt-in to the old
+  lossy fingerprinting and no flag to disable `SOLVER_CACHE` (its public
+  surface is `clear()`, `stats()`, `set_max_size()` with `max_size >= 1`,
+  `len()`, and `in`; call `SOLVER_CACHE.clear()` to drop cached entries, or
+  use `torch_sla.amg` / `pyamg_solve(..., hierarchy=...)` to manage a
+  hierarchy outside the cache).
+- **Stricter input validation:**
+  - `line_search` in `vi_solve`, `nonlinear_solve`,
+    `SparseTensor.nonlinear_solve`, and `DSparseTensor.nonlinear_solve` now
+    rejects anything other than `bool`, `None`, `"backtracking"`, or
+    `"bisection"` with `ValueError` (integers such as `1` were previously
+    taken as truthy).
+  - `solve` and `spsolve` now raise `ValueError` (pointing to
+    `SparseTensor.solve`) instead of `AssertionError` for a batched
+    `SparseTensor`.
+  - *Previous behaviour*: pass `bool`, `None`, or `"backtracking"` for
+    `line_search` (bitwise identical to 0.4.2; integer flags such as `1`
+    cannot be restored), and call `SparseTensor.solve` for batched tensors
+    (bitwise identical; `AssertionError` cannot be restored).
+
+Further behaviour fixes -- PyTorch breakdown and `b = 0` handling (no longer
+returning NaN), non-convergence warnings for PyAMG forward solves and PyTorch
+/ PyAMG / SciPy-Krylov adjoint solves, and `ValueError` for negative
+`PyAMGHierarchy` smoothing sweep counts -- are listed under `Changed` and
+`Fixed` below.
+
 ### Added
 
 - **Bisection line search for the Newton solvers**, the method of PETSc's
@@ -70,7 +268,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   matrix when torch-amgx is installed, PyAMG otherwise. PyAMG options: `method`
   (`"ruge_stuben"`, `"smoothed_aggregation"`), `strength` (a threshold or a
   PyAMG strength option), `max_levels`, `max_coarse`, `smoother`, `omega`,
-  `sweeps`, `seed` (see Fixed) and PyAMG's own setup options (`CF`, `B`,
+  `sweeps`, `seed` and PyAMG's own setup options (`CF`, `B`,
   ...). AmgX: `config`, a
   dict of entries that update the default solver block
   `torch_sla.multigrid.AMGX_CONFIG` (one cycle of classical AMG with PMIS
@@ -119,13 +317,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   not its adjoint: the same gradients if the adjoint solve converges, which can
   take longer or stall, see `SolveInfo.adjoint_converged`). Another backend or
   method raises `ValueError`.
-- **Iteration counts from the loop**: `SolveInfo.iter_count` (always `0`
-  before) and `converged` are those of the loops of the PyTorch backend's
-  methods, of PyAMG and of SciPy's Krylov methods. New `SolveInfo` fields:
-  `breakdown` (why an iteration stopped early) and `adjoint_iter_count`,
-  `adjoint_converged`, `adjoint_breakdown`, filled in by the backward pass. The
-  `info` dict of `spsolve` gets the same keys.
-- `spsolve` takes `rtol` and `x0` (the PyTorch backend's iterative methods).
+- **New `SolveInfo` diagnostic fields** (also populated in the `info` dict of
+  `spsolve`): `breakdown` (why a PyTorch-backend iteration stopped early),
+  `residual_norms` (the iteration residual norms of PyTorch-backend CG for a
+  single right-hand side), and `adjoint_iter_count`, `adjoint_converged`,
+  `adjoint_breakdown` (filled in by the backward pass).
+- `spsolve` takes `rtol` and `x0` (for the PyTorch backend's iterative
+  methods).
 - `adjoint_rtol` in `solve`, `spsolve` and `SolverConfig`: the relative
   tolerance of the PyTorch backend's adjoint solve, instead of
   `max(atol, rtol)` relative to `||dL/dx||` (the default, unchanged). The
@@ -133,61 +331,17 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `||b|| = 1e8`, `atol = 1e-4` and `rtol = 1e-12` the default stopped the
   adjoint CG after 19 iterations and the gradients were 8e-5 off, with
   `adjoint_rtol=1e-12` after 39 and 3e-13.
-- `SolveInfo.residual_norms`: the residual norms of the iterations of the
-  PyTorch backend's CG (one right-hand side).
+- **Simulated-GPU CUDA test suite**: `pytest -m cuda` marker (registered in
+  `pyproject.toml` and applied automatically in `tests/conftest.py`) and a
+  GitHub Actions workflow (`.github/workflows/gpu-sim.yml`) that runs the
+  CUDA tests on a simulated NVIDIA H100 via PantheonSim.
 
 ### Changed
 
-- `line_search` of the Newton solvers is validated: anything but a `bool`,
-  `"backtracking"` or `"bisection"` raises `ValueError` (integers such as `1`
-  used to be taken as truthy).
 - `SparseTensor @ SparseTensor` no longer sorts (coalesces) an operand whose
   entries are sorted by row and column already, without duplicates -- the
   result of a product, or a matrix that comes from CSR -- which one pass over
   its indices tells. The results and gradients are bitwise the same.
-- **The PyAMG V-cycle smooths with l1-Jacobi of weight 4/3** instead of point
-  Jacobi of weight 2/3: the diagonal is `diag(sum_j |a_ij|)` (Baker, Falgout,
-  Kolev and Yang, SIAM J. Sci. Comput. 33, 2011), the spectrum of
-  `D^{-1} A_l` lies in `(0, 1]` for every symmetric positive definite matrix,
-  and the smoother converges, and the cycle is positive definite, without an
-  eigenvalue estimate (see Fixed). On the interior rows of the usual Laplacian
-  stencils the two sweeps are the same: CG with `preconditioner="amg"` takes
-  the iterations it took before on Poisson 2-D and 3-D, anisotropic diffusion
-  and coefficient jumps of 1e6 in 2-D and 3-D (1 M unknowns each: 8, 11, 22,
-  16 and 33), in 20 to 25 % less time (one product with the level matrix less
-  per level and cycle, no least-squares solve; AMD EPYC 7H12, 16 threads,
-  `benchmarks/solvers/benchmark_pyamg_cycle.py`). On a high-order matrix on
-  which point Jacobi happens to converge, l1-Jacobi can take more iterations
-  (Q4 elements in 2-D, 261 k unknowns: 1470 against 1228). `smoother="jacobi"`
-  of `PyAMGHierarchy.from_scipy_csr` / `from_coo`, `pyamg_solve` and
-  `pyamg_preconditioner` gives the old smoother, `omega=` the weight.
-- **The AMG fields of `PreconditionerConfig` are honoured** (they were silently
-  ignored): with `kind="amg"`, `amg_coarsening` (`"classical"`,
-  `"smoothed_aggregation"`), `amg_strength` and `amg_smoother` (`"l1_jacobi"`,
-  `"jacobi"`) set the hierarchy of the PyTorch backend's AMG preconditioner
-  (`PreconditionerConfig.amg_options()`). The default of `amg_smoother` is now
-  `None` (the l1-Jacobi smoother) instead of `"gauss_seidel"`, which was never
-  implemented, and that of `amg_strength` `None` instead of `0.25`: the
-  default strength of the coarsening, as in `torch_sla.amg` (0.25 for
-  classical, 0 for smoothed aggregation). The default configuration gives
-  the hierarchy it gave before. `amg_options()`
-  rejects an `amg_strength` that is not a non-negative number with
-  `ValueError`, also when PyAMG is missing and `solve` falls back to its
-  two-level AMG.
-- **`amgx_backend.amgx_preconditioner` with its defaults applies the fixed cycle
-  of `amg(A, backend="amgx")`.** It used torch-amgx's preset, which stops once
-  the absolute residual is below `tol=1e-3` (and returns zero for a smaller
-  right-hand side) with AmgX's default smoother: not a linear map, and
-  indefinite on high-order matrices (eigenvalues of `B A` down to -3.7 for Q4
-  elements in 3-D, 1331 unknowns). CG with it to a relative residual of 1e-8 did
-  not converge in 1000 iterations on Poisson 3-D (10^6 unknowns) and Q4 elements
-  in 3-D (29 791 and 1331 unknowns); now 13, 34 and 28 iterations (RTX 4090,
-  float64). Explicit `method`, `tol`, `maxiter` or `preconditioner` arguments
-  and configuration strings give what they gave before.
-- `solve(..., rtol=...)` and `SolverConfig(rtol=...)` are used by the PyTorch
-  backend (they were replaced by `1e-10`, which stays the default), and
-  `solve(..., x0=...)` by its iterative methods (it was ignored; it must have
-  the shape of `b`).
 - The PyTorch backend's iterations stop instead of returning NaN: PCG stops
   before a step that would divide by zero or by a non-finite number (`p^H A p`,
   `r^H z`) or once the residual is not finite, BiCGStab, GMRES (at the first
@@ -202,26 +356,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   residual is below the tolerance as it is (it took a step, or reported a
   breakdown for a zero residual), and PCG counts an exact solve on its last
   step as converged when `atol = rtol = 0`.
-- `solve` and `spsolve` raise `ValueError` for a batched `SparseTensor` (more
-  than one matrix), pointing to `SparseTensor.solve`; it was an
-  `AssertionError` on the dimension of the values.
-- `SolveInfo.converged` of SciPy's Krylov methods is their own verdict (they
-  stop at SciPy's default relative tolerance, `1e-5`); it compared the final
-  residual with `1e-6 * ||b||` and could report a converged solve as not
-  converged.
 - An adjoint solve that does not converge warns as such ("the adjoint solve of
   the backward pass ... did not converge"), on the PyTorch backend, PyAMG
   (which did not warn at all) and SciPy's Krylov methods; PyAMG warns as well
   when its forward solve does not converge.
 
-### Deprecated
-
-- `PreconditionerConfig(amg_smoother="gauss_seidel")` is ignored with a
-  `FutureWarning` (the V-cycle smooths with l1-Jacobi) and will be rejected in a
-  future release.
-
 ### Fixed
 
+<<<<<<< HEAD
 - **Exact cache verification and invalidation across `SparseTensor`,
   `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`**:
   - `SparseTensor.is_symmetric`, `is_hermitian`, and the default O(nnz)
@@ -290,6 +432,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   eigendecomposition; above 4096 rows SciPy's SuperLU), so the cycle is a fixed
   linear map (bitwise repeatable on the CPU; on CUDA up to the round-off of the
   sparse products), and the smoother is l1-Jacobi (see Changed).
+=======
+>>>>>>> origin/main
 - **A singular coarsest level no longer makes the PyAMG V-cycle indefinite.**
   Under pure Neumann conditions with a coefficient jump the Galerkin products
   cancel large entries, and the zero eigenvalue of the coarsest matrix comes
@@ -313,15 +457,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   matrix, that of an indefinite problem for GMRES or BiCGStab, is inverted
   as before, now with a warning that the cycle is not positive definite.
 - `PyAMGHierarchy` with `smoother="jacobi"` divides by the complex diagonal of
-  a complex matrix (its imaginary part was dropped), and `method="ruge_stuben"`
-  refuses a complex matrix with a `TypeError` up front (PyAMG's Ruge-Stuben
-  coarsening is real only; its C++ code raised).
-  `PyAMGHierarchy.from_scipy_csr` builds the levels of a complex matrix in
-  complex128 by default (they were float64, without the imaginary part) and
-  refuses a real `dtype` for one with `TypeError`. A negative `num_pre_smooth`
-  or `num_post_smooth` raises `ValueError` (it ran no sweep), and
-  `PyAMGHierarchy.from_coo` takes a lazy conjugate view such as `val.conj()`,
-  which `.numpy()` refused.
+  a complex matrix (its imaginary part was dropped). A negative
+  `num_pre_smooth` or `num_post_smooth` raises `ValueError` (it ran no sweep),
+  and `PyAMGHierarchy.from_coo` takes a lazy conjugate view such as
+  `val.conj()`, which `.numpy()` refused.
 - The PyAMG V-cycle takes a block of vectors `[n, k]`, so the CG of `solve`
   with several right-hand sides and `preconditioner="amg"` works (it raised
   `ValueError`).
@@ -329,39 +468,6 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   hierarchy instead of dropping them.
 - AmgX solvers are set up on the device of the matrix; torch-sla's AmgX backend
   bound them to `cuda:0` whatever the device.
-- PyAMG setups are reproducible (`PyAMGHierarchy`, `backend="pyamg"`,
-  `torch_sla.amg`): PyAMG draws random vectors from NumPy's global random state
-  (the spectral radius estimates of smoothed aggregation, the PMIS and CLJP
-  splittings), so two setups of the same matrix gave different hierarchies
-  (smoothed aggregation: cycles differing by about 5e-4 relative). The setup
-  now seeds that state and restores it after, which also leaves the caller's
-  random sequence as it was. A lock serializes the seeded setups, so setups in
-  several threads at once give the same hierarchies and leave the caller's
-  state as it was (threads that draw from NumPy's legacy global state outside
-  a setup still interleave with it). `seed=` of `torch_sla.amg` and
-  `PyAMGHierarchy.from_scipy_csr` / `from_coo` sets the seed (default 0);
-  `seed=None` draws from the caller's random sequence, as 0.4.2 did.
-- `SOLVER_CACHE` keeps the PyAMG hierarchies and AmgX solvers of a matrix per
-  CUDA device (`pyamg_preconditioner`, `amgx_preconditioner`, and the
-  `backend="pyamg"` and `backend="amgx"` solves): the same matrix on a second
-  GPU got the setup of the first, which lives on the first GPU. (AmgX 2.5
-  itself works on one GPU per process: the documentation says so.)
-- **Second derivatives** (the gradients differentiated again,
-  `create_graph=True`). The backward pass of the PyTorch backend and of PyAMG
-  solves the adjoint system with its own differentiable solve, so the second
-  derivatives come from the adjoint method as well and are right for every
-  method and preconditioner. The PyTorch backend's were taken through the
-  iterations: right for BiCGStab and MINRES, an internal `RuntimeError` for CG
-  (and for GMRES with respect to the matrix values); PyAMG's left out the terms
-  through the matrix values (30-60 % off). At a stationary point of the loss
-  (`dL/dx = 0`, as at the minimum of a least-squares loss) they were zero and
-  the third derivatives NaN, and so were those through a zero column of an
-  `[n, K]` right-hand side: the unit-norm scaling of the adjoint's right-hand
-  side (0.3.3) was differentiated with it. The scale is now a constant; first
-  derivatives are unchanged. The SciPy backend, whose adjoint
-  solve runs outside the graph, raises `RuntimeError` instead of second
-  derivatives without the terms through that solve (50-100 % off). The other
-  backends (cuDSS, AmgX, STRUMPACK) do not support second derivatives yet.
 - `spsolve(..., backend="pyamg")` with a `[n, K]` right-hand side (it raised).
 - The PyTorch backend no longer warns that float64 is recommended for a
   complex128 matrix.

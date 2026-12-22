@@ -786,7 +786,7 @@ Laplace 方程上比较方程组 AMG 与标量 AMG、逐分量 AMG。
 未来后端(路线图)
 ------------------
 
-下一波后端将用跨平台 AMG 预处理和高端 GPU AMG 来扩充上面的表格:
+下表记录 AMG 与候选的未来后端:
 
 .. list-table::
    :widths: 18 18 28 36
@@ -797,13 +797,13 @@ Laplace 方程上比较方程组 AMG 与标量 AMG、逐分量 AMG。
      - 能力
      - 备注
    * - ``pyamg``
-     - **已可用**\ (本次发布)
+     - **已可用**
      - CPU AMG setup + 跨设备 V-cycle
-     - 已经在用。见上文。独立求解器 +
+     - 已发布。见上文。独立求解器 +
        :func:`torch_sla.amg` 用于复用预处理器
        (:ref:`amg-preconditioner-zh`)。
    * - ``amgx``
-     - **已可用**\ (本次发布)
+     - **已可用**
      - CUDA AMG + Krylov(Nvidia AmgX)
      - 仅 Linux + Windows。需要 NVIDIA GPU(含 cu12.8 上的 Blackwell
        ``sm_120``)。从

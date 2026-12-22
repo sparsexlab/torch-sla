@@ -42,8 +42,9 @@ LU 分解，用于相同矩阵的高效重复求解。
 SparseFactorization
 ~~~~~~~~~~~~~~~~~~~
 
-保留的分解因子（CUDA 矩阵为 cuDSS 因子，CPU 矩阵为 SciPy SuperLU），用于重复求解、伴随求解和
-可微求解，由 :meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>` 创建。
+保留的分解因子（CUDA 矩阵为 cuDSS 因子，CPU 矩阵为 SciPy SuperLU 或 Intel oneMKL PARDISO
+Cholesky），用于重复求解、伴随求解和可微求解，由
+:meth:`SparseTensor.factorize <torch_sla.SparseTensor.factorize>` 创建。
 
 .. autoclass:: torch_sla.SparseFactorization
    :members: solve, refactor, free, info, generation, freed
@@ -386,6 +387,7 @@ BACKEND_METHODS
        'pyamg': ['amg', 'ruge_stuben', 'smoothed_aggregation', 'sa'],
        'amgx': ['amg', 'cg', 'pcg', 'bicgstab', 'pbicgstab', 'gmres', 'fgmres'],
        'strumpack': ['lu'],                                               # 多波前直接求解 (CPU/CUDA/ROCm)
+       'pardiso': ['cholesky'],                                           # Intel oneMKL PARDISO (CPU, SPD/HPD)
    }
 
 DEFAULT_METHODS
@@ -402,10 +404,11 @@ DEFAULT_METHODS
        'pyamg': 'ruge_stuben',
        'amgx': 'pbicgstab',
        'strumpack': 'lu',
+       'pardiso': 'cholesky',
    }
 
 类型别名
 ~~~~~~~~
 
-- ``BackendType``：后端名称的 Literal 类型：``'scipy'``、``'pytorch'``、``'cudss'``、``'pyamg'``、``'amgx'``、``'strumpack'``、``'auto'``
+- ``BackendType``：后端名称的 Literal 类型：``'scipy'``、``'pytorch'``、``'cudss'``、``'pyamg'``、``'amgx'``、``'strumpack'``、``'pardiso'``、``'auto'``
 - ``MethodType``：求解方法的 Literal 类型：``'lu'``、``'umfpack'``、``'cg'``、``'cgs'``、``'bicgstab'``、``'gmres'``、``'minres'``、``'cholesky'``、``'ldlt'``、``'lsqr'``、``'lsmr'``

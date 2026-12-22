@@ -726,7 +726,7 @@ LU/BiCGStab。:meth:`~torch_sla.SparseTensor.is_hermitian` 覆盖复数情形。
 :meth:`~torch_sla.SparseTensor.is_positive_definite`、
 :meth:`~torch_sla.SparseTensor.is_hermitian`。
 
-**扩展性** 扩展性图即将上线(这些是 O(nnz) 的检查)。
+**扩展性** O(nnz) 的检查。
 
 ----
 
