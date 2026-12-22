@@ -51,6 +51,7 @@ def main():
         assert err < 1e-12, f"distributed matvec diverged ({err:.2e})"
         print(f"\nDistributed matvec completed. global nnz={global_nnz}")
 
+    dist.barrier()
     dist.destroy_process_group()
 
 

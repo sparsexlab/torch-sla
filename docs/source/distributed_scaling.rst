@@ -78,6 +78,27 @@ Single node, multiple GPUs
 ``--standalone`` runs a single-node rendezvous on a free local port; no
 addresses to configure.
 
+On single-node **CPU / gloo** runs, pin ``GLOO_SOCKET_IFNAME`` to the host
+loopback interface so Gloo's peer-to-peer sockets do not resolve the hostname
+to a LAN, VPN, or Tailscale address (on macOS with the Application Firewall
+enabled, incoming traffic on non-loopback interfaces can stall after TCP
+connect for ad-hoc-signed Python builds and hang ``init_process_group``):
+
+.. code-block:: bash
+
+   # macOS
+   GLOO_SOCKET_IFNAME=lo0 torchrun --standalone --nproc_per_node=4 ...
+   # Linux
+   GLOO_SOCKET_IFNAME=lo  torchrun --standalone --nproc_per_node=4 ...
+
+Call ``dist.barrier()`` before ``dist.destroy_process_group()`` so all ranks
+finish collectives before teardown. On Linux with PyTorch 2.10--2.16 and
+Python < 3.14, ``ProcessGroupGloo`` does not stop its background ``runLoop``
+threads in ``destroy_process_group()`` while ``DTensor`` caches retain a
+reference to the process group (PyTorch issue #179238); ensuring no Gloo
+collective is still unwinding before interpreter exit avoids an intermittent
+``SIGABRT`` during ``Py_FinalizeEx``.
+
 Multiple nodes
 ~~~~~~~~~~~~~~~
 

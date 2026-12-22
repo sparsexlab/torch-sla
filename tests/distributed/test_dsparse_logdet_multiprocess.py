@@ -11,54 +11,33 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _logdet_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import SparseTensor, DetConfig
-        from torch_sla.datasets import Synthetic
+def _logdet_worker(rank: int, world: int):
+    from torch_sla import SparseTensor, DetConfig
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world)
 
-        with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
-            ld = float(D.logdet())
+    with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
+        ld = float(D.logdet())
 
-        # Single-process reference
-        with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
-            ld_ref = float(A.logdet())
-        q.put({"rank": rank, "ld": ld, "ld_ref": ld_ref})
-    finally:
-        dist.destroy_process_group()
+    # Single-process reference
+    with DetConfig(method="hutchinson", num_probes=40, lanczos_iter=40):
+        ld_ref = float(A.logdet())
+    return {"rank": rank, "ld": ld, "ld_ref": ld_ref}
 
 
 @pytest.mark.skipif(not dist.is_available(),
                     reason="torch.distributed not available")
 def test_dsparse_logdet_hutchinson_2procs():
-    world_size = 2
-    port = 29730
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_logdet_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_logdet_worker, world_size=2, timeout=180.0)
 
     # All ranks should converge to the same estimate (same seed).
     # Hutchinson noise: expect ~few % spread across probes; we use 40 so
@@ -194,34 +173,28 @@ def test_logdet_hutchinson_backward_cosine_match():
     )
 
 
-def _logdet_backward_worker(rank: int, world: int, port: int, q: mp.Queue):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world)
-    try:
-        from torch_sla import SparseTensor, DetConfig
-        from torch_sla.datasets import Synthetic
+def _logdet_backward_worker(rank: int, world: int):
+    from torch_sla import SparseTensor, DetConfig
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world)
 
-        # Make the local values trainable, run distributed Hutchinson +
-        # backprop. Just verifying gradient flows through; the numeric
-        # match check lives in the single-process test where there's no
-        # rank/partition partitioning noise.
-        D._local_tensor.values.requires_grad_(True)
-        with DetConfig(method="hutchinson", num_probes=20, lanczos_iter=20):
-            ld = D.logdet()
-        ld.backward()
+    # Make the local values trainable, run distributed Hutchinson +
+    # backprop. Just verifying gradient flows through; the numeric
+    # match check lives in the single-process test where there's no
+    # rank/partition partitioning noise.
+    D._local_tensor.values.requires_grad_(True)
+    with DetConfig(method="hutchinson", num_probes=20, lanczos_iter=20):
+        ld = D.logdet()
+    ld.backward()
 
-        grad = D._local_tensor.values.grad
-        q.put({"rank": rank,
-               "has_grad": grad is not None,
-               "grad_nonzero": int((grad != 0).sum()) if grad is not None else 0,
-               "grad_shape": list(grad.shape) if grad is not None else None})
-    finally:
-        dist.destroy_process_group()
+    grad = D._local_tensor.values.grad
+    return {"rank": rank,
+            "has_grad": grad is not None,
+            "grad_nonzero": int((grad != 0).sum()) if grad is not None else 0,
+            "grad_shape": list(grad.shape) if grad is not None else None}
 
 
 @pytest.mark.skipif(not dist.is_available(),
@@ -229,22 +202,7 @@ def _logdet_backward_worker(rank: int, world: int, port: int, q: mp.Queue):
 def test_dsparse_logdet_backward_2procs():
     """Distributed Hutchinson logdet is differentiable: each rank's
     local values get a non-trivial gradient on .backward()."""
-    world_size = 2
-    port = 29744
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_logdet_backward_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(_logdet_backward_worker, world_size=2, timeout=180.0)
     for r in results:
         assert r["has_grad"], f"rank {r['rank']} got no gradient"
         assert r["grad_nonzero"] > 0, f"rank {r['rank']} grad all-zero"

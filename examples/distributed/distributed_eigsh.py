@@ -67,6 +67,7 @@ def main():
             assert rel < 1e-3, f"eigenvalue {i} drifted (rel={rel:.2e})"
         print("\nDistributed eigsh converged.")
 
+    dist.barrier()
     dist.destroy_process_group()
 
 

@@ -71,6 +71,25 @@
 
 ``--standalone`` 会在本地一个空闲端口上做单节点 rendezvous;无需配置任何地址。
 
+在单节点 **CPU / gloo** 运行时,建议将 ``GLOO_SOCKET_IFNAME`` 固定到本机回环网卡,
+避免 Gloo 将主机名解析到局域网、VPN 或 Tailscale 地址(在开启应用防火墙的
+macOS 上,未签名或 ad-hoc 签名的 Python 可执行文件在非回环网卡上的入站数据可能
+在 TCP 建连后被静默丢弃,导致 ``init_process_group`` 永久卡死):
+
+.. code-block:: bash
+
+   # macOS
+   GLOO_SOCKET_IFNAME=lo0 torchrun --standalone --nproc_per_node=4 ...
+   # Linux
+   GLOO_SOCKET_IFNAME=lo  torchrun --standalone --nproc_per_node=4 ...
+
+退出前请先调用 ``dist.barrier()`` 再调用 ``dist.destroy_process_group()``,确保
+所有 rank 完成集合通信后再清理进程组。在 Linux 的 PyTorch 2.10--2.16(Python
+< 3.14)环境下,当 ``DTensor`` 缓存仍持有进程组引用时,``ProcessGroupGloo`` 不会
+在 ``destroy_process_group()`` 中停止后台 ``runLoop`` 线程(PyTorch issue
+#179238);在解释器退出前让最后的 Gloo 集合操作完全结束可避免 ``Py_FinalizeEx``
+期间偶发的 ``SIGABRT``。
+
 多节点
 ~~~~~~
 

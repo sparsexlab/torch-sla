@@ -30,10 +30,10 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
 def _coords_2d(m: int) -> torch.Tensor:
@@ -41,91 +41,72 @@ def _coords_2d(m: int) -> torch.Tensor:
     return torch.stack([ii.flatten(), jj.flatten()], dim=1).to(torch.float64)
 
 
-def _worker(rank: int, world_size: int, port: int, m: int, k: int,
-            out_queue: mp.Queue) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+def _worker(rank: int, world_size: int, m: int, k: int) -> dict:
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch_sla import SparseTensor
+    from torch_sla.distributed import DSparseTensor
+    import torch_sla.datasets as d
+    import scipy.sparse as sp
+
     res = {"rank": rank}
-    try:
-        from torch.distributed.device_mesh import init_device_mesh
-        from torch_sla import SparseTensor
-        from torch_sla.distributed import DSparseTensor
-        import torch_sla.datasets as d
-        import scipy.sparse as sp
+    torch.manual_seed(0)
+    mesh = init_device_mesh("cpu", (world_size,))
+    coords = _coords_2d(m)
 
-        torch.manual_seed(0)
-        mesh = init_device_mesh("cpu", (world_size,))
-        coords = _coords_2d(m)
+    # --- SPD Laplacian (matvec + round-trip + eigsh) ---
+    lap = d.laplacian_2d(m)
+    lv, lr, lc, lshape = lap.coo()
+    N = lshape[0]
+    AL = SparseTensor(lv, lr, lc, lshape)
+    DL = DSparseTensor.partition(
+        AL, mesh, partition_method="rcb", coords=coords)
 
-        # --- SPD Laplacian (matvec + round-trip + eigsh) ---
-        lap = d.laplacian_2d(m)
-        lv, lr, lc, lshape = lap.coo()
-        N = lshape[0]
-        AL = SparseTensor(lv, lr, lc, lshape)
-        DL = DSparseTensor.partition(
-            AL, mesh, partition_method="rcb", coords=coords)
+    # Confirm this partition is genuinely NON-MONOTONE for this rank,
+    # i.e. owned_nodes are not a sorted contiguous block in rank
+    # order -- otherwise the test would pass by coincidence and not
+    # exercise the bug.
+    owned = DL._spec.placement.partition.owned_nodes
+    res["owned_is_sorted_contig"] = bool(
+        torch.equal(owned, torch.arange(int(owned.min()),
+                                        int(owned.max()) + 1))
+    ) if owned.numel() > 0 else True
 
-        # Confirm this partition is genuinely NON-MONOTONE for this rank,
-        # i.e. owned_nodes are not a sorted contiguous block in rank
-        # order -- otherwise the test would pass by coincidence and not
-        # exercise the bug.
-        owned = DL._spec.placement.partition.owned_nodes
-        res["owned_is_sorted_contig"] = bool(
-            torch.equal(owned, torch.arange(int(owned.min()),
-                                            int(owned.max()) + 1))
-        ) if owned.numel() > 0 else True
+    AL_sp = sp.coo_matrix(
+        (lv.numpy(), (lr.numpy(), lc.numpy())), shape=lshape).tocsr()
 
-        AL_sp = sp.coo_matrix(
-            (lv.numpy(), (lr.numpy(), lc.numpy())), shape=lshape).tocsr()
+    # (a) scatter round-trip: x -> owned slice -> global vector == x
+    x_global = torch.randn(N, dtype=torch.float64)
+    x_round = DL.scatter(x_global).full_tensor()
+    res["roundtrip_err"] = float((x_round - x_global).norm().item())
 
-        # (a) scatter round-trip: x -> owned slice -> global vector == x
-        x_global = torch.randn(N, dtype=torch.float64)
-        x_round = DL.scatter(x_global).full_tensor()
-        res["roundtrip_err"] = float((x_round - x_global).norm().item())
+    # (a') distributed matvec reconstructs the dense reference
+    y_ref = torch.from_numpy(AL_sp @ x_global.numpy())
+    y_full = (DL @ DL.scatter(x_global)).full_tensor()
+    res["matvec_err"] = float((y_full - y_ref).norm().item())
 
-        # (a') distributed matvec reconstructs the dense reference
-        y_ref = torch.from_numpy(AL_sp @ x_global.numpy())
-        y_full = (DL @ DL.scatter(x_global)).full_tensor()
-        res["matvec_err"] = float((y_full - y_ref).norm().item())
-
-        # (b) distributed eigsh smallest eigenvalues vs analytic spectrum
-        evals, _ = DL.eigsh(k=k, which="SA", maxiter=500, tol=1e-9)
-        evals = torch.sort(evals.real).values
-        ana = torch.sort(d.laplacian_2d_eigenvalues(m)).values[:k]
-        res["eigsh_err"] = float((evals - ana).abs().max().item())
-        res["eigvals"] = evals.tolist()
-        res["min_eigval"] = float(evals.min().item())
-    except Exception:
-        import traceback
-        res["exception"] = traceback.format_exc()
-    finally:
-        out_queue.put(res)
-        dist.destroy_process_group()
+    # (b) distributed eigsh smallest eigenvalues vs analytic spectrum
+    evals, _ = DL.eigsh(k=k, which="SA", maxiter=500, tol=1e-9)
+    evals = torch.sort(evals.real).values
+    ana = torch.sort(d.laplacian_2d_eigenvalues(m)).values[:k]
+    res["eigsh_err"] = float((evals - ana).abs().max().item())
+    res["eigvals"] = evals.tolist()
+    res["min_eigval"] = float(evals.min().item())
+    return res
 
 
 @pytest.mark.skipif(not dist.is_available(),
                     reason="torch.distributed not available")
 def test_owned_scatter_roundtrip_and_eigsh_rcb_world4():
     world_size = 4
-    port = 29688
     m = 16
     k = 4
 
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_worker,
-                         args=(rank, world_size, port, m, k, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    results = [q.get(timeout=240) for _ in range(world_size)]
-    for p in procs:
-        p.join(timeout=240)
-
-    exc = [r for r in results if "exception" in r]
-    assert not exc, exc[0]["exception"]
-    assert len(results) == world_size
+    results = run_multiprocess(
+        _worker,
+        world_size=world_size,
+        args=(m, k),
+        timeout=240.0,
+    )
 
     # The rcb partition must be non-monotone on at least one rank,
     # otherwise the regression wouldn't actually exercise the bug.

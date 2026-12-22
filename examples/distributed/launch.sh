@@ -10,6 +10,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXAMPLE=${1:-all}
 NPROC=${2:-4}
 
+# Single-node Gloo runs should bind to the host loopback interface when the
+# user has not pinned GLOO_SOCKET_IFNAME explicitly; otherwise Gloo resolves
+# the hostname to a LAN/VPN interface where desktop firewalls can stall peer
+# connections.
+if [[ -z "${GLOO_SOCKET_IFNAME:-}" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        export GLOO_SOCKET_IFNAME=lo0
+    else
+        export GLOO_SOCKET_IFNAME=lo
+    fi
+fi
+
 run() {
     echo
     echo "========== $1 (nproc=$NPROC) =========="

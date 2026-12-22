@@ -13,39 +13,30 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _eigsh_worker(rank: int, world_size: int, port: int,
-                  k: int, which: str,
-                  out_queue: mp.Queue) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo",
-                            rank=rank, world_size=world_size)
-    try:
-        from torch_sla import SparseTensor
-        from torch_sla.datasets import Synthetic
+def _eigsh_worker(rank: int, world_size: int, k: int, which: str) -> dict:
+    from torch_sla import SparseTensor
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
-        D = A.partition_for_rank(rank=rank, world_size=world_size)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    D = A.partition_for_rank(rank=rank, world_size=world_size)
 
-        evals, evecs = D.eigsh(k=k, which=which, maxiter=400, tol=1e-9)
+    evals, evecs = D.eigsh(k=k, which=which, maxiter=400, tol=1e-9)
 
-        # Sanity check: rank parity -- every rank should land the same
-        # spectrum.
-        out_queue.put({
-            "rank":  rank,
-            "evals": evals.tolist(),
-            "evecs_shape": tuple(evecs.shape),
-            "evec0_norm": float(evecs[:, 0].norm().item()),
-        })
-    finally:
-        dist.destroy_process_group()
+    # Sanity check: rank parity -- every rank should land the same
+    # spectrum.
+    return {
+        "rank":  rank,
+        "evals": evals.tolist(),
+        "evecs_shape": tuple(evecs.shape),
+        "evec0_norm": float(evecs[:, 0].norm().item()),
+    }
 
 
 def _scipy_reference(A_sparse_tensor, k: int, which: str):
@@ -67,11 +58,8 @@ def _scipy_reference(A_sparse_tensor, k: int, which: str):
     not dist.is_available(),
     reason="torch.distributed not available",
 )
-@pytest.mark.parametrize("which,port", [
-    ("LM", 29670),
-    ("SM", 29672),
-])
-def test_dsparse_eigsh_vs_scipy_2procs(which, port):
+@pytest.mark.parametrize("which", ["LM", "SM"])
+def test_dsparse_eigsh_vs_scipy_2procs(which):
     """LM / SM eigenvalues match scipy to ~1e-6 relative."""
     from torch_sla import SparseTensor
     from torch_sla.datasets import Synthetic
@@ -85,21 +73,12 @@ def test_dsparse_eigsh_vs_scipy_2procs(which, port):
     ref_evals = np.sort(ref_evals) if which in ("SM", "SA") else \
                 np.sort(ref_evals)[::-1]
 
-    world_size = 2
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_eigsh_worker,
-                         args=(rank, world_size, port, k, which, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=180)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size
+    results = run_multiprocess(
+        _eigsh_worker,
+        world_size=2,
+        args=(k, which),
+        timeout=180.0,
+    )
 
     # Every rank should report the same spectrum.
     e0 = results[0]["evals"]

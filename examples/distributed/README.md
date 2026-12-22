@@ -19,6 +19,17 @@ torchrun --standalone --nproc_per_node=4 distributed_persistence.py
 The examples use `gloo` so they work on CPU-only machines. Swap to
 `nccl` (`dist.init_process_group(backend="nccl")`) for multi-GPU.
 
+> **Single-node Gloo note (macOS / VPN / firewall):** `MASTER_ADDR=127.0.0.1`
+> only controls the rendezvous store; Gloo binds its peer-to-peer sockets to
+> the hostname's interface unless `GLOO_SOCKET_IFNAME` is set. On macOS with
+> the Application Firewall enabled (especially with unsigned/ad-hoc-signed
+> Python builds such as `uv`, `conda`, or `pyenv`), incoming data on
+> non-loopback interfaces stalls after TCP connect and hangs
+> `init_process_group`. Set `GLOO_SOCKET_IFNAME=lo0` on macOS (or `lo` on
+> Linux) for single-node CPU runs (`./launch.sh` sets this automatically when
+> unset). Call `dist.barrier()` before `dist.destroy_process_group()` so peers
+> finish all collectives before teardown.
+
 ## Examples
 
 | File                          | Operation                       | Key API                                                  |

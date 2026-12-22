@@ -65,6 +65,7 @@ def main():
         assert err == 0.0, "persistence drift"
         print("\nLoad round-trip verified.")
 
+    dist.barrier()
     dist.destroy_process_group()
 
 

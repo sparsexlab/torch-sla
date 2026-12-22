@@ -65,6 +65,7 @@ def main():
         assert rel_resid < 1e-8 and rel_to_scipy < 1e-6, "distributed solve diverged"
         print("\nDistributed CG converged.")
 
+    dist.barrier()
     dist.destroy_process_group()
 
 

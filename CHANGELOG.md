@@ -5,6 +5,28 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
+  clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
+  Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values
+  (with duplicates across files), left `GLOO_SOCKET_IFNAME` unset (causing Gloo
+  to resolve the hostname to a non-loopback LAN/VPN interface where the macOS
+  Application Firewall stalls incoming traffic for ad-hoc-signed Python
+  binaries after TCP connect), omitted `SIGKILL` escalation on timeout (leaving
+  orphaned ranks that blocked `pytest` in `Py_FinalizeEx`), and called
+  `dist.destroy_process_group()` without synchronizing or draining Gloo's
+  background `runLoop` threads (exposing PyTorch's `ProcessGroupGloo` shutdown
+  race, `pytorch/pytorch#179238`, where `pt_gloo_runloop` tries to acquire the
+  GIL during `Py_FinalizeEx` and aborts with `terminate called without an
+  active exception`). All 20 multi-process distributed test modules now share
+  `tests/_mp_helpers.py`: loopback `GLOO_SOCKET_IFNAME` (`lo0`/`lo`), per-run
+  isolated `FileStore` directories, a shared hard deadline with fast-fail and
+  guaranteed `terminate()`/`kill()` cleanup, and orderly `dist.barrier()` +
+  `AsyncWork` drain before teardown. Updated `examples/distributed/` and the
+  distributed scaling guides (EN/ZH) to document single-node loopback pinning
+  and barrier-before-destroy teardown.
+
 ## [0.5.0] - 2026-12-22
 
 Minor release adding reusable algebraic multigrid preconditioners
