@@ -19,53 +19,45 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _mp_helpers import run_multiprocess
 
 
-def _mirror_props_worker(rank: int, world_size: int, port: int,
-                         out_queue: mp.Queue) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo",
-                            rank=rank, world_size=world_size)
-    try:
-        from torch_sla import SparseTensor
-        from torch_sla.datasets import Synthetic
+def _mirror_props_worker(rank: int, world_size: int) -> dict:
+    from torch_sla import SparseTensor
+    from torch_sla.datasets import Synthetic
 
-        bench = Synthetic["poisson_2d_16"]
-        A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
+    bench = Synthetic["poisson_2d_16"]
+    A = SparseTensor(bench.val, bench.row, bench.col, bench.shape)
 
-        # ---- partition_for_rank shim (restored from pre-PR-31 API) ----
-        D = A.partition_for_rank(rank=rank, world_size=world_size)
+    # ---- partition_for_rank shim (restored from pre-PR-31 API) ----
+    D = A.partition_for_rank(rank=rank, world_size=world_size)
 
-        # ---- Tensor-mirror props ----
-        props = {
-            "shape": tuple(D.shape),
-            "sparse_shape": tuple(D.sparse_shape),
-            "sparse_dim": tuple(D.sparse_dim),
-            "batch_shape": tuple(D.batch_shape),
-            "block_shape": tuple(D.block_shape),
-            "batch_size": D.batch_size,
-            "ndim": D.ndim,
-            "is_batched": D.is_batched,
-            "is_block": D.is_block,
-            "is_cuda": D.is_cuda,
-            "is_square": D.is_square,
-            "local_nnz": D.nnz,
-            "global_nnz": D.global_nnz(),
-            "ref_nnz": A.nnz,
-            "values_shape": tuple(D.values.shape),
-            "row_indices_shape": tuple(D.row_indices.shape),
-            "col_indices_shape": tuple(D.col_indices.shape),
-            "values_dtype": str(D.values.dtype),
-            "dtype": str(D.dtype),
-        }
-        out_queue.put({"rank": rank, **props})
-    finally:
-        dist.destroy_process_group()
+    # ---- Tensor-mirror props ----
+    props = {
+        "shape": tuple(D.shape),
+        "sparse_shape": tuple(D.sparse_shape),
+        "sparse_dim": tuple(D.sparse_dim),
+        "batch_shape": tuple(D.batch_shape),
+        "block_shape": tuple(D.block_shape),
+        "batch_size": D.batch_size,
+        "ndim": D.ndim,
+        "is_batched": D.is_batched,
+        "is_block": D.is_block,
+        "is_cuda": D.is_cuda,
+        "is_square": D.is_square,
+        "local_nnz": D.nnz,
+        "global_nnz": D.global_nnz(),
+        "ref_nnz": A.nnz,
+        "values_shape": tuple(D.values.shape),
+        "row_indices_shape": tuple(D.row_indices.shape),
+        "col_indices_shape": tuple(D.col_indices.shape),
+        "values_dtype": str(D.values.dtype),
+        "dtype": str(D.dtype),
+    }
+    return {"rank": rank, **props}
 
 
 @pytest.mark.skipif(
@@ -77,23 +69,7 @@ def test_dsparse_tensor_mirror_props_2procs():
 
     Plus: ``global_nnz()`` equals single-process ``A.nnz``.
     """
-    world_size = 2
-    port = 29545
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    procs = [ctx.Process(target=_mirror_props_worker,
-                         args=(rank, world_size, port, q))
-             for rank in range(world_size)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=120)
-
-    results = []
-    while not q.empty():
-        results.append(q.get())
-    assert len(results) == world_size, \
-        f"Expected {world_size} results, got {len(results)}"
+    results = run_multiprocess(_mirror_props_worker, world_size=2, timeout=120.0)
 
     for r in results:
         # ---- Topology contracts (DSparseTensor is always 2-D, unbatched) ----

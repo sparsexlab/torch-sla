@@ -114,7 +114,7 @@ The current backend lineup and what each supports:
 ----
 
 The STRUMPACK backend
---------------------
+---------------------
 
 ``backend="strumpack"`` is a **portable multifrontal sparse direct
 solver**. Unlike cuDSS (which is NVIDIA CUDA only), STRUMPACK runs on
@@ -360,7 +360,7 @@ which OS each one builds on today.
 ----
 
 When ``backend="auto"`` picks what
----------------------------------
+----------------------------------
 
 * **NVIDIA CUDA tensors**: try ``cudss`` (best direct solver) ->
   ``pytorch`` (iterative fallback).
@@ -633,18 +633,21 @@ for the iterative ones. The gap is structural, not a bug:
 * **Direct** solvers factor the matrix (``LU`` / ``Cholesky`` / ``LDL``) and
   back-substitute. The result is *exact up to floating-point round-off* --
   for a well-conditioned ``float64`` system the relative residual sits near
-  machine epsilon (``~1e-14``..``1e-16``). There is no convergence knob; you
+  machine epsilon (``~1e-14`` to ``~1e-16``). There is no convergence knob; you
   pay the factorization cost once and get a fully accurate answer.
 * **Iterative** solvers (CG, BiCGStab, GMRES, ...) refine a guess until the
-  residual ``‖Ax − b‖ / ‖b‖`` drops below a *tolerance* you set (``atol`` /
-  ``rtol``, default ``~1e-6``). They stop at the tolerance, so the answer is
-  only as accurate as you ask for. Tighten ``atol`` toward ``1e-12`` and the
-  residual follows -- at the cost of more iterations. The ill-conditioning of
-  ``A`` (its condition number) sets how many iterations each digit costs.
+  residual drops below a *tolerance* you set (``atol`` / ``rtol``, default
+  ``1e-10`` on the PyTorch backend; ``rtol=1e-6`` for distributed
+  :func:`torch_sla.solve`, ``1e-5`` for most SciPy Krylov methods; the
+  benchmark tables above ran with ``1e-6``). They stop at the tolerance, so the
+  answer is only as accurate as you ask for. Tighten ``atol`` / ``rtol`` toward
+  ``1e-12`` and the residual follows -- at the cost of more iterations. The
+  ill-conditioning of ``A`` (its condition number) sets how many iterations each
+  digit costs.
 
-So the iterative ``~1e-6`` is a *default stopping point*, not a precision
-ceiling. The trade-off is what makes the iterative path scale: it never forms
-the dense fill-in that a factorization does.
+So the ``~1e-6`` shown in the benchmark tables is a *configured stopping point*,
+not a precision ceiling. The trade-off is what makes the iterative path scale:
+it never forms the dense fill-in that a factorization does.
 
 .. list-table:: Direct vs iterative cost (``n`` unknowns, ``nnz`` non-zeros, ``m`` iterations)
    :widths: 18 27 27 28
@@ -661,14 +664,14 @@ the dense fill-in that a factorization does.
    * - Iterative (CG / GMRES)
      - :math:`O(m\cdot nnz)`
      - :math:`O(n + nnz)`
-     - Tolerance-limited (``atol``, default ``~1e-6``)
+     - Tolerance-limited (``atol`` / ``rtol``, PyTorch default ``1e-10``)
 
 For a sparse PDE matrix ``nnz = O(n)``, so an iterative sweep costs
 :math:`O(m\,n)` time in :math:`O(n)` memory, while the direct factorization's
 fill-in is what exhausts memory past a few million unknowns (see the
 :doc:`benchmarks`). Pick direct when you need the last digits or have many
 right-hand sides to reuse a factorization on; pick iterative when the matrix
-is large and ``~1e-6`` is enough.
+is large and an iterative tolerance (e.g. ``1e-6`` to ``1e-10``) is enough.
 
 Backend comparison (measured)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -704,7 +707,7 @@ overlay it on the same axes.
 
    **Accuracy.** The relative residual :math:`\|Ax-b\| / \|b\|` for the *same*
    solves. This is the structural gap above made visible: the direct backends
-   sit near machine precision (``~1e-13``..``1e-14``), while the iterative ones
+   sit near machine precision (``~1e-13`` to ``~1e-14``), while the iterative ones
    plateau at their stopping tolerance -- the speed advantage of iterative
    solvers is bought with these digits of accuracy.
 
@@ -937,8 +940,8 @@ and on vector Laplacians with coefficient jumps.
 
 ----
 
-Future backends (roadmap)
--------------------------
+Backend status and roadmap
+--------------------------
 
 The table below tracks AMG and candidate future backends:
 

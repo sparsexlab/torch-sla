@@ -101,8 +101,8 @@ dtype、问题规模以及已安装的可选依赖来选择。
 
 .. note::
 
-   ``cudss`` 和 ``pyamg`` 可从 PyPI 安装,但两个**原生编译**后端 ——
-   ``strumpack``(``torch-strumpack``)和 ``amgx``(``torch-amgx``)—— 是以
+   ``cudss`` 和 ``pyamg`` 可从 PyPI 安装,但两个\ **原生编译**\ 后端 ——
+   ``strumpack``\ (``torch-strumpack``)和 ``amgx``\ (``torch-amgx``)—— 是以
    **GitHub Releases 上的预编译 wheel** 形式发布的(不在 PyPI),而且每个
    wheel 的 ABI 都绑定到特定的 CUDA *和* PyTorch 版本。wheel 选择规则及一个
    具体的 ``pip install --no-deps`` 示例见安装指南中的
@@ -113,7 +113,7 @@ dtype、问题规模以及已安装的可选依赖来选择。
 STRUMPACK 后端
 --------------
 
-``backend="strumpack"`` 是一个**可移植的多波前稀疏直接求解器**。与 cuDSS
+``backend="strumpack"`` 是一个\ **可移植的多波前稀疏直接求解器**。与 cuDSS
 (仅支持 NVIDIA CUDA)不同,STRUMPACK 用同一套 API 就能在 **CPU、CUDA 和
 AMD ROCm** 上运行,支持实数和复数矩阵,并提供多波前 LU 分解。它是完全可微的:
 梯度通过伴随(A\ :sup:`H`)求解流动,因此能像其他后端一样接入 autograd 流程。
@@ -139,8 +139,8 @@ PARDISO 后端
 ------------
 
 ``backend="pardiso"`` 用 Intel oneMKL PARDISO 的超节点 Cholesky 分解,在嵌套剖分
-排序(METIS)之后把 CPU 上的**对称(实数)或 Hermite(复数)正定**矩阵分解为
-``A = L L^H``,再用分解因子求解。它是可选后端,``backend="auto"`` 从不选择它:
+排序(METIS)之后把 CPU 上的\ **对称(实数)或 Hermite(复数)正定**\ 矩阵分解为
+``A = L L^H``,再用分解因子求解。它是可选后端, ``backend="auto"`` 从不选择它:
 
 * **安装**:``pip install torch-sla[pardiso]``\ (或 ``pip install mkl``)。
   torch-sla 通过 ``ctypes`` 调用 MKL 的 ``pardiso_64`` C 接口,无需编译,因此
@@ -161,7 +161,7 @@ PARDISO 后端
   ``ValueError``。
 * **检查**:PARDISO 只读取一个三角(分解的是上三角),因此先逐个元素、以对角元
   为单位检查矩阵在舍入误差范围内是否对称 / Hermite:
-  ``|a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|)``,``sqrt(eps)`` 在双精度
+  ``|a_ij - conj(a_ji)| <= sqrt(eps) sqrt(|a_ii a_jj|)``, ``sqrt(eps)`` 在双精度
   下为 1.5e-8,单精度下为 3.5e-4;否则 ``ValueError`` —— 例如只在行上施加的
   Dirichlet 条件会被发现。用对角矩阵缩放行和列不改变检查结果,因此某些行上的
   大罚参数不会放宽其他行的检查。以这个单位计,有限元矩阵与 Galerkin 乘积
@@ -188,8 +188,8 @@ PARDISO 后端
   非正定。
 * **许可证**:绑定是 torch-sla 自己的代码(Apache-2.0)。torch-sla 不附带 MKL;
   ``pip install mkl`` 安装 Intel 的软件包:``mkl``、``tbb`` 与 ``tcmlib`` 采用
-  Intel Simplified Software License,``intel-openmp`` 与 ``intel-cmplr-lib-ur``
-  采用 Intel End User License Agreement for Developer Tools,``umf`` 采用带 LLVM
+  Intel Simplified Software License, ``intel-openmp`` 与 ``intel-cmplr-lib-ur``
+  采用 Intel End User License Agreement for Developer Tools, ``umf`` 采用带 LLVM
   例外的 Apache-2.0。它们都不对调用该库的代码施加任何条款。
 
 **实测**\ (``benchmarks/solvers/benchmark_pardiso_cholesky.py``;AMD EPYC
@@ -313,7 +313,7 @@ Computing 20(1), 359-392, 1998。
      - ✔
      - ✔
      - ✔
-     - setup 阶段经可选依赖 ``pyamg``(``pip install pyamg``)在 CPU 上
+     - setup 阶段经可选依赖 ``pyamg``\ (``pip install pyamg``)在 CPU 上
        运行;V-cycle 通过 ``torch.sparse`` 分派,因此 cycle 本身会在矩阵
        所在的任意设备上运行。**跨平台 AMG**:macOS 得到 CPU AMG,
        CUDA 机器得到 GPU V-cycle。该 cycle(l1-Jacobi 光滑,最粗层在 setup
@@ -329,12 +329,12 @@ Computing 20(1), 359-392, 1998。
 ----
 
 ``backend="auto"`` 在何时选谁
-----------------------------
+--------------------------------
 
 * **NVIDIA CUDA 张量**:先试 ``cudss``\ (最好的直接求解器)->
   ``pytorch``\ (迭代法兜底)。
 * **AMD ROCm 张量**:cuDSS **仅限 NVIDIA**,在这里永不运行,因此 auto 路径
-  使用 ``pytorch``(迭代法),需要直接求解时则用 ``strumpack``
+  使用 ``pytorch``\ (迭代法),需要直接求解时则用 ``strumpack``
   (ROCm 上可移植的多波前直接求解器)。
 * **CPU 张量,小 / 中规模**:优先 ``scipy`` LU。
 * **CPU 张量,大规模或重复求解**:``pytorch`` CG / BiCGStab 能让内存占用
@@ -557,18 +557,19 @@ SciPy 的稀疏 LU 重新求解,结果移回原设备;SciPy 求解完成后, :cl
 
 * **直接法**\ 求解器对矩阵做分解(``LU`` / ``Cholesky`` / ``LDL``)再回代。结果
   *在浮点舍入意义下是精确的* —— 对一个良态的 ``float64`` 系统,相对残差落在
-  机器 epsilon 附近(``~1e-14``..``1e-16``)。没有收敛旋钮;你一次性付出分解
+  机器 epsilon 附近(``~1e-14`` 到 ``~1e-16``)。没有收敛旋钮;你一次性付出分解
   代价,换来一个完全精确的答案。
 * **迭代法**\ 求解器(CG、BiCGStab、GMRES 等)不断精化一个猜测,直到残差
-  ``‖Ax − b‖ / ‖b‖`` 降到你设定的*容差*以下(``atol`` / ``rtol``,默认
-  ``~1e-6``)。它们在容差处停止,所以答案只精确到你要求的程度。把 ``atol``
-  收紧到 ``1e-12``,残差就跟着下去 —— 代价是更多迭代。``A`` 的病态程度
-  (其条件数)决定了每一位精度要花多少次迭代。
+  降到你设定的\ *容差*\ 以下(``atol`` / ``rtol``,PyTorch 后端默认 ``1e-10``;
+  分布式 :func:`torch_sla.solve` 默认 ``rtol=1e-6``,大多数 SciPy Krylov 方法
+  默认 ``1e-5``;基准测试表以 ``1e-6`` 运行)。它们在容差处停止,所以答案只精确到
+  你要求的程度。把 ``atol`` / ``rtol`` 收紧到 ``1e-12``,残差就跟着下去 —— 代价
+  是更多迭代。``A`` 的病态程度(其条件数)决定了每一位精度要花多少次迭代。
 
-所以迭代法的 ``~1e-6`` 是个*默认停止点*,而不是精度上限。正是这种取舍让迭代
-路径具备可扩展性:它从不形成分解所产生的稠密填充。
+所以基准测试表中的 ``~1e-6`` 是个\ *设定的停止点*,而不是精度上限。正是这种取舍
+让迭代路径具备可扩展性:它从不形成分解所产生的稠密填充。
 
-.. list-table:: 直接法 vs 迭代法的代价(``n`` 个未知数,``nnz`` 个非零元,``m`` 次迭代)
+.. list-table:: 直接法 vs 迭代法的代价(``n`` 个未知数, ``nnz`` 个非零元, ``m`` 次迭代)
    :widths: 18 27 27 28
    :header-rows: 1
 
@@ -583,12 +584,13 @@ SciPy 的稀疏 LU 重新求解,结果移回原设备;SciPy 求解完成后, :cl
    * - 迭代法 (CG / GMRES)
      - :math:`O(m\cdot nnz)`
      - :math:`O(n + nnz)`
-     - 受容差限制(``atol``,默认 ``~1e-6``)
+     - 受容差限制(``atol`` / ``rtol``,PyTorch 默认 ``1e-10``)
 
-对一个稀疏 PDE 矩阵,``nnz = O(n)``,所以一次迭代扫描在 :math:`O(n)` 内存下
+对一个稀疏 PDE 矩阵, ``nnz = O(n)``,所以一次迭代扫描在 :math:`O(n)` 内存下
 花费 :math:`O(m\,n)` 时间,而直接法分解的填充才是超过几百万未知数后耗尽内存
 的元凶(见 :doc:`benchmarks`)。当你需要最后几位精度、或有很多右端项可复用
-同一次分解时,选直接法;当矩阵很大且 ``~1e-6`` 已经够用时,选迭代法。
+同一次分解时,选直接法;当矩阵很大且迭代容差(如 ``1e-6`` 到 ``1e-10``)已经
+够用时,选迭代法。
 
 ----
 
@@ -730,7 +732,7 @@ V-cycle::
 独立的 ``backend="pyamg"`` / ``backend="amgx"`` 求解以及内部工厂函数
 ``pyamg_preconditioner`` / ``amgx_preconditioner`` 则通过
 :data:`~torch_sla.SOLVER_CACHE` (线程安全的 LRU 缓存,默认最多 8 项)复用
-setup。仅当形状、dtype、设备、稀疏模式以及**全部**矩阵数值完全一致时才会命中
+setup。仅当形状、dtype、设备、稀疏模式以及\ **全部**\ 矩阵数值完全一致时才会命中
 复用:每次查找都会把 ``val``、``row`` 和 ``col`` 与缓存内保存的私有独立副本逐
 元素执行 ``torch.equal`` 精确比对(不持有 autograd 计算图;弱引用仅用于决定先
 比对桶中的哪一项,不跳过内容比对),因此常规原地修改、``.data`` 写入或重赋值,
@@ -740,7 +742,7 @@ setup。仅当形状、dtype、设备、稀疏模式以及**全部**矩阵数值
 或查看统计。
 
 PyAMG 的 setup 以 ``seed=0`` 设定 NumPy 的全局随机状态,结束后恢复,因此同一
-矩阵和选项总是得到同一层次,与调用者的随机状态无关;``seed=None`` 则使用调用
+矩阵和选项总是得到同一层次,与调用者的随机状态无关; ``seed=None`` 则使用调用
 者的随机序列。AmgX 在矩阵所在的 GPU 上 setup,每个进程只用一块 GPU:AmgX 2.5
 在同一进程的第二块 GPU 上建立求解器时会因非法内存访问而失败,进程无法从中恢复。
 每块 GPU 请用一个进程。
@@ -749,7 +751,7 @@ PyAMG 的 setup 以 ``seed=0`` 设定 NumPy 的全局随机状态,结束后恢�
 ~~~~~~~~~~~~
 
 对于每个节点有多个未知量、按节点编号的方程组(线弹性、向量 Laplace 方程),
-``block_size`` 让光滑聚集以整个节点为单位聚集,``near_null_space`` 给出粗层
+``block_size`` 让光滑聚集以整个节点为单位聚集, ``near_null_space`` 给出粗层
 必须表示的向量(Vaněk、Mandel 和 Brezina,Computing 56, 1996)。对线弹性,
 这是六个刚体模态,标量 AMG 捕捉不到它们::
 
@@ -783,8 +785,8 @@ Laplace 方程上比较方程组 AMG 与标量 AMG、逐分量 AMG。
 
 ----
 
-未来后端(路线图)
-------------------
+后端状态与路线图
+----------------
 
 下表记录 AMG 与候选的未来后端:
 
