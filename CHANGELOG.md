@@ -7,6 +7,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **PyTorch backend CSR setup and CG preconditioner evaluation.**
+  `CachedSparseMatrix` now builds its CSR matrix directly via chunked
+  bounds/sortedness verification and `torch.searchsorted` when the input COO
+  pattern is already sorted row-major with unique entries, avoiding the
+  per-solve `torch.stack` + `sparse_coo_tensor` + `coalesce` copy (~64 B/nnz
+  peak, ~24 B/nnz retained) while keeping outputs bitwise identical; on the
+  unsorted/duplicate fallback path it clones `col_indices` so the `[2, nnz]`
+  coalesced COO index buffer is released immediately. `pcg_solve_optimized`
+  now checks convergence before applying the preconditioner so a `k`-iteration
+  CG solve calls the preconditioner `k` times instead of `k + 1` (and `0`
+  times when the initial residual already meets the tolerance), preserving the
+  single host sync per iteration and bitwise identical solutions, residual
+  histories, and breakdown reports.
 - Restructured the performance tips guide (EN and zh) into lookup tables
   (backend selection, preconditioners, troubleshooting) with the v0.5.0
   iterative stopping criterion, while keeping the `factorize`, `CUDSS_CACHE`,

@@ -260,3 +260,257 @@ class TestCachedSparseMatrixFastPath:
         _assert_csr_bitwise_equal(got_u, ref, x)
         col_ind = got_u.col_indices()
         assert col_ind.untyped_storage().nbytes() == col_ind.numel() * col_ind.element_size()
+
+
+class TestPCGNoWastedPreconditionerCall:
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+    @pytest.mark.parametrize("definite", [False, True])
+    def test_converged_calls_preconditioner_k_times_for_k_iters(self, dtype, definite):
+        val, row, col, shape = _spd_tridiag(16, dtype)
+        cm = CachedSparseMatrix(val, row, col, shape)
+        b = torch.linspace(1.0, 2.0, 16, dtype=torch.float64).to(dtype)
+        if dtype.is_complex:
+            b = b + 0.5j * torch.linspace(0.5, 1.5, 16, dtype=torch.float64).to(dtype)
+        diag = cm.diagonal
+        calls = 0
+
+        def precond(r):
+            nonlocal calls
+            calls += 1
+            return r / diag
+
+        report = {}
+        rtol = 1e-5 if dtype in (torch.float32, torch.complex64) else 1e-10
+        res = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=rtol, maxiter=200, preconditioner=precond,
+            definite=definite, report=report, warn=False,
+        )
+        assert res.converged
+        assert res.num_iters > 1
+        assert calls == res.num_iters
+        assert len(report["residual_norms"]) == res.num_iters + 1
+        assert report["breakdown"] is None
+
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+    def test_zero_calls_when_already_converged_zero_rhs_or_maxiter_zero(self, dtype):
+        val, row, col, shape = _spd_tridiag(10, dtype)
+        cm = CachedSparseMatrix(val, row, col, shape)
+        b = torch.linspace(1.0, 2.0, 10, dtype=torch.float64).to(dtype)
+        x_exact = torch.linalg.solve(SparseTensor(val, row, col, shape).to_dense(), b)
+        calls = 0
+
+        def precond(r):
+            nonlocal calls
+            calls += 1
+            return r * 0.25
+
+        # 1. Zero RHS
+        r0 = {}
+        res0 = pb.pcg_solve_optimized(
+            cm, torch.zeros_like(b), atol=0.0, rtol=1e-8, maxiter=50,
+            preconditioner=precond, definite=True, report=r0, warn=False,
+        )
+        assert res0.converged and res0.num_iters == 0 and calls == 0
+        assert r0["residual_norms"] == [0.0]
+
+        # 2. Already-converged initial guess x0
+        rx = {}
+        resx = pb.pcg_solve_optimized(
+            cm, b, x0=x_exact, atol=0.0, rtol=1e-8, maxiter=50,
+            preconditioner=precond, definite=True, report=rx, warn=False,
+        )
+        assert resx.converged and resx.num_iters == 0 and calls == 0
+        assert torch.equal(resx.x, x_exact)
+        assert len(rx["residual_norms"]) == 1
+
+        # 3. maxiter=0
+        rm = {}
+        resm = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-8, maxiter=0,
+            preconditioner=precond, definite=True, report=rm, warn=False,
+        )
+        assert not resm.converged and resm.num_iters == 0 and calls == 0
+        assert len(rm["residual_norms"]) == 1
+
+        # 4. Non-finite initial residual
+        b_nan = b.clone()
+        b_nan[0] = float("nan")
+        rn = {}
+        resn = pb.pcg_solve_optimized(
+            cm, b_nan, atol=0.0, rtol=1e-8, maxiter=10,
+            preconditioner=precond, definite=True, report=rn, warn=False,
+        )
+        assert not resn.converged and resn.num_iters == 0 and calls == 0
+        assert rn["breakdown"] == "the residual is not finite"
+
+    def test_maxiter_hit_calls_preconditioner_maxiter_times(self):
+        val, row, col, shape = _spd_tridiag(24, torch.float64)
+        cm = CachedSparseMatrix(val, row, col, shape)
+        b = torch.linspace(1.0, 3.0, 24, dtype=torch.float64)
+        calls = 0
+
+        def precond(r):
+            nonlocal calls
+            calls += 1
+            return r * 0.25
+
+        report = {}
+        res = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-14, maxiter=3, preconditioner=precond,
+            definite=True, report=report, warn=False,
+        )
+        assert not res.converged
+        assert res.num_iters == 3
+        assert calls == 3
+        assert len(report["residual_norms"]) == 4
+
+    def test_public_solve_callable_preconditioner_single_and_multi_rhs(self):
+        val, row, col, shape = _spd_tridiag(12, torch.float64)
+        A = SparseTensor(val, row, col, shape)
+        b = torch.linspace(1.0, 2.0, 12, dtype=torch.float64)
+        calls = 0
+
+        def precond(r):
+            nonlocal calls
+            calls += 1
+            return r * 0.25
+
+        x, info = solve(
+            A, b, backend="pytorch", method="cg", preconditioner=precond,
+            rtol=1e-10, atol=0.0, return_info=True,
+        )
+        assert info.converged
+        assert calls == info.iter_count
+
+        # Multi-RHS with callable preconditioner (column loop in pytorch_solve)
+        calls = 0
+        B = torch.stack([b, 2.0 * b, torch.zeros_like(b)], dim=1)
+        X = solve(
+            A, B, backend="pytorch", method="cg", preconditioner=precond,
+            rtol=1e-10, atol=0.0,
+        )
+        assert torch.allclose(X[:, 0], x, rtol=1e-12, atol=1e-12)
+        assert torch.allclose(X[:, 1], 2.0 * x, rtol=1e-12, atol=1e-12)
+        assert torch.equal(X[:, 2], torch.zeros_like(b))
+        # 2 identical-converging non-zero columns + 0 calls for zero column
+        assert calls == 2 * info.iter_count
+
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+    def test_breakdowns_rz_and_pap(self, dtype):
+        val, row, col, shape = _spd_tridiag(8, dtype)
+        cm = CachedSparseMatrix(val, row, col, shape)
+        b = torch.linspace(1.0, 2.0, 8, dtype=torch.float64).to(dtype)
+
+        # 1. r^H z < 0 at initial residual (definite=True)
+        calls = 0
+
+        def neg_precond(r):
+            nonlocal calls
+            calls += 1
+            return -r
+
+        rep1 = {}
+        res1 = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-8, maxiter=20, preconditioner=neg_precond,
+            definite=True, report=rep1, warn=False,
+        )
+        assert not res1.converged and res1.num_iters == 0 and calls == 1
+        assert torch.equal(res1.x, torch.zeros_like(b))
+        assert "r^H z" in rep1["breakdown"] and "initial residual" in rep1["breakdown"]
+        assert len(rep1["residual_norms"]) == 1
+
+        # 2. r^H z < 0 after iteration 1 (definite=True)
+        calls = 0
+
+        def flip_precond(r):
+            nonlocal calls
+            calls += 1
+            return r * 0.25 if calls == 1 else -r
+
+        rep2 = {}
+        res2 = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-8, maxiter=20, preconditioner=flip_precond,
+            definite=True, report=rep2, warn=False,
+        )
+        assert not res2.converged and res2.num_iters == 1 and calls == 2
+        assert "r^H z" in rep2["breakdown"] and "after iteration 1" in rep2["breakdown"]
+        assert len(rep2["residual_norms"]) == 2
+
+        # 3. r^H z == 0 (definite=False)
+        rep3 = {}
+        res3 = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-8, maxiter=20,
+            preconditioner=lambda r: torch.zeros_like(r),
+            definite=False, report=rep3, warn=False,
+        )
+        assert not res3.converged and res3.num_iters == 0
+        assert "r^H z" in rep3["breakdown"]
+
+        # 4. p^H A p <= 0 (negative definite matrix, definite=True)
+        cm_neg = CachedSparseMatrix(-val, row, col, shape)
+        calls = 0
+
+        def id_precond(r):
+            nonlocal calls
+            calls += 1
+            return r
+
+        rep4 = {}
+        res4 = pb.pcg_solve_optimized(
+            cm_neg, b, atol=0.0, rtol=1e-8, maxiter=20, preconditioner=id_precond,
+            definite=True, report=rep4, warn=False,
+        )
+        assert not res4.converged and res4.num_iters == 0 and calls == 1
+        assert torch.equal(res4.x, torch.zeros_like(b))
+        assert "p^H A p" in rep4["breakdown"]
+
+    @pytest.mark.parametrize("definite", [False, True])
+    def test_single_host_sync_per_iteration(self, definite, monkeypatch):
+        """Verify exactly k + 2 host scalar transfers for a k-iteration solve
+        (1 for ||b||, 1 for ||r_0||^2, and 1 per iteration for ||r_i||^2)."""
+        val, row, col, shape = _spd_tridiag(16, torch.float64)
+        cm = CachedSparseMatrix(val, row, col, shape)
+        b = torch.linspace(1.0, 2.0, 16, dtype=torch.float64)
+        syncs = 0
+        orig_item = torch.Tensor.item
+        orig_tolist = torch.Tensor.tolist
+
+        def count_item(self):
+            nonlocal syncs
+            syncs += 1
+            return orig_item(self)
+
+        def count_tolist(self):
+            nonlocal syncs
+            syncs += 1
+            return orig_tolist(self)
+
+        monkeypatch.setattr(torch.Tensor, "item", count_item)
+        monkeypatch.setattr(torch.Tensor, "tolist", count_tolist)
+        res = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-10, maxiter=200,
+            preconditioner=lambda r: r * 0.25, definite=definite, warn=False,
+        )
+        assert res.converged
+        assert syncs == res.num_iters + 2
+
+    @pytest.mark.cuda
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_cuda_preconditioner_call_count(self):
+        val, row, col, shape = _spd_tridiag(32, torch.float64, device="cuda")
+        A = SparseTensor(val, row, col, shape)
+        b = torch.linspace(1.0, 2.0, 32, dtype=torch.float64, device="cuda")
+        calls = 0
+
+        def precond(r):
+            nonlocal calls
+            calls += 1
+            return r * 0.25
+
+        _, info = solve(
+            A, b, backend="pytorch", method="cg", preconditioner=precond,
+            rtol=1e-10, atol=0.0, return_info=True,
+        )
+        assert info.converged
+        assert calls == info.iter_count
+
