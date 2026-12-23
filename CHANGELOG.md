@@ -54,6 +54,35 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Behaviour change — `SparseTensor.logdet(method="cholesky")`, and
+  `method="auto"` when it selects Cholesky, now return a real scalar for
+  complex Hermitian positive definite inputs** (`float32` for `complex64`,
+  `float64` for `complex128`, matching `method="lu"`, `method="hutchinson"`,
+  and `torch.linalg.slogdet`). Previously `method="cholesky"` (and
+  `method="auto"` on complex HPD matrices with `n < 256` when `scikit-sparse`
+  is installed) returned a complex tensor (`complex64` / `complex128`). Direct
+  `logdet` (`method="lu"` and `method="cholesky"`) remains detached (no
+  autograd gradient), which is now stated explicitly in docstrings and
+  documentation (EN and zh).
+- **Behaviour change — STRUMPACK backend now refuses complex inputs with
+  `TypeError` and avoids double factorization in batched backward.** The
+  `torch-strumpack` extension instantiates real `double` precision only
+  (`StrumpackSparseSolver<double, int>`) and casts inputs to `float64` (silently
+  discarding imaginary parts). `torch-sla` now raises `TypeError` for complex
+  matrix values or right-hand sides on `backend="strumpack"` / `method="strumpack"`
+  and direct `strumpack_backend` helpers, and updates docstrings and EN/zh
+  documentation. In `BatchSparseLinearSolveSameLayout.backward`, the STRUMPACK
+  path now transposes in COO `(col, row)`, factors `A^T` once, and calls `solve`
+  (matching `SparseLinearSolveStrumpack.backward` instead of factoring `A` and
+  lazily re-factoring `A^T` inside `solve_transpose`).
+- **`spsolve_batch_same_layout` and `ParallelBatchSolver.solve` now accept and
+  forward `rtol` to PyTorch iterative solvers (including batched CG, across
+  forward, backward, and higher-order derivatives).** The default remains
+  `rtol=1e-6` (with `atol=1e-10`), so callers who pass no new arguments receive
+  bitwise identical results (forward, first, and higher derivatives); callers
+  who need a tighter stop can now pass `rtol=1e-10` (matching single-solve
+  `spsolve`) or `rtol=0.0` (to stop on `atol` alone), as documented in
+  docstrings and EN/zh performance tips.
 - **Complex forward results, output dtypes, and Wirtinger first derivatives across
   `torch_sla`** (behaviour change on complex inputs — existing complex calls that
   previously returned wrong forward values, wrong imaginary signs in gradients,

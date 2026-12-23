@@ -1417,8 +1417,10 @@ def logdet(self, **kwargs) -> torch.Tensor:
 
     Backward
     --------
-    Adjoint :math:`\partial \log\lvert\det A\rvert/\partial A = A^{-\top}`;
-    :math:`O(1)` extra graph nodes.
+    With ``method='hutchinson'``, gradients flow via the stochastic adjoint
+    :math:`\partial \log\lvert\det A\rvert/\partial A = A^{-\top}` (:math:`O(1)`
+    extra graph nodes). Direct methods (``method='lu'`` and
+    ``method='cholesky'``) return a detached scalar (no autograd gradient).
 
     Examples
     --------

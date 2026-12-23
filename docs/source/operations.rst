@@ -657,7 +657,8 @@ logdet
 ``A.logdet() -> torch.Tensor``
 
 Log-determinant -- numerically stable where ``det`` would overflow/underflow.
-Differentiable.
+Differentiable with ``method="hutchinson"``; direct methods (``method="lu"``
+and ``method="cholesky"``) return a detached scalar (no gradient).
 
 **Example**
 

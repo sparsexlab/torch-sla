@@ -608,18 +608,20 @@ class SparseLinearSolveStrumpack(Function):
     """STRUMPACK sparse direct solver (CPU / CUDA / ROCm) with gradient support.
 
     Forward factors the (coalesced) matrix once via torch-strumpack's
-    multifrontal LU and solves. Backward reuses the cached factorization for
-    the transpose solve ``A^T grad_b = grad_u`` and assembles the adjoint
-    ``grad_val[k] = -grad_b[row[k]] * u[col[k]]`` on the original COO pattern.
+    multifrontal LU and solves. Backward factors ``A^T`` once directly from
+    swapped COO indices ``(col, row)`` and solves ``A^T grad_b = grad_u``,
+    then assembles ``grad_val[k] = -grad_b[row[k]] * u[col[k]]``.
 
-    Real float64 and complex128 (STRUMPACK builds both ``double`` and
-    ``complex<double>``); this is torch-sla's portable direct path on AMD ROCm
-    where cuDSS (NVIDIA-only) is unavailable.
+    Real precision only (``torch-strumpack`` only instantiates real
+    ``double``); complex inputs raise ``TypeError``. This is torch-sla's
+    portable direct path on AMD ROCm where cuDSS (NVIDIA-only) is unavailable.
     """
 
     @staticmethod
     def forward(ctx, val, row, col, shape, b):
         from .backends import strumpack_backend as _sp
+        _sp._check_real(val, "val")
+        _sp._check_real(b, "b")
         crow, ccol, cvals = _sp._coo_to_csr(val, row, col, shape)
         fac = _sp.factor(crow, ccol, cvals, shape[0])
         u = _sp.solve(fac, b)
@@ -633,18 +635,17 @@ class SparseLinearSolveStrumpack(Function):
         from .backends import strumpack_backend as _sp
         val, row, col, u = ctx.saved_tensors
         n = ctx.shape[0]
-        # Adjoint: solve A^H grad_b = grad_u, then grad_val = -grad_b[i] conj(u[j]).
-        # A^H = conj(A)^T -> COO (col, row, conj(val)). ``.conj()`` is a no-op on
-        # real (recovers the A^T / -grad_b[row]*u[col] real adjoint), correct for
-        # complex. STRUMPACK re-factors A^H (a different matrix when complex).
+        # Adjoint for real A: solve A^T grad_b = grad_u, then
+        # grad_val = -grad_b[i] * u[j]. Build A^T directly in COO by swapping
+        # (col, row) and factor once.
         with torch.no_grad():
-            crow, ccol, cvals = _sp._coo_to_csr(torch.conj_physical(val), col, row, (n, n))
-            fac_h = _sp.factor(crow, ccol, cvals, n)
-            grad_b = _adjoint_solve(lambda rhs: _sp.solve(fac_h, rhs), grad_u)
+            crow, ccol, cvals = _sp._coo_to_csr(val, col, row, (n, n))
+            fac_t = _sp.factor(crow, ccol, cvals, n)
+            grad_b = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), grad_u)
             if ctx.b_dim == 1:
-                grad_val = -(grad_b[row] * torch.conj_physical(u[col]))
+                grad_val = -(grad_b[row] * u[col])
             else:  # multiple RHS: sum over the rhs columns
-                grad_val = -(grad_b[row, :] * torch.conj_physical(u[col, :])).sum(dim=1)
+                grad_val = -(grad_b[row, :] * u[col, :]).sum(dim=1)
         what = "A solve with backend='strumpack'"
         grad_val = _first_derivative_only(what, grad_val, val, grad_u, u)
         grad_b = _first_derivative_only(what, grad_b, val, grad_u)
@@ -1144,6 +1145,9 @@ def spsolve(
     # STRUMPACK backend (sparse direct; CPU / CUDA / ROCm via torch-strumpack)
     # ========================================================================
     elif backend == "strumpack":
+        from .backends import strumpack_backend as _sp
+        _sp._check_real(val, "val")
+        _sp._check_real(b, "b")
         if not is_strumpack_available():
             raise RuntimeError(
                 "STRUMPACK backend is not available. Install with: "

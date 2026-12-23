@@ -453,7 +453,14 @@ def _det_cholesky(self, opts: dict) -> torch.Tensor:
 # ====================================================================== #
 def logdet(self, **explicit) -> torch.Tensor:
     """Return ``log|det(A)|`` (sign is positive for SPD A, raw value
-    otherwise). Defaults to Hutchinson when matrix is SPD + large."""
+    otherwise). Defaults to Hutchinson when matrix is SPD + large.
+
+    Notes
+    -----
+    - ``method='hutchinson'`` is differentiable via :class:`HutchLogDetAdjoint`.
+    - Direct methods ``method='lu'`` and ``method='cholesky'`` return a
+      detached real scalar tensor (no autograd gradient).
+    """
     opts = _resolve(**explicit)
     M, N = self.sparse_shape
     if M != N:
@@ -508,7 +515,8 @@ def logdet(self, **explicit) -> torch.Tensor:
             col = self.col_indices.cpu() if self.is_cuda else self.col_indices
             A = torch_coo_to_scipy_csr(val, row, col, tuple(self.sparse_shape)).tocsc()
             log_det = float(cholmod_cholesky(A).logdet())
-            return torch.tensor(log_det, dtype=self.values.dtype, device=self.device)
+            real_dtype = self.values.real.dtype if self.values.is_complex() else self.values.dtype
+            return torch.tensor(log_det, dtype=real_dtype, device=self.device)
         # fall through to LU
     # method == "lu" (or fallthrough)
     d = _det_lu(self, opts)
