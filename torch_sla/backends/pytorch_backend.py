@@ -151,12 +151,137 @@ def compute_rcm_ordering(row: Tensor, col: Tensor, n: int) -> Tensor:
     return torch.tensor(result, dtype=torch.long, device=device)
 
 
+_CSR_CHECK_CHUNK = 1 << 20  # 1M entries (~4-8 MiB scratch per chunk)
+_CSR_PREFIX_CHUNK = 1024    # tiny fast-fail prefix for unsorted / transposed inputs
+
+
+def _is_sorted_unique_coo(row: Tensor, col: Tensor, m: int, n: int) -> bool:
+    """Exact, chunked check that ``(row, col)`` is in bounds and strictly sorted
+    row-major (no duplicate ``(row, col)`` pairs).
+
+    Uses a small prefix prefilter so unsorted or transposed patterns reject in
+    ``O(_CSR_PREFIX_CHUNK)`` without touching a full chunk, and ``O(_CSR_CHECK_CHUNK)``
+    temporary memory regardless of ``nnz`` on sorted inputs.
+    """
+    nnz = row.numel()
+    if nnz == 0:
+        return True
+    if m <= 0 or n <= 0:
+        return False
+    if nnz > _CSR_PREFIX_CHUNK:
+        rp = row[:_CSR_PREFIX_CHUNK]
+        cp = col[:_CSR_PREFIX_CHUNK]
+        if not bool(((rp[1:] > rp[:-1]) | ((rp[1:] == rp[:-1]) & (cp[1:] > cp[:-1]))).all()):
+            return False
+    for s in range(0, nnz, _CSR_CHECK_CHUNK):
+        # Overlap adjacent chunks by 1 entry so boundary pairs
+        # (s + _CSR_CHECK_CHUNK - 1, s + _CSR_CHECK_CHUNK) are verified too.
+        e = min(s + _CSR_CHECK_CHUNK + 1, nnz)
+        r = row[s:e]
+        c = col[s:e]
+        # Because ``r`` is checked non-decreasing below, ``0 <= r[0]`` and
+        # ``r[-1] < m`` imply ``0 <= r[k] < m`` for every ``k`` in the chunk.
+        ok = (r[0] >= 0) & (r[-1] < m) & (c.amin() >= 0) & (c.amax() < n)
+        if e - s > 1:
+            r0, r1 = r[:-1], r[1:]
+            c0, c1 = c[:-1], c[1:]
+            ok = ok & ((r1 > r0) | ((r1 == r0) & (c1 > c0))).all()
+        if not bool(ok):
+            return False
+    return True
+
+
+def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -> Tensor:
+    """Build a ``torch.sparse_csr_tensor`` from COO ``(val, row, col, shape)``.
+
+    Direct path: when ``(row, col)`` is already in bounds and strictly sorted
+    row-major (no duplicates), constructs the CSR tensor directly from
+    ``searchsorted`` row offsets and contiguous int64 ``col`` / ``val`` without
+    ``torch.stack`` or ``coo.coalesce()``. Shares contiguous ``col`` (int64) and
+    ``val`` storage with the caller.
+
+    Fallback path (unsorted, duplicate, out-of-bounds, grad-tracked, or
+    non-standard inputs): delegates directly to
+    ``torch.sparse_coo_tensor(...).to_sparse_csr()`` so duplicate summation,
+    autograd graph nodes, and error behaviour match PyTorch exactly with no
+    extra copy.
+    """
+    grad_tracked = torch.is_grad_enabled() and val.requires_grad
+    if len(shape) == 2:
+        m, n = int(shape[0]), int(shape[1])
+        can_direct = (
+            m >= 0
+            and n >= 0
+            and row.dim() == 1
+            and col.dim() == 1
+            and val.dim() == 1
+            and row.numel() == col.numel() == val.numel()
+            and row.device == val.device
+            and col.device == val.device
+            and row.dtype in (torch.int32, torch.int64)
+            and col.dtype in (torch.int32, torch.int64)
+            # Preserve PyTorch's exact autograd graph / complex error when
+            # called directly under grad mode with a tracked val tensor.
+            # Public solve() runs forward/backward inside no_grad() and still
+            # takes the direct fast path.
+            and not grad_tracked
+            and _is_sorted_unique_coo(row, col, m, n)
+        )
+        if can_direct:
+            device = val.device
+            nnz = val.numel()
+            if nnz == 0:
+                crow = torch.zeros(m + 1, dtype=torch.int64, device=device)
+                col_csr = torch.empty(0, dtype=torch.int64, device=device)
+                val_csr = val if val.is_contiguous() else val.contiguous()
+            else:
+                idx_dtype = (
+                    torch.int64
+                    if (row.dtype == torch.int64 or m >= (1 << 31) - 1)
+                    else row.dtype
+                )
+                boundaries = torch.arange(m + 1, dtype=idx_dtype, device=device)
+                if row.is_contiguous() and row.dtype == idx_dtype:
+                    crow = torch.searchsorted(row, boundaries)
+                else:
+                    # Chunked searchsorted over disjoint sorted slices sums to exact
+                    # global row offsets with O(chunk) scratch and no strided warnings.
+                    crow = torch.zeros(m + 1, dtype=torch.int64, device=device)
+                    for s in range(0, nnz, _CSR_CHECK_CHUNK):
+                        r_c = row[s : min(s + _CSR_CHECK_CHUNK, nnz)].to(dtype=idx_dtype).contiguous()
+                        crow.add_(torch.searchsorted(r_c, boundaries))
+                col_csr = (
+                    col
+                    if (col.dtype == torch.int64 and col.is_contiguous())
+                    else col.to(dtype=torch.int64).contiguous()
+                )
+                val_csr = val if val.is_contiguous() else val.contiguous()
+            # Invariants established before check_invariants=False:
+            # 1. 2-D non-negative shape (m, n); crow, col_csr, val_csr are 1-D,
+            #    contiguous, on val.device, with crow/col_csr int64.
+            # 2. crow.numel() == m + 1 and col_csr.numel() == val_csr.numel() == nnz.
+            # 3. 0 <= row < m non-decreasing => crow[0] == 0, crow[m] == nnz, and
+            #    0 <= crow[i] <= crow[i + 1] <= nnz.
+            # 4. 0 <= col < n and strict row-major order => col_csr in [0, n) and
+            #    strictly increasing within every row slice [crow[i]:crow[i + 1]].
+            return torch.sparse_csr_tensor(
+                crow, col_csr, val_csr, size=(m, n), check_invariants=False
+            )
+
+    indices = torch.stack([row, col], dim=0)
+    coo = torch.sparse_coo_tensor(indices, val, shape, device=val.device, dtype=val.dtype)
+    return coo.to_sparse_csr()
+
+
 class CachedSparseMatrix:
     """
     Cached sparse matrix for efficient repeated matvec operations.
     Avoids repeated COO -> CSR conversion.
-    
-    Supports optional RCM reordering for better cache locality.
+
+    Supports optional RCM reordering for better cache locality. Internal
+    helper: shares ``val`` and (on sorted unique int64 inputs) ``col`` storage
+    with the caller and assumes neither is mutated in place while the instance
+    is alive.
     """
     def __init__(self, val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int],
                  use_rcm: bool = False):
@@ -184,9 +309,7 @@ class CachedSparseMatrix:
             self._inv_perm = None
         
         # Build CSR matrix once
-        indices = torch.stack([row, col], dim=0)
-        coo = torch.sparse_coo_tensor(indices, val, shape, device=val.device, dtype=val.dtype)
-        self._csr = coo.to_sparse_csr()
+        self._csr = _coo_to_csr(val, row, col, shape)
         
         # Store reordered indices for preconditioners
         self._row_ordered = row
@@ -1428,25 +1551,27 @@ def pcg_solve_optimized(
     - **Pre-allocated buffers + in-place updates** (``addcmul_``, ``mul_``,
       ``.copy_``) so the only n-sized allocation per iter is the ``A @ p``
       result (PyTorch sparse mv exposes no ``out=``). The preconditioned
-      residual ``z`` is reused via ``z.copy_(preconditioner(r))``.
+      residual ``z`` is reused via ``z.copy_(preconditioner(r))`` and is only
+      evaluated when another iteration is needed (``k`` calls for ``k``
+      iterations, ``0`` when the initial residual already meets the tolerance).
     - Sync-free ``alpha`` / ``beta`` as 0-d GPU tensors fed to
-      ``addcmul_``/``mul_`` (avoids the ``.item()`` -> Python scalar host
-      sync per iter); one transfer to the host per iteration, of
-      ``||r||^2``, at its start.
+      ``addcmul_``/``mul_`` (avoids extra ``.item()`` host syncs per iter);
+      one transfer to the host per iteration, of ``||r||^2`` (bundled with
+      ``alpha`` and ``beta`` when ``definite=True``).
 
     Breakdown: the iteration stops, with the last iterate, when the residual
     is not finite or when ``r^H z`` or ``p^H A p`` is zero or not finite. The
-    update of ``x`` by a step is made at the start of the next iteration,
-    once its ``||r||^2`` is on the host: a step with such a ``r^H z`` or
-    ``p^H A p`` makes ``r`` NaN or infinite, or (``alpha = 0``) leaves it as
-    it was, so that ``||r||^2`` is not finite or repeats; only then are the
-    scalars of the step read, to find which one it was, and the step is not
-    applied to ``x``. With ``definite=True`` -- the contract of a
-    preconditioner given as a callable: ``A`` and the map Hermitian positive
-    definite -- the iteration also stops when the real part of either is
-    ``<= 0``, which leaves ``r`` finite: then ``alpha`` and ``beta`` are
-    written into a buffer that goes to the host with ``||r||^2``. A
-    breakdown warns (``warn``) and is reported as not converged.
+    update of ``x`` by a step is made only after its ``||r||^2`` is on the
+    host: a step with such a ``r^H z`` or ``p^H A p`` makes ``r`` NaN or
+    infinite, or (``alpha = 0``) leaves it as it was, so that ``||r||^2`` is
+    not finite or repeats; only then are the scalars of the step read, to find
+    which one it was, and the step is not applied to ``x``. With
+    ``definite=True`` -- the contract of a preconditioner given as a callable:
+    ``A`` and the map Hermitian positive definite -- the iteration also stops
+    when the real part of either is ``<= 0``, which leaves ``r`` finite: then
+    ``alpha`` and ``beta`` are written into a buffer that goes to the host
+    with ``||r||^2``. A breakdown warns (``warn``) and is reported as not
+    converged.
 
     ``report``, a dict or ``None``, receives ``iter_count`` (steps taken),
     ``converged``, ``residual`` (the final ``||r||_2``), ``breakdown`` (why
@@ -1499,30 +1624,39 @@ def pcg_solve_optimized(
     complex_ = r.is_complex()
     real = (lambda t: t.real) if complex_ else (lambda t: t)
 
+    if maxiter <= 0:
+        residual = torch.norm(r).item()
+        norms.append(residual)
+        if residual < tol_sq ** 0.5 or residual == 0.0:
+            return finish(x, maxiter, residual, True)
+        if not math.isfinite(residual):
+            return finish(x, maxiter, residual, False, "the residual is not finite")
+        if warn:
+            warnings.warn(f"PCG did not converge in {maxiter} iterations (residual={residual:.2e})")
+        return finish(x, maxiter, residual, False)
+
+    # Check r_0 BEFORE calling preconditioner(r): avoids a wasted preconditioner
+    # call when x0 already meets the tolerance or r_0 is not finite.
+    residual_sq = real(torch.vdot(r, r)).item()
+    residual = math.sqrt(residual_sq)                   # nan / inf stay so
+    norms.append(residual)
+    if not math.isfinite(residual_sq):
+        return finish(x, 0, residual, False, "the residual is not finite")
+    if residual_sq < tol_sq or residual_sq == 0.0:
+        return finish(x, 0, residual, True)
+
     # Pre-allocate the preconditioned-residual buffer z (reused every iter).
     z = torch.empty_like(r)
-    z_out = preconditioner(r)
-    if z_out.is_complex() and not complex_:
-        raise TypeError(
-            f"preconditioner returned a complex tensor (dtype={z_out.dtype}) "
-            f"for a real residual (dtype={dtype}): the imaginary part would be dropped."
-        )
-    z.copy_(z_out)
-    p = z.clone()
-    rz_old = torch.vdot(r, z)
-
-    # alpha and beta of the last step (0-d tensors, stay on the GPU), the r^H z
-    # and p^H A p it was made with; ``stepped``: its update of x is pending.
-    alpha = beta = pAp = rz_step = None
-    stepped = False
+    p = None
+    rz_old = None
     if definite:
-        # [||r||^2, alpha, beta], written by the kernels that compute them
+        # [||r||^2, alpha, beta], transferred to the host in a single sync
+        # (beta holds r_0^H z_0 on iteration 0 and rz_new / rz_old thereafter).
         buf = torch.empty(3, dtype=dtype, device=device)
         squared, alpha, beta = buf[0], buf[1], buf[2]
-        beta.copy_(rz_old)          # checked in the first iteration: r^H z of r_0
-    previous_sq = None              # ||r||^2 of the iteration before
+    previous_sq = residual_sq           # ||r||^2 of the iteration before
 
-    def pap_breakdown(i):
+    def pap_breakdown(i, pAp):
         # p^H A p of the step of iteration i (1-based): not made, x and ||r||
         # are those before it
         pap = real(pAp).item()
@@ -1530,64 +1664,34 @@ def pcg_solve_optimized(
                       f"p^H A p = {pap:.3e} in iteration {i}: A is not positive definite "
                       "(or the iteration reached the round-off of A)")
 
-    def rz_breakdown(i, rz, residual):
+    def rz_breakdown(i, rz, res):
         where = "of the initial residual" if i == 0 else f"after iteration {i}"
-        return finish(x, i, residual, False,
+        return finish(x, i, res, False,
                       f"r^H z = {rz:.3e} {where}: the preconditioner is not positive definite")
 
-    def residual_and_step(i):
-        """||r_i||^2 on the host, and the update of x by the step before (if
-        any) -- or, if that step broke down, the finish of the iteration.
-        Returns ``(||r_i||^2, check, None)`` or ``(None, None, result)``;
-        ``check`` is beta of the step before (``r^H z`` of ``r_0`` if none),
-        with ``definite`` only."""
-        nonlocal previous_sq
-        check = None
-        if definite:
-            torch.vdot(r, r, out=squared)
-            values = buf.tolist()
-            if complex_:
-                values = [v.real for v in values]
-            residual_sq, a, check = values
-            if stepped and bad(a):
-                return None, None, pap_breakdown(i)
-        else:
-            residual_sq = real(torch.vdot(r, r)).item()
-            if stepped and (not math.isfinite(residual_sq) or residual_sq == previous_sq):
-                # a step made with a bad r^H z or p^H A p leaves r NaN, infinite
-                # or (alpha = 0) as it was: which one, if any
-                rz, a = torch.stack([real(rz_step), real(alpha)]).tolist()
-                if bad(rz):
-                    return None, None, rz_breakdown(i - 1, rz, norms[-1])
-                if bad(a):
-                    return None, None, pap_breakdown(i)
-            previous_sq = residual_sq
-        if stepped:
-            # In-place update with NO host sync: x += alpha * p (alpha is 0-d,
-            # broadcasts over p) -- the step of the iteration before.
-            x.addcmul_(alpha, p)
-        return residual_sq, check, None
-
     for i in range(maxiter):
-        # Convergence is checked at the START of every iteration (PR #6 on
-        # dev): CG converges in at most n steps, so small / well-conditioned
-        # systems reach r -> 0 before a periodic check would fire, and then
-        # rz_old and pAp collapse to 0 and alpha = 0/0 = NaN. The single
-        # scalar sync per iteration (~10-30 us) is dwarfed by the SpMV cost.
-        residual_sq, check, done = residual_and_step(i)
-        if done is not None:
-            return done
-        residual = math.sqrt(residual_sq)               # nan / inf stay so
-        norms.append(residual)
-        if not math.isfinite(residual_sq):
-            return finish(x, i, residual, False, "the residual is not finite")
-        if residual_sq < tol_sq or residual_sq == 0.0:
-            return finish(x, i, residual, True)
-        if definite and bad(check):
-            return rz_breakdown(i, real(rz_old).item(), residual)
-        if stepped:
+        # Evaluate the preconditioner only when taking iteration i (never after
+        # convergence or maxiter is reached): k calls for k iterations.
+        z_out = preconditioner(r)
+        if z_out.is_complex() and not complex_:
+            raise TypeError(
+                f"preconditioner returned a complex tensor (dtype={z_out.dtype}) "
+                f"for a real residual (dtype={dtype}): the imaginary part would be dropped."
+            )
+        z.copy_(z_out)
+        rz_new = torch.vdot(r, z)
+        if i == 0:
+            p = z.clone()
+            if definite:
+                beta.copy_(rz_new)
+        else:
+            if definite:
+                torch.div(rz_new, rz_old, out=beta)
+            else:
+                beta = rz_new / rz_old  # 0-d tensor, stays on GPU
             # In-place search direction update: p = beta*p + z (no sync, no alloc)
             p.mul_(beta).add_(z)
+        rz_old = rz_new
 
         # Matrix-vector product (allocates Ap; PyTorch sparse mv has no out=).
         Ap = A.matvec(p)
@@ -1595,7 +1699,6 @@ def pcg_solve_optimized(
         # vdot = sesquilinear inner product (correct for complex dtype; same
         # as dot for real). Required for the complex CG/Wirtinger adjoint.
         pAp = torch.vdot(p, Ap)
-        rz_step = rz_old
         if definite:
             torch.div(rz_old, pAp, out=alpha)
         else:
@@ -1605,37 +1708,41 @@ def pcg_solve_optimized(
         # tensor -alpha, which addcmul_ does not take, saves a kernel).
         r.addcmul_(alpha, Ap, value=-1)
 
-        # Preconditioned residual -- in-place into the pre-allocated z buffer
-        # so we don't allocate a fresh n-sized tensor each iter.
-        z_out = preconditioner(r)
-        if z_out.is_complex() and not complex_:
-            raise TypeError(
-                f"preconditioner returned a complex tensor (dtype={z_out.dtype}) "
-                f"for a real residual (dtype={dtype}): the imaginary part would be dropped."
-            )
-        z.copy_(z_out)
-
-        rz_new = torch.vdot(r, z)
+        # Single scalar host transfer per iteration (||r_{i+1}||^2, bundled
+        # with alpha and beta when definite=True). Update x only once the
+        # step's scalars are validated.
         if definite:
-            torch.div(rz_new, rz_old, out=beta)
+            torch.vdot(r, r, out=squared)
+            values = buf.tolist()
+            if complex_:
+                values = [v.real for v in values]
+            residual_sq, a_val, check_val = values
+            if bad(check_val):
+                return rz_breakdown(i, real(rz_old).item(), norms[-1])
+            if bad(a_val):
+                return pap_breakdown(i + 1, pAp)
         else:
-            beta = rz_new / rz_old  # 0-d tensor, stays on GPU
-        rz_old = rz_new
-        stepped = True
+            residual_sq = real(torch.vdot(r, r)).item()
+            if not math.isfinite(residual_sq) or residual_sq == previous_sq:
+                # a step made with a bad r^H z or p^H A p leaves r NaN, infinite
+                # or (alpha = 0) as it was: which one, if any
+                rz_val, a_val = torch.stack([real(rz_old), real(alpha)]).tolist()
+                if bad(rz_val):
+                    return rz_breakdown(i, rz_val, norms[-1])
+                if bad(a_val):
+                    return pap_breakdown(i + 1, pAp)
+            previous_sq = residual_sq
 
-    # Final residual (and the step of the last iteration)
-    if stepped:
-        residual_sq, _, done = residual_and_step(maxiter)
-        if done is not None:
-            return done
-        residual = math.sqrt(residual_sq)
-    else:
-        residual = torch.norm(r).item()
-    norms.append(residual)
-    if residual < tol_sq ** 0.5 or residual == 0.0:
-        return finish(x, maxiter, residual, True)
-    if not math.isfinite(residual):
-        return finish(x, maxiter, residual, False, "the residual is not finite")
+        # In-place update with NO host sync: x += alpha * p (alpha is 0-d,
+        # broadcasts over p).
+        x.addcmul_(alpha, p)
+
+        residual = math.sqrt(residual_sq)               # nan / inf stay so
+        norms.append(residual)
+        if not math.isfinite(residual_sq):
+            return finish(x, i + 1, residual, False, "the residual is not finite")
+        if residual_sq < tol_sq or residual_sq == 0.0:
+            return finish(x, i + 1, residual, True)
 
     if warn:
         warnings.warn(f"PCG did not converge in {maxiter} iterations (residual={residual:.2e})")

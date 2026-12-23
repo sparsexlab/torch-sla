@@ -806,7 +806,9 @@ for any other solve, and that solve uses the same map::
   ``ValueError``.
 - The map gets one ``[n]`` vector at a time (the columns of a ``[n, K]``
   right-hand side are solved one after another) and must return a tensor of
-  its shape, dtype and device.
+  its shape, dtype and device. Do not modify ``A`` (its values or indices) in
+  place while a solve is running: the PyTorch backend shares storage with
+  sorted COO inputs.
 - The backward pass solves ``A^H lambda = dL/dx`` with the same method,
   tolerances and map, its right-hand side scaled to norm 1 (so the gradients
   do not depend on the scale of the loss): it stops at ``max(atol, rtol)``

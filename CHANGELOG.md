@@ -5,6 +5,26 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **PyTorch backend CSR setup and CG preconditioner evaluation.**
+  `CachedSparseMatrix` now builds its CSR matrix directly via a 1,024-entry
+  order pre-check, chunked bounds/sortedness verification, and
+  `torch.searchsorted` when the input COO pattern is already sorted row-major
+  with unique entries, avoiding the per-solve `torch.stack` +
+  `sparse_coo_tensor` + `coalesce` copy (~64 B/nnz peak, ~24 B/nnz retained)
+  while keeping outputs bitwise identical; unsorted or duplicate inputs reject
+  in the small prefix pre-check and fall back directly to PyTorch's
+  `sparse_coo_tensor(...).to_sparse_csr()` with no extra copy. Because the
+  direct CSR path shares storage with sorted unique COO inputs, callers
+  (including callable preconditioners) must not modify `A` in place while a
+  solve is running. `pcg_solve_optimized` now checks convergence before
+  applying the preconditioner so a `k`-iteration CG solve calls the
+  preconditioner `k` times instead of `k + 1` (and `0` times when the initial
+  residual already meets the tolerance), preserving the single host sync per
+  iteration and bitwise identical solutions, residual histories, and breakdown
+  reports.
+
 ## [0.5.1] - 2026-12-23
 
 Patch release fixing wrong numerical results in sparse determinants (`det()`),

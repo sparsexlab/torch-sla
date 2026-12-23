@@ -228,8 +228,8 @@ def test_iteration_counts_equal_reference_pcg(rtol):
     assert info.backend == "pytorch" and info.method == "cg"
     assert info.converged and info.breakdown is None
     assert info.iter_count == steps > 0
-    # one application to the initial residual, then one per step
-    assert sgs.calls == steps + 1
+    # one application per step, none after convergence
+    assert sgs.calls == steps
     assert np.linalg.norm(b.numpy() - A @ x.numpy()) < rtol * np.linalg.norm(b.numpy())
     np.testing.assert_allclose(x.numpy(), x_ref, rtol=0, atol=1e-6 * np.abs(x_ref).max())
 
