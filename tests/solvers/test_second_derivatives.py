@@ -418,13 +418,15 @@ def _scalar_objective(grads):
     return sum((g.real.sum() + (g.imag.sum() if g.is_complex() else 0.0)) for g in grads)
 
 
-# Real cuDSS solves exhibit 1-5 ULP run-to-run variation between identical
-# calls (measured up to ~5.9e-16 relative on batched cuDSS and ~1.0e-15 on
-# factored solves in float64). Use a tight ULP-scaled tolerance (16 * eps
-# relative and 16 * eps * max(|a|) absolute, ~3.6e-15 in float64) rather than
-# bitwise equality across two separate cuDSS solves, while keeping bitwise
-# equality (rtol=0, atol=0) for every deterministic backend.
-_CUDSS_ULP_TOL = 16
+# Real cuDSS solves exhibit run-to-run variation between identical calls:
+# measured over 250 repeats on A100 and RTX 3090 with cuDSS 0.8.0.10 across
+# float32/float64/complex64/complex128, the max scale-normalized difference is
+# below 1 ULP at N=6 (0.05-0.94 ULP) and up to 12.3 ULP at N=64 (9.8-12.3 ULP).
+# Use a tight ULP-scaled tolerance of 64 ULP (rtol = 64 * eps, atol = 64 * eps
+# * max(|a|), ~1.4e-14 in float64 — ~5x headroom above the worst N=64
+# measurement) for every test whose call graph can reach real cuDSS, while
+# keeping bitwise equality (rtol=0, atol=0) for every deterministic backend.
+_CUDSS_ULP_TOL = 64
 
 
 def _assert_refuses_all_routes(make_run, match, check_bitwise=True, ulp_tol=None):
@@ -1746,7 +1748,9 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
             return (v,), torch.autograd.grad(loss, (v,), create_graph=cg)
 
         _assert_refuses_all_routes(
-            run_hutch, r"logdet\(method='hutchinson'\).*differentiated once only"
+            run_hutch,
+            r"logdet\(method='hutchinson'\).*differentiated once only",
+            ulp_tol=_CUDSS_ULP_TOL,  # HutchLogDetAdjoint.backward calls A_det.solve(z) -> cuDSS on CUDA
         )
 
         def run_eigsh(cg, ep):
