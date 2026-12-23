@@ -119,25 +119,30 @@ def _adjoint_solve(solve_fn, gradu, dim=0):
     return solve_fn(gradu / safe) * safe
 
 
+_DEFAULT_FIRST_DERIVATIVE_REASON = (
+    "its backward pass solves the adjoint system outside the autograd graph, so a second "
+    "derivative (create_graph=True) would leave the terms through that solve out. "
+    "backend='pytorch', backend='pyamg', backend='pardiso' and "
+    "SparseTensor.factorize().solve() give second derivatives."
+)
+
+
 class _FirstDerivativeOnly(Function):
     """``out`` (a copy) with a derivative that raises; see
     :func:`_first_derivative_only`."""
 
     @staticmethod
-    def forward(ctx, what, out, *deps):
+    def forward(ctx, what, reason, out, *deps):
         ctx.what = what
+        ctx.reason = reason
         return out.clone()
 
     @staticmethod
     def backward(ctx, grad):
-        raise RuntimeError(
-            f"{ctx.what} can be differentiated once only: its backward pass solves the adjoint "
-            "system outside the autograd graph, so a second derivative (create_graph=True) "
-            "would leave the terms through that solve out. backend='pytorch' and "
-            "backend='pyamg' give second derivatives.")
+        raise RuntimeError(f"{ctx.what} can be differentiated once only: {ctx.reason}")
 
 
-def _first_derivative_only(what, out, *deps):
+def _first_derivative_only(what, out, *deps, reason=None):
     """``out``, a result of a backward pass computed without a graph, made to
     raise when it is differentiated (``create_graph=True``).
 
@@ -145,12 +150,16 @@ def _first_derivative_only(what, out, *deps):
     to them, so ``torch.autograd.grad`` with respect to any input reaches it.
     ``@once_differentiable`` hangs its error node off detached copies, which
     only ``.backward()`` reaches: ``torch.autograd.grad`` then leaves the terms
-    through the solve out without an error (or returns ``None`` with
+    through the operation out without an error (or returns ``None`` with
     ``allow_unused=True``).
     """
-    if not torch.is_grad_enabled() or not any(d.requires_grad for d in deps):
+    if out is None or not torch.is_grad_enabled():
         return out
-    return _FirstDerivativeOnly.apply(what, out, *deps)
+    active = tuple(d for d in deps if torch.is_tensor(d) and d.requires_grad)
+    if not active:
+        return out
+    msg = _DEFAULT_FIRST_DERIVATIVE_REASON if reason is None else reason
+    return _FirstDerivativeOnly.apply(what, msg, out.detach(), *active)
 
 
 # ============================================================================
@@ -242,16 +251,20 @@ class SparseLinearSolveAmgX(Function):
         from .backends.amgx_backend import amgx_solve
         val, row, col, u = ctx.saved_tensors
         shape = ctx.shape
-        gradb = _adjoint_solve(
-            lambda rhs: amgx_solve(torch.conj_physical(val), col, row,
-                                   (shape[1], shape[0]), rhs,
-                                   tol=ctx.tol, maxiter=ctx.maxiter,
-                                   method=ctx.method,
-                                   preconditioner=ctx.preconditioner),
-            gradu)
-        gradval = -gradb[row] * torch.conj_physical(u[col])
-        if gradval.dim() == 2:
-            gradval = gradval.sum(-1)
+        with torch.no_grad():
+            gradb = _adjoint_solve(
+                lambda rhs: amgx_solve(torch.conj_physical(val), col, row,
+                                       (shape[1], shape[0]), rhs,
+                                       tol=ctx.tol, maxiter=ctx.maxiter,
+                                       method=ctx.method,
+                                       preconditioner=ctx.preconditioner),
+                gradu)
+            gradval = -gradb[row] * torch.conj_physical(u[col])
+            if gradval.dim() == 2:
+                gradval = gradval.sum(-1)
+        what = f"A solve with backend='amgx' (method '{ctx.method}')"
+        gradval = _first_derivative_only(what, gradval, val, gradu, u)
+        gradb = _first_derivative_only(what, gradb, val, gradu)
         return gradval, None, None, None, gradb, None, None, None, None
 
 
@@ -349,7 +362,7 @@ def _pyamg_columns(pyamg_solve, val, row, col, shape, b, tol, maxiter, method):
                "converged": all(stopped), "relative_residual": worst}
 
 
-def _cudss_backward(val, row, col, shape, u, gradu, matrix_type, config=None):
+def _cudss_backward(val, row, col, shape, u, gradu, matrix_type, config=None, label=None):
     """Gradients of a cuDSS solve ``A u = b`` of the given matrix type.
 
     The adjoint system ``A^H gradb = gradu`` is solved by ``nvmath_solve`` with
@@ -360,14 +373,25 @@ def _cudss_backward(val, row, col, shape, u, gradu, matrix_type, config=None):
     (``A^H = conj(A)``), and a general matrix uses the plan of ``A^H`` (a second
     cache entry). With ``CUDSS_CACHE`` enabled no analysis runs for a pattern
     the forward pass has seen.
+
+    Differentiable once: the adjoint solve runs in cuDSS outside the autograd
+    graph, so differentiating the gradients again (``create_graph=True``)
+    raises instead of returning wrong numbers. Use
+    :meth:`~torch_sla.SparseTensor.factorize` with ``backend='cudss'`` for
+    second derivatives on cuDSS.
     """
-    gradb = _adjoint_solve(
-        lambda rhs: _nvmath.nvmath_solve(val, row, col, shape, rhs, matrix_type, adjoint=True,
-                                         config=config),
-        gradu)
-    gradval = -gradb[row] * u[col].conj()
-    if gradval.dim() == 2:
-        gradval = gradval.sum(-1)
+    with torch.no_grad():
+        gradb = _adjoint_solve(
+            lambda rhs: _nvmath.nvmath_solve(val, row, col, shape, rhs, matrix_type, adjoint=True,
+                                             config=config),
+            gradu)
+        gradval = -gradb[row] * u[col].conj()
+        if gradval.dim() == 2:
+            gradval = gradval.sum(-1)
+    detail = f"matrix_type '{matrix_type}'" if label is None else label
+    what = f"A solve with backend='cudss' ({detail})"
+    gradval = _first_derivative_only(what, gradval, val, gradu, u)
+    gradb = _first_derivative_only(what, gradb, val, gradu)
     return gradval, gradb
 
 
@@ -414,7 +438,8 @@ class SparseLinearSolveCuDSSLU(Function):
     def backward(ctx, gradu):
         val, row, col, u = ctx.saved_tensors
         # A^H through the cached plan of A^H (cuDSS cannot transpose its factors).
-        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "general", ctx.config)
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "general",
+                                         ctx.config, label="method 'lu'")
         return gradval, None, None, None, gradb, None, None
 
 
@@ -433,7 +458,8 @@ class SparseLinearSolveCuDSSCholesky(Function):
     def backward(ctx, gradu):
         val, row, col, u = ctx.saved_tensors
         # Cholesky is Hermitian PD: A^H = A, the forward factors solve the adjoint.
-        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "spd", ctx.config)
+        gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "spd", ctx.config,
+                                         label="method 'cholesky'")
         return gradval, None, None, None, gradb, None, None
 
 
@@ -455,7 +481,7 @@ class SparseLinearSolveCuDSSLDLT(Function):
         # conj(A), solved with the forward factors on a conjugated right-hand
         # side (a no-op for real dtypes).
         gradval, gradb = _cudss_backward(val, row, col, ctx.A_shape, u, gradu, "symmetric",
-                                         ctx.config)
+                                         ctx.config, label="method 'ldlt'")
         return gradval, None, None, None, gradb, None, None
 
 
@@ -612,13 +638,17 @@ class SparseLinearSolveStrumpack(Function):
         # Adjoint for real A: solve A^T grad_b = grad_u, then
         # grad_val = -grad_b[i] * u[j]. Build A^T directly in COO by swapping
         # (col, row) and factor once.
-        crow, ccol, cvals = _sp._coo_to_csr(val, col, row, (n, n))
-        fac_t = _sp.factor(crow, ccol, cvals, n)
-        grad_b = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), grad_u)
-        if ctx.b_dim == 1:
-            grad_val = -(grad_b[row] * u[col])
-        else:  # multiple RHS: sum over the rhs columns
-            grad_val = -(grad_b[row, :] * u[col, :]).sum(dim=1)
+        with torch.no_grad():
+            crow, ccol, cvals = _sp._coo_to_csr(val, col, row, (n, n))
+            fac_t = _sp.factor(crow, ccol, cvals, n)
+            grad_b = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), grad_u)
+            if ctx.b_dim == 1:
+                grad_val = -(grad_b[row] * u[col])
+            else:  # multiple RHS: sum over the rhs columns
+                grad_val = -(grad_b[row, :] * u[col, :]).sum(dim=1)
+        what = "A solve with backend='strumpack'"
+        grad_val = _first_derivative_only(what, grad_val, val, grad_u, u)
+        grad_b = _first_derivative_only(what, grad_b, val, grad_u)
         return grad_val, None, None, None, grad_b
 
 
@@ -860,6 +890,12 @@ def spsolve(
             raise ValueError(
                 f"x0 must be a tensor of the shape of b {tuple(b.shape)}, got "
                 f"{tuple(x0.shape) if isinstance(x0, torch.Tensor) else type(x0).__name__}")
+        if x0.is_complex() and not b.is_complex():
+            raise TypeError(
+                f"spsolve initial guess x0 is complex ({x0.dtype}) for a real "
+                f"system (dtype={b.dtype}): the imaginary part would be dropped; "
+                "pass a real x0."
+            )
         x0 = x0.detach().to(dtype=b.dtype, device=b.device)
     if adjoint_rtol is not None:
         try:
@@ -1059,6 +1095,12 @@ def spsolve(
     # AmgX backend (Linux + Windows + NVIDIA CUDA only)
     # ========================================================================
     elif backend == "amgx":
+        if val.is_complex() or b.is_complex():
+            raise TypeError(
+                f"backend='amgx' only supports real float32/float64 inputs, got "
+                f"val.dtype={val.dtype}, b.dtype={b.dtype}; use backend='cudss' "
+                "or backend='pytorch' for complex matrices."
+            )
         if not val.is_cuda:
             raise ValueError("AmgX backend requires CUDA tensors")
         if not is_amgx_available():

@@ -20,6 +20,8 @@ import numpy as np
 from typing import Tuple, Optional, Literal, Union
 import warnings
 
+from .._materialize import to_numpy
+
 try:
     import scipy.sparse as sp
     import scipy.sparse.linalg as spla
@@ -55,9 +57,9 @@ def torch_coo_to_scipy_csr(
     if not SCIPY_AVAILABLE:
         raise ImportError("SciPy is required for CPU sparse operations")
     
-    val_np = val.detach().cpu().numpy()
-    row_np = row.detach().cpu().numpy()
-    col_np = col.detach().cpu().numpy()
+    val_np = to_numpy(val)
+    row_np = to_numpy(row)
+    col_np = to_numpy(col)
     
     coo = sp.coo_matrix((val_np, (row_np, col_np)), shape=shape)
     return coo.tocsr()
@@ -125,15 +127,27 @@ def scipy_solve(
     """
     if not SCIPY_AVAILABLE:
         raise ImportError("SciPy is required for CPU sparse operations")
+    if b.is_complex() and not val.is_complex():
+        raise TypeError(
+            f"scipy_solve with a real matrix (dtype={val.dtype}) cannot solve "
+            f"for a complex right-hand side (dtype={b.dtype}): the imaginary "
+            "part would be dropped; cast the matrix to a complex dtype first."
+        )
+    if M is not None and M.is_complex() and not val.is_complex():
+        raise TypeError(
+            f"scipy_solve with a real matrix (dtype={val.dtype}) cannot use a "
+            f"complex preconditioner (dtype={M.dtype}): the imaginary part "
+            "would be dropped."
+        )
     
     # Convert to SciPy
     A = torch_coo_to_scipy_csr(val, row, col, shape)
-    b_np = b.detach().cpu().numpy()
+    b_np = to_numpy(b)
     
     # Preconditioner
     M_scipy = None
     if M is not None:
-        M_np = M.detach().cpu().numpy()
+        M_np = to_numpy(M)
         M_scipy = spla.LinearOperator(shape, matvec=lambda x: M_np @ x)
     
     # Helper for iterative solvers: they only accept 1D b, so loop over columns.
@@ -200,6 +214,21 @@ def scipy_solve(
         x_np = _iterative_solve(spla.lgmres, A, b_np, atol=atol, maxiter=maxiter, M=M_scipy)
 
     elif method == "minres":
+        if np.iscomplexobj(A) or np.iscomplexobj(b_np):
+            import re as _re
+            import scipy as _scipy
+            _parts = []
+            for _seg in _scipy.__version__.split(".")[:2]:
+                _m = _re.match(r"\d+", _seg)
+                if _m is not None:
+                    _parts.append(int(_m.group(0)))
+            _ver = tuple(_parts)
+            if _ver < (1, 18):
+                raise TypeError(
+                    f"scipy backend method='minres' requires SciPy >= 1.18 for "
+                    f"complex inputs (installed: {_scipy.__version__}); use "
+                    f"backend='pytorch', method='minres', or method='gmres' / 'lu'."
+                )
         # scipy>=1.14 removed the ``tol`` kwarg on minres; it takes ``rtol``.
         x_np = _iterative_solve(spla.minres, A, b_np, rtol=atol, maxiter=maxiter, M=M_scipy)
 
@@ -253,16 +282,21 @@ def scipy_eigs(
         raise ImportError("SciPy is required")
     
     A = torch_coo_to_scipy_csr(val, row, col, shape)
-    
+    complex_dtype = (
+        torch.complex64
+        if val.dtype in (torch.float32, torch.complex64)
+        else torch.complex128
+    )
+
     if return_eigenvectors:
         eigenvalues, eigenvectors = spla.eigs(A, k=k, which=which, sigma=sigma)
         return (
-            torch.from_numpy(eigenvalues.real).to(dtype=val.dtype),
-            torch.from_numpy(eigenvectors.real).to(dtype=val.dtype)
+            torch.from_numpy(np.ascontiguousarray(eigenvalues)).to(dtype=complex_dtype),
+            torch.from_numpy(np.ascontiguousarray(eigenvectors)).to(dtype=complex_dtype),
         )
     else:
         eigenvalues = spla.eigs(A, k=k, which=which, sigma=sigma, return_eigenvectors=False)
-        return torch.from_numpy(eigenvalues.real).to(dtype=val.dtype), None
+        return torch.from_numpy(np.ascontiguousarray(eigenvalues)).to(dtype=complex_dtype), None
 
 
 def scipy_eigsh(
@@ -276,22 +310,25 @@ def scipy_eigsh(
     return_eigenvectors: bool = True
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
-    Compute eigenvalues for symmetric matrices using SciPy.
+    Compute eigenvalues for symmetric / Hermitian matrices using SciPy.
     """
     if not SCIPY_AVAILABLE:
         raise ImportError("SciPy is required")
     
     A = torch_coo_to_scipy_csr(val, row, col, shape)
+    # Eigenvalues of symmetric/Hermitian matrices are always real (matching
+    # torch.linalg.eigh).
+    real_dtype = torch.empty(0, dtype=val.dtype).real.dtype
     
     if return_eigenvectors:
         eigenvalues, eigenvectors = spla.eigsh(A, k=k, which=which, sigma=sigma)
         return (
-            torch.from_numpy(eigenvalues).to(dtype=val.dtype),
+            torch.from_numpy(eigenvalues).to(dtype=real_dtype),
             torch.from_numpy(eigenvectors).to(dtype=val.dtype)
         )
     else:
         eigenvalues = spla.eigsh(A, k=k, which=which, sigma=sigma, return_eigenvectors=False)
-        return torch.from_numpy(eigenvalues).to(dtype=val.dtype), None
+        return torch.from_numpy(eigenvalues).to(dtype=real_dtype), None
 
 
 def scipy_svds(
@@ -315,10 +352,12 @@ def scipy_svds(
     A = torch_coo_to_scipy_csr(val, row, col, shape)
     U, S, Vt = spla.svds(A, k=k, which=which)
     
-    # SciPy may return arrays with negative strides, need to copy
+    # SciPy may return arrays with negative strides, need to copy. Singular
+    # values are always real (matching torch.linalg.svd).
+    real_dtype = torch.empty(0, dtype=val.dtype).real.dtype
     return (
         torch.from_numpy(U.copy()).to(dtype=val.dtype),
-        torch.from_numpy(S.copy()).to(dtype=val.dtype),
+        torch.from_numpy(S.copy()).to(dtype=real_dtype),
         torch.from_numpy(Vt.copy()).to(dtype=val.dtype)
     )
 
@@ -339,7 +378,8 @@ def scipy_norm(
     A = torch_coo_to_scipy_csr(val, row, col, shape)
     
     norm_val = spla.norm(A, ord=ord)
-    return torch.tensor(norm_val, dtype=val.dtype)
+    real_dtype = torch.empty(0, dtype=val.dtype).real.dtype
+    return torch.tensor(norm_val, dtype=real_dtype)
 
 
 def scipy_lu(
@@ -386,6 +426,25 @@ def scipy_ilu(
     return spla.spilu(A.tocsc(), drop_tol=drop_tol, fill_factor=fill_factor)
 
 
+def _permutation_sign(perm) -> int:
+    """Return the parity (+1 or -1) of a 0-based permutation array."""
+    perm_list = perm.tolist()
+    n = len(perm_list)
+    sign = 1
+    visited = [False] * n
+    for i in range(n):
+        if not visited[i]:
+            j = i
+            cycle_length = 0
+            while not visited[j]:
+                visited[j] = True
+                j = perm_list[j]
+                cycle_length += 1
+            if cycle_length > 1 and (cycle_length - 1) % 2 == 1:
+                sign = -sign
+    return sign
+
+
 def scipy_det(
     val: torch.Tensor,
     row: torch.Tensor,
@@ -395,10 +454,13 @@ def scipy_det(
     """
     Compute determinant of sparse matrix using LU decomposition.
     
-    For a square matrix A, det(A) is computed from the LU factorization:
-    det(A) = det(P) * det(L) * det(U)
-    where P is the permutation matrix, L is lower triangular (det=1),
-    and U is upper triangular (det = product of diagonal elements).
+    For a square matrix A, SuperLU computes the factorization
+    ``P_r A P_c = L U`` where ``P_r`` and ``P_c`` are row and column
+    permutation matrices, ``L`` is unit lower triangular (det = 1), and
+    ``U`` is upper triangular (det = product of diagonal elements).
+    Therefore::
+
+        det(A) = det(P_r) * det(P_c) * prod(diag(U))
     
     Parameters
     ----------
@@ -432,43 +494,26 @@ def scipy_det(
     
     if shape[0] != shape[1]:
         raise ValueError(f"Matrix must be square for determinant, got shape {shape}")
+
+    if shape[0] == 0:
+        return torch.ones((), dtype=val.dtype, device=val.device)
     
     # Convert to SciPy CSC format (required for splu)
     A = torch_coo_to_scipy_csr(val, row, col, shape)
     A_csc = A.tocsc()
     
-    # Compute LU decomposition
+    # Compute LU decomposition: P_r @ A @ P_c = L @ U
     lu = spla.splu(A_csc)
     
-    # Determinant from LU factorization
-    # det(A) = det(P) * det(L) * det(U)
-    # det(L) = 1 (unit diagonal)
-    # det(U) = product of diagonal elements
-    # det(P) = (-1)^(number of row exchanges)
-    
-    # Get diagonal of U
+    # Determinant from LU factorization:
+    # P_r A P_c = L U  =>  det(A) = det(P_r) * det(P_c) * det(L) * det(U)
+    # det(L) = 1 (unit diagonal), det(U) = prod(diag(U)),
+    # det(P_r) = sign(perm_r), det(P_c) = sign(perm_c).
     diag_U = lu.U.diagonal()
     det_U = np.prod(diag_U)
-    
-    # Get sign from permutation
-    # The permutation is represented by perm_r (row permutation)
-    # Count inversions to get sign
-    perm = lu.perm_r
-    n = len(perm)
-    # Simple way: count how many swaps needed
-    sign = 1
-    visited = [False] * n
-    for i in range(n):
-        if not visited[i]:
-            j = i
-            cycle_length = 0
-            while not visited[j]:
-                visited[j] = True
-                j = perm[j]
-                cycle_length += 1
-            if cycle_length > 1:
-                sign *= (-1) ** (cycle_length - 1)
-    
+
+    sign = _permutation_sign(lu.perm_r) * _permutation_sign(lu.perm_c)
+
     det_val = sign * det_U
     
     return torch.tensor(det_val, dtype=val.dtype, device=val.device)

@@ -95,6 +95,30 @@ dtype、问题规模以及已安装的可选依赖来选择。
 
 .. note::
 
+   **复数矩阵注意事项：**
+
+   - ``backend="scipy", method="minres"`` 处理复数输入需要 SciPy ``>= 1.18``，
+     旧版 SciPy 会抛出 ``TypeError``；请改用 ``backend="pytorch", method="minres"``
+     或 ``method="gmres"`` / ``"lu"``。
+   - ``backend="pyamg"`` 与 ``preconditioner="amg"`` / ``"pyamg"`` 通过
+     ``method="smoothed_aggregation"`` 支持复数矩阵；PyAMG 的 Ruge-Stuben
+     粗化仅支持实数，遇到复数输入会抛出 ``TypeError``。当
+     ``preconditioner="auto"`` 为大规模病态复数矩阵选择 AMG 时，会自动启用
+     smoothed aggregation。
+   - ``backend="amgx"`` （ ``amgx_solve`` 、 ``amgx_preconditioner`` 、
+     ``amg(..., backend="amgx")`` ）仅支持实数 ``float32`` / ``float64`` 输入，
+     遇到复数输入会在入口处抛出 ``TypeError`` ；复数 CUDA 矩阵请改用
+     ``backend="cudss"`` 或 ``backend="pytorch"`` 。将任意后端构造的实数
+     :class:`~torch_sla.AMGPreconditioner` 或实数 ``PyAMGHierarchy`` 应用于
+     复数向量（无论直接调用还是作为 ``preconditioner=M`` 传入复数求解），
+     同样会在调用后端前抛出 ``TypeError`` 。
+   - ``safetensors`` 写入函数（ ``save_sparse`` 、 ``save_dsparse`` 、
+     ``save_sparse_sharded`` ）仅支持实数/整数张量，遇到复数输入会在入口处抛出
+     ``TypeError`` ；请分别保存实部与虚部，或改用 Matrix Market 格式
+     （ ``save_mtx`` / ``load_mtx`` ）。
+
+.. note::
+
    **全部七个后端均经过正确性验证。** 每个后端都对照参考解做了校验,相对残差
    ‖Ax − b‖ / ‖b‖ 达到或接近机器精度。两条 GPU 直接法路径稳稳落在该范围内 ——
    在验证矩阵上实测 ``strumpack`` ≈ ``3e-13``、``amgx`` ≈ ``5.6e-13``。
@@ -363,8 +387,10 @@ cuDSS 的反向传播、CUDA 上行列式的梯度 —— 都从 :data:`torch_sl
 * 已知模式的新数值:数值分解 + 求解;
 * 新模式:三个阶段全部执行,与以前相同。
 
-模式按精确比较识别:相同的 ``row`` / ``col`` 张量(之后未被修改),或内容相等的张量;
-数值 dtype、索引 dtype、矩阵类型和设备都是键的一部分。
+模式按精确比较识别:每次查找都通过 ``torch.equal`` 将 ``row`` / ``col`` 与
+缓存中保存的私有索引副本逐元素比对(不凭对象身份或 ``_version`` 跳过比对,因此
+常规原地修改、``.data`` 写入以及外部共享缓冲区修改都会被检测到);数值 dtype、
+索引 dtype、矩阵类型和设备都是键的一部分。
 
 **反向传播复用前向的因子**:Cholesky、LDLᴴ 和实数 LDLᵀ 直接用它们求解伴随系统,
 复对称 LDLᵀ 通过共轭右端项复用。一般矩阵(LU)需要 ``A^H`` 的因子,cuDSS 无法从
@@ -680,11 +706,76 @@ PyAMG、SciPy 的 Krylov 方法)—— ``converged`` 是循环自身的判定,�
 ``adjoint_*`` 字段来自伴随求解。
 单个右端项的 CG 还在 ``info.residual_norms`` 中保存各次迭代的残差范数。
 
-PyTorch 后端(每种方法,有无预处理器均可)和 PyAMG 的梯度可以再次求导
-( ``create_graph=True`` ,例如 Hessian 向量积):反向传播用同一个可微的求解来解伴随
-系统,因此二阶导数同样来自伴随方法,而不对迭代过程求导。SciPy 后端在计算图之外求解
-其伴随系统:对它的梯度再求导会抛出 ``RuntimeError``。其他后端(cuDSS、AmgX、
-STRUMPACK)尚不支持二阶导数:不要对它们的梯度再求导。
+二阶导数（ ``create_graph=True`` ）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``torch_sla`` 中每个可微操作要么计算精确的二阶导数（Hessian 向量积、
+``gradgradcheck`` ），要么在所有求导路径（ ``.backward()`` 、
+``torch.autograd.grad`` 、 ``allow_unused=True`` ，以及损失经由另一条路径同样到达
+同一输入）上统一抛出 ``RuntimeError`` 。带 ``create_graph=True`` 的一阶导数在所有
+路径上均正常返回。
+
+.. list-table:: 各后端与操作的二阶导数支持情况
+   :header-rows: 1
+   :widths: 34 22 44
+
+   * - 后端 / 操作
+     - 二阶导数
+     - 实现方式 / 说明
+   * - ``solve`` / ``spsolve`` ， ``backend="pytorch"``
+     - 支持
+     - 通过 ``SparseLinearSolvePyTorch`` 对伴随求解求导（所有方法，有无预处理器均可）。
+   * - ``solve`` / ``spsolve`` ， ``backend="pyamg"``
+     - 支持
+     - 通过 ``SparseLinearSolvePyAMG`` 对伴随求解求导（Ruge-Stuben 与 smoothed aggregation）。
+   * - ``solve`` / ``spsolve`` ， ``backend="pardiso"``
+     - 支持
+     - 经由 :class:`~torch_sla.SparseFactorization` 复用 Cholesky 因子对伴随求解求导。
+   * - :meth:`SparseTensor.factorize` + ``.solve()`` （ ``scipy`` 、 ``cudss`` 、 ``pardiso`` ）
+     - 支持
+     - 通过保留的分解因子（ ``_FactorizationSolve`` ）对伴随求解求导。
+   * - ``solve`` / ``spsolve`` ， ``backend="scipy"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行；需要二阶导数请改用 ``A.factorize(backend="scipy").solve(b)`` 或 ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"`` 。
+   * - ``solve`` / ``spsolve`` ， ``backend="cudss"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行；需要二阶导数请改用 ``A.factorize(backend="cudss").solve(b)`` 或 ``backend="pytorch"`` / ``"pyamg"`` 。
+   * - ``solve`` / ``spsolve`` ， ``backend="amgx"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行。
+   * - ``solve`` / ``spsolve`` ， ``backend="strumpack"``
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行。
+   * - :func:`~torch_sla.spsolve_batch_same_layout` （ ``cg`` 、 ``bicgstab`` 、 ``gmres`` 、 ``minres`` 、 ``lsqr`` 、 ``lsmr`` ，实数与复数）
+     - 支持
+     - 通过 ``BatchSparseLinearSolveSameLayout`` 对批量伴随求解求导（任意阶精确）。
+   * - :func:`~torch_sla.spsolve_batch_same_layout` （ ``cudss_*`` 、 ``strumpack`` ）
+     - 抛出 ``RuntimeError``
+     - 伴随求解在计算图之外运行；请改用受支持的 PyTorch 迭代方法，或使用 ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"`` 的 :meth:`SparseTensor.solve_batch` 。
+   * - ``SparseTensor @ SparseTensor`` （实数与复数）
+     - 支持
+     - 递归稀疏-稀疏反向传播（任意阶精确， ``O(nnz)`` 内存）。
+   * - :func:`~torch_sla.galerkin_product`
+     - 抛出 ``RuntimeError``
+     - 稀疏-稀疏反向传播在计算图之外运行。
+   * - :func:`~torch_sla.vi_solve` （显式可微 ``jacobian_fn`` 与内置 ``linear_solver`` ）
+     - 支持
+     - 在严格互补条件下对有效集隐函数伴随系统（含雅可比与线性求解）求导；对非线性问题若 ``jacobian_fn`` 切断了 ``u`` 或 ``params`` 的梯度，高阶导数将不准确。三阶及以上导数需要二阶可微的 ``linear_solver`` （ ``pytorch`` / ``pyamg`` / ``pardiso`` ）。
+   * - :func:`~torch_sla.vi_solve` （ ``jacobian_fn=None`` 或可调用 ``linear_solver`` ）
+     - 抛出 ``RuntimeError``
+     - 无矩阵 Krylov 或自定义可调用求解器的伴随在计算图之外运行。
+   * - :func:`~torch_sla.nonlinear_solve` 、 ``SparseTensor.nonlinear_solve()``
+     - 抛出 ``RuntimeError``
+     - 隐函数伴随求解在计算图之外运行。
+   * - ``SparseTensor.det()`` 、 ``logdet(method="hutchinson")`` 、 ``eigsh()`` 、 ``svd()``
+     - 抛出 ``RuntimeError``
+     - 仅支持一阶伴随导数（不对 ``A^{-T}`` / 特征向量 / 奇异向量求导； ``1x1`` ``eigsh()`` 具有结构上常数的特征向量，任意阶保持精确）。
+   * - ``SparseTensor.eigs()`` （非 Hermite， ``n <= 1024`` ）
+     - 支持
+     - 使用原生 ``torch.linalg.eig`` 自动求导（对称 / Hermite 输入分派到上述 ``eigsh()`` ；非 Hermite 且 ``n > 1024`` 开启 ``requires_grad=True`` 时抛出 ``NotImplementedError`` ）。
+   * - ``SparseTensor @ dense`` 、 ``dense @ SparseTensor`` 、逐元素运算与归约
+     - 支持
+     - 原生 PyTorch 自动求导。
 
 ----
 

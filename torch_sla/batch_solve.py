@@ -22,7 +22,7 @@ from torch.autograd.function import Function
 from typing import Tuple, List, Optional, Union, Literal
 import warnings
 
-from .linear_solve import _adjoint_solve
+from .linear_solve import _adjoint_solve, _first_derivative_only
 from .backends import (
     is_cudss_available,
     BACKEND_METHODS,
@@ -147,63 +147,93 @@ class BatchSparseLinearSolveSameLayout(Function):
         
         batch_size = val_batch.size(0)
 
-        # Fast path: batched adjoint. Solve A_i^T gradb_i = gradu_i for all i at
-        # once (transpose = swap row/col), then the COO-value gradient is a single
-        # batched gather: dL/dval_i = -gradb_i[row] * u_i[col].
+        # Second derivatives for the PyTorch iterative methods: differentiate
+        # through a recursive BatchSparseLinearSolveSameLayout.apply on the
+        # adjoint system A_i^H gradb_i = gradu_i (same pattern as
+        # SparseLinearSolvePyTorch). When create_graph=False we stay on the
+        # no-grad path below so first derivatives are bitwise unchanged.
+        if torch.is_grad_enabled() and method in _PYTORCH_METHODS:
+            gradb_batch = _adjoint_solve(
+                lambda rhs: BatchSparseLinearSolveSameLayout.apply(
+                    val_batch.conj(), col, row, (n, m), rhs,
+                    method, atol, maxiter, None, rtol),
+                gradu_batch, dim=1)
+            gradval_batch = -gradb_batch[:, row] * u_batch[:, col].conj()
+            return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
+
+        # Fast path: batched adjoint. Solve A_i^H gradb_i = gradu_i for all i at
+        # once (conjugate transpose = conj + swap row/col; no-op on real), then
+        # the COO-value gradient is a single batched gather:
+        # dL/dval_i = -gradb_i[row] * conj(u_i[col]).
         if method == 'cg':
             from .backends.pytorch_backend import batched_cg_same_pattern
-            gradb_batch = _adjoint_solve(
-                lambda rhs: batched_cg_same_pattern(
-                    val_batch, col, row, (n, m), rhs,
-                    atol=atol, rtol=rtol, maxiter=maxiter),
-                gradu_batch, dim=1)
-            gradval_batch = -gradb_batch[:, row] * u_batch[:, col]
+            with torch.no_grad():
+                gradb_batch = _adjoint_solve(
+                    lambda rhs: batched_cg_same_pattern(
+                        val_batch.conj(), col, row, (n, m), rhs,
+                        atol=atol, rtol=rtol, maxiter=maxiter),
+                    gradu_batch, dim=1)
+                gradval_batch = -gradb_batch[:, row] * u_batch[:, col].conj()
             return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
 
         gradval_list = []
         gradb_list = []
 
-        for i in range(batch_size):
-            val = val_batch[i]
-            u = u_batch[i]
-            gradu = gradu_batch[i]
-            
-            # Adjoint solves A^H * gradb = gradu (conjugate transpose). For real
-            # dtypes .conj() is a no-op; for complex it is required for a correct
-            # gradient. The cuDSS methods solve it with the forward values and
-            # adjoint=True: Cholesky reuses its factors (A^H = A), LDL^T solves
-            # conj(A) through the same factors, LU uses the plan of A^H.
-            if method in _PYTORCH_METHODS:
-                # transpose = swap (row, col); device-agnostic (CPU / CUDA / ROCm)
-                from .backends.pytorch_backend import pytorch_solve
-                gradb = _adjoint_solve(
-                    lambda rhs: pytorch_solve(val.conj(), col, row, (n, m), rhs,
-                                              method=method, atol=atol, rtol=rtol,
-                                              maxiter=maxiter),
-                    gradu)
-            elif method == 'strumpack':
-                # Match single solve (SparseLinearSolveStrumpack.backward): build
-                # A^T directly in COO by swapping (col, row), factor once, and solve.
-                from .backends import strumpack_backend as _sp
-                crow, ccol, cval = _sp._coo_to_csr(val, col, row, (n, m))
-                fac_t = _sp.factor(crow, ccol, cval, n)
-                gradb = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), gradu)
-            elif method in _CUDSS_MATRIX_TYPES:
-                mtype = _CUDSS_MATRIX_TYPES[method]
-                gradb = _adjoint_solve(
-                    lambda rhs: _nvmath.nvmath_solve(val, row, col, (m, n), rhs, mtype,
-                                                     adjoint=True, config=ctx.config),
-                    gradu)
-            else:
-                raise ValueError(f"Unknown method: {method}")
+        with torch.no_grad():
+            for i in range(batch_size):
+                val = val_batch[i]
+                u = u_batch[i]
+                gradu = gradu_batch[i]
 
-            gradval = -gradb[row] * u[col].conj()
-            gradval_list.append(gradval)
-            gradb_list.append(gradb)
-        
-        gradval_batch = torch.stack(gradval_list, dim=0)
-        gradb_batch = torch.stack(gradb_list, dim=0)
+                # Adjoint solves A^H * gradb = gradu (conjugate transpose). For real
+                # dtypes .conj() is a no-op; for complex it is required for a correct
+                # gradient. The cuDSS methods solve it with the forward values and
+                # adjoint=True: Cholesky reuses its factors (A^H = A), LDL^T solves
+                # conj(A) through the same factors, LU uses the plan of A^H.
+                if method in _PYTORCH_METHODS:
+                    # transpose = swap (row, col); device-agnostic (CPU / CUDA / ROCm)
+                    from .backends.pytorch_backend import pytorch_solve
+                    gradb = _adjoint_solve(
+                        lambda rhs: pytorch_solve(val.conj(), col, row, (n, m), rhs,
+                                                  method=method, atol=atol, rtol=rtol,
+                                                  maxiter=maxiter),
+                        gradu)
+                elif method == 'strumpack':
+                    # Match single solve (SparseLinearSolveStrumpack.backward): build
+                    # A^T directly in COO by swapping (col, row), factor once, and solve.
+                    from .backends import strumpack_backend as _sp
+                    crow, ccol, cval = _sp._coo_to_csr(val, col, row, (n, m))
+                    fac_t = _sp.factor(crow, ccol, cval, n)
+                    gradb = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), gradu)
+                elif method in _CUDSS_MATRIX_TYPES:
+                    mtype = _CUDSS_MATRIX_TYPES[method]
+                    gradb = _adjoint_solve(
+                        lambda rhs: _nvmath.nvmath_solve(val, row, col, (m, n), rhs, mtype,
+                                                         adjoint=True, config=ctx.config),
+                        gradu)
+                else:
+                    raise ValueError(f"Unknown method: {method}")
 
+                gradval = -gradb[row] * u[col].conj()
+                gradval_list.append(gradval)
+                gradb_list.append(gradb)
+
+            gradval_batch = torch.stack(gradval_list, dim=0)
+            gradb_batch = torch.stack(gradb_list, dim=0)
+
+        if torch.is_grad_enabled():
+            what = f"A batch solve with spsolve_batch_same_layout (method '{method}')"
+            reason = (
+                "its backward pass solves the adjoint system outside the autograd graph, "
+                "so a second derivative (create_graph=True) would leave the terms through "
+                "that solve out. Use a PyTorch iterative method in spsolve_batch_same_layout "
+                "('cg', 'bicgstab', 'gmres', 'minres', 'lsqr', 'lsmr'), or "
+                "SparseTensor.solve_batch with backend='pytorch', 'pyamg', or 'pardiso'."
+            )
+            gradval_batch = _first_derivative_only(
+                what, gradval_batch, val_batch, gradu_batch, u_batch, reason=reason)
+            gradb_batch = _first_derivative_only(
+                what, gradb_batch, val_batch, gradu_batch, reason=reason)
         return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
 
 

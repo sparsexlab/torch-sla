@@ -242,9 +242,9 @@ class SparseTensor:
         self._shape = tuple(shape)
         self._sparse_dim = self._normalize_sparse_dim(sparse_dim, len(shape))
         
-        # Cache for computed properties
-        self._is_symmetric_cache = None
-        self._is_hermitian_cache = None
+        # Exact-verified cache for expensive dense positive-definiteness
+        # checks (method="cholesky" / "eigenvalue"); populated lazily only
+        # when those methods are called.
         self._is_positive_definite_cache = None
         
         self._validate()
@@ -1328,8 +1328,8 @@ class LUFactorization:
         torch.Tensor
             Solution x.
         """
-        import numpy as np
-        b_np = b.detach().cpu().numpy()
+        from .._materialize import to_numpy
+        b_np = to_numpy(b)
         x_np = self._lu.solve(b_np)
         return torch.from_numpy(x_np).to(dtype=self._dtype, device=self._device)
     

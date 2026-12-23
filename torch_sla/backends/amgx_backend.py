@@ -82,6 +82,16 @@ def is_amgx_available() -> bool:
     return tam.is_available()
 
 
+def _reject_complex_amgx(tensor: Tensor, role: str) -> None:
+    """Refuse complex dtypes cleanly before calling into torch-amgx."""
+    if tensor.is_complex():
+        raise TypeError(
+            f"backend='amgx' only supports real float32/float64 inputs, got "
+            f"{role}.dtype={tensor.dtype}; use backend='cudss' or "
+            "backend='pytorch' for complex matrices."
+        )
+
+
 # ====================================================================== #
 # Config builder -- delegates printf-style config-string construction
 # to torch_amgx.Config. The literal-config-string escape hatch is kept
@@ -131,8 +141,10 @@ class AmgXSolver:
         """Build a solver from a torch COO triple on the device of ``val``.
         CSR assembly happens on-device -- no GPU<->CPU round-trip for the
         matrix."""
+        _reject_complex_amgx(val, "val")
         s = cls(config_str=config_str, device=val.device)
-        s._solver.setup_coo(val, row, col, shape)
+        from .._materialize import materialize_tensor
+        s._solver.setup_coo(materialize_tensor(val.detach(), contiguous=True), row, col, shape)
         s._is_setup = True
         return s
 
@@ -146,10 +158,15 @@ class AmgXSolver:
         """
         if not self._is_setup:
             raise RuntimeError("AmgXSolver was not set up against a matrix")
+        _reject_complex_amgx(b, "b")
+        if x0 is not None:
+            _reject_complex_amgx(x0, "x0")
+        from .._materialize import materialize_tensor
+        b_mat = materialize_tensor(b.detach(), contiguous=True)
         if x0 is None:
-            return self._solver.solve(b)
-        x = x0.clone()
-        self._solver.solve_into(b, x)
+            return self._solver.solve(b_mat)
+        x = materialize_tensor(x0.detach(), contiguous=True).clone()
+        self._solver.solve_into(b_mat, x)
         return x
 
     # Preconditioner interface so this object plugs into outer iterative
@@ -233,6 +250,8 @@ def amgx_solve(val: Tensor, row: Tensor, col: Tensor,
     return_info : bool
         Return ``(x, info_dict)`` instead of just ``x``.
     """
+    _reject_complex_amgx(val, "val")
+    _reject_complex_amgx(b, "b")
     if not val.is_cuda or not b.is_cuda:
         raise RuntimeError(
             "AmgX backend requires CUDA tensors; got "
@@ -248,7 +267,10 @@ def amgx_solve(val: Tensor, row: Tensor, col: Tensor,
                                          config_str=config_str)
 
     if return_info:
-        x, info = solver._solver.solve(b, return_info=True)
+        from .._materialize import materialize_tensor
+        x, info = solver._solver.solve(
+            materialize_tensor(b.detach(), contiguous=True), return_info=True
+        )
         return x, {
             "iter_count": info.iter_count,
             "residual": info.residual,
@@ -290,6 +312,7 @@ def amgx_preconditioner(val: Tensor, row: Tensor, col: Tensor,
     cleared; :func:`torch_sla.amg` returns an object that owns its solver
     instead.
     """
+    _reject_complex_amgx(val, "val")
     if (method == "amg" and preconditioner == "amg" and tol is None
             and maxiter is None):
         from ..multigrid import _amgx_config_string

@@ -11,8 +11,6 @@ both devices. ``backend="pardiso"`` factorises a symmetric / Hermitian positive
 definite CPU matrix with Intel oneMKL PARDISO's Cholesky instead (optional).
 """
 
-import weakref
-
 import numpy as np
 import torch
 from torch.autograd.function import Function
@@ -82,7 +80,8 @@ def _check_pattern(values, row, col, n):
 
 def _superlu_solve(lu, B, adjoint, n, device, dtype):
     """``X = A^{-1} B`` (or ``A^{-H} B``) with SuperLU factors; ``B`` / ``X`` as ``[K, n]``."""
-    Bn = B.detach().resolve_conj().resolve_neg().cpu().numpy()      # [K, n]
+    from ._materialize import to_numpy
+    Bn = to_numpy(B)      # [K, n]
     Xn = lu.solve(np.asfortranarray(Bn.T), trans="H" if adjoint else "N")
     Xn = np.asarray(Xn).reshape(n, -1)
     return torch.from_numpy(np.ascontiguousarray(Xn.T)).to(device=device, dtype=dtype)
@@ -91,6 +90,7 @@ def _superlu_solve(lu, B, adjoint, n, device, dtype):
 def _csc_relative_residual(A, dtype, B, X, adjoint):
     """``max_j rho_j`` (see :mod:`torch_sla.accuracy`) for a SciPy matrix ``A`` of
     torch dtype ``dtype``, ``B`` / ``X`` as ``[K, n]``; computed on the CPU."""
+    from ._materialize import to_numpy
     with torch.no_grad():
         work = _acc._promoted(torch.empty(0, dtype=dtype), B, X)
         Bc = B.detach().to(device="cpu", dtype=work)
@@ -98,7 +98,7 @@ def _csc_relative_residual(A, dtype, B, X, adjoint):
         if Bc.shape[0] == 0:
             return 0.0
         op = A.conj().transpose() if adjoint else A
-        Xn = Xc.resolve_conj().resolve_neg().numpy()
+        Xn = to_numpy(Xc)
         AX = torch.from_numpy(np.ascontiguousarray(np.asarray(op @ Xn.T).T)).to(work)
         return _acc.relative_residual(Bc, Xc, AX)
 
@@ -250,8 +250,9 @@ class _ScipyCore(_Core):
 
     def __init__(self, values, row, col, n, matrix_type):
         super().__init__(row, col, n, values.dtype, values.device, matrix_type)
-        self._row_np = self.row.cpu().numpy()
-        self._col_np = self.col.cpu().numpy()
+        from ._materialize import to_numpy
+        self._row_np = to_numpy(self.row)
+        self._col_np = to_numpy(self.col)
         self.lu = None
         self.A = None
         self.csc_nnz = None
@@ -261,7 +262,8 @@ class _ScipyCore(_Core):
     def _factor(self, values):
         import scipy.sparse as sp
         import scipy.sparse.linalg as spla
-        v = values.detach().resolve_conj().resolve_neg().cpu().numpy()
+        from ._materialize import to_numpy
+        v = to_numpy(values)
         A = sp.coo_matrix((v, (self._row_np, self._col_np)), shape=(self.n, self.n)).tocsc()
         A.sum_duplicates()
         self.lu = spla.splu(A)
@@ -325,8 +327,9 @@ class _PardisoCore(_Core):
         super().__init__(row, col, n, values.dtype, values.device, matrix_type)
         from .backends import pardiso_backend as _pd
         self._pd = _pd
-        self._row_np = self.row.numpy()
-        self._col_np = self.col.numpy()
+        from ._materialize import to_numpy
+        self._row_np = to_numpy(self.row)
+        self._col_np = to_numpy(self.col)
         self.factor = None
         self.A = None
         A, upper = self._upper(values)
@@ -335,7 +338,8 @@ class _PardisoCore(_Core):
         self.generation = 1
 
     def _upper(self, values):
-        v = values.detach().resolve_conj().resolve_neg().cpu().numpy()
+        from ._materialize import to_numpy
+        v = to_numpy(values)
         return self._pd.upper_triangle(v, self._row_np, self._col_np, self.n)
 
     def solve(self, B, adjoint, generation):
@@ -343,7 +347,8 @@ class _PardisoCore(_Core):
         factor = self.factor            # a local reference: free() may run concurrently
         if factor is None:
             raise RuntimeError(_FREED)
-        Xn = factor.solve(B.detach().resolve_conj().resolve_neg().cpu().numpy())
+        from ._materialize import to_numpy
+        Xn = factor.solve(to_numpy(B))
         return torch.from_numpy(Xn).to(device=self.device, dtype=self.dtype)
 
     def residual(self, B, X, adjoint, generation):
@@ -421,11 +426,12 @@ class _FallbackCore:
                 raise RuntimeError(_FREED)
             generation = owner.generation
             engine = owner.engine
+            from ._materialize import to_numpy
             with _nvb._plain_tensors():
                 # copies: on host tensors .cpu().numpy() would alias the engine's buffers
-                crow = engine.crow.detach().to("cpu", copy=True).numpy().astype(np.int64)
-                ccol = engine.ccol.detach().to("cpu", copy=True).numpy().astype(np.int64)
-                cval = engine.cval.detach().to("cpu", copy=True).numpy()
+                crow = to_numpy(engine.crow, copy=True).astype(np.int64)
+                ccol = to_numpy(engine.ccol, copy=True).astype(np.int64)
+                cval = to_numpy(engine.cval, copy=True)
             row, col = owner.row, owner.col
         n = owner.n
         A = sp.csr_matrix((cval, ccol, crow), shape=(n, n)).tocsc()
@@ -802,7 +808,6 @@ class SparseFactorization:
         self.matrix_type = mtype
         self.backend = bk
         self._values = values if values.requires_grad else None
-        self._remember_pattern(A.row_indices, A.col_indices)
 
     # ------------------------------------------------------------------ #
     @property
@@ -950,8 +955,9 @@ class SparseFactorization:
         if self.dtype.is_complex and not B.dtype.is_complex:
             return self._apply(core, B.to(self.dtype), adjoint, generation)
         if not self.dtype.is_complex and B.dtype.is_complex:
+            from ._materialize import materialize_tensor
             K = B.shape[0]
-            R = B.resolve_conj().resolve_neg()
+            R = materialize_tensor(B)
             X2 = self._apply(core, torch.cat([R.real, R.imag], dim=0), adjoint, generation)
             return torch.complex(X2[:K], X2[K:])
         return self._apply(core, B, adjoint, generation)
@@ -1050,7 +1056,6 @@ class SparseFactorization:
         if self.freed:
             raise RuntimeError("refactor() on a freed SparseFactorization")
         from .sparse_tensor import SparseTensor
-        new_row = new_col = None
         if isinstance(values, SparseTensor):
             sp = values
             if sp.is_batched or sp.is_block:
@@ -1063,7 +1068,6 @@ class SparseFactorization:
                 raise ValueError(f"refactor() needs values on {self.device}, got {sp.device}")
             if not self._same_pattern(sp.row_indices, sp.col_indices):
                 raise ValueError("refactor() needs a matrix with the pattern of the factorised one")
-            new_row, new_col = sp.row_indices, sp.col_indices
             values = sp.values
         if not isinstance(values, torch.Tensor):
             raise TypeError(f"values must be a torch.Tensor or SparseTensor, got {type(values).__name__}")
@@ -1079,23 +1083,9 @@ class SparseFactorization:
         self._relative_residual = float("nan")
         self._core.refactor(values)
         self._values = values if values.requires_grad else None
-        if new_row is not None:
-            self._remember_pattern(new_row, new_col)
         return self
 
-    def _remember_pattern(self, row, col):
-        if _nvb._is_inference(row) or _nvb._is_inference(col):
-            self._row_ref = self._col_ref = None
-            self._row_version = self._col_version = None
-        else:
-            self._row_ref, self._col_ref = weakref.ref(row), weakref.ref(col)
-            self._row_version, self._col_version = row._version, col._version
-
     def _same_pattern(self, row, col):
-        if (self._row_ref is not None and not _nvb._is_inference(row) and not _nvb._is_inference(col)
-                and self._row_ref() is row and self._col_ref() is col
-                and row._version == self._row_version and col._version == self._col_version):
-            return True
         core = self._core
         if not (isinstance(row, torch.Tensor) and isinstance(col, torch.Tensor)):
             return False
@@ -1105,8 +1095,9 @@ class SparseFactorization:
             return False                       # bool and floating-point indices included
         if row.device != core.device or col.device != core.device:
             return False
-        return bool(torch.equal(row.to(torch.int64), core.row)
-                    and torch.equal(col.to(torch.int64), core.col))
+        with torch.no_grad():
+            return bool(torch.equal(row.to(torch.int64), core.row)
+                        and torch.equal(col.to(torch.int64), core.col))
 
     # ------------------------------------------------------------------ #
     def free(self):

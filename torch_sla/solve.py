@@ -621,12 +621,15 @@ def solve(
 
     Notes
     -----
-    The gradients of the PyTorch and PyAMG backends can be differentiated
-    again (``create_graph=True``, Hessian-vector products): their backward
-    pass solves the adjoint system with the same differentiable solve. The
-    SciPy backend solves it outside the graph, and differentiating its
-    gradients raises ``RuntimeError``. The other backends (cuDSS, AmgX,
-    STRUMPACK) do not support second derivatives yet.
+    The gradients of ``backend="pytorch"`` (every method, with or without a
+    preconditioner), ``backend="pyamg"`` and ``backend="pardiso"`` can be
+    differentiated again (``create_graph=True``, Hessian-vector products):
+    their backward pass solves the adjoint system with a differentiable solve.
+    :meth:`SparseTensor.factorize` + ``.solve()`` also supports second
+    derivatives on all of its backends (``scipy``, ``cudss``, ``pardiso``).
+    The ``scipy``, ``cudss``, ``amgx`` and ``strumpack`` backends of ``solve``
+    solve the adjoint system outside the autograd graph, so differentiating
+    their gradients a second time raises ``RuntimeError``.
 
     Examples
     --------

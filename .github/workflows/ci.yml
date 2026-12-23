@@ -30,6 +30,7 @@ jobs:
         pip install numpy scipy
         pip install -e ".[test]" || pip install -e .
         pip install pytest
+        if [ "${{ matrix.python-version }}" = "3.12" ]; then pip install safetensors; fi
 
     - name: Run eigenvalue regression tests
       run: python -m pytest tests/eigen/ -v --tb=short
@@ -46,6 +47,7 @@ jobs:
       run: |
         pip install "mkl>=2024,<2027"
         python -m pytest tests/backends/test_pardiso_backend.py -v --tb=short -rs
+        python -m pytest tests/solvers/test_second_derivatives.py -k pardiso -v --tb=short -rs
 
     # The suite above runs without PyAMG (the PyAMG solver-cache tests skip);
     # this step runs them against real PyAMG on CPU.
@@ -54,4 +56,6 @@ jobs:
       run: |
         pip install pyamg
         python -m pytest tests/solvers/test_solver_cache.py -v --tb=short -rs
+        python -m pytest tests/solvers/test_second_derivatives.py -k pyamg -v --tb=short -rs
+        python -m pytest tests/solvers/test_callable_preconditioner.py -k test_amg_object_as_callable_preconditioner -v --tb=short -rs
 

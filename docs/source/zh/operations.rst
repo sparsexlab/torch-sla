@@ -912,6 +912,9 @@ distributed solve
 
 **可用于** :class:`~torch_sla.DSparseTensor`。最小二乘变体:
 :meth:`~torch_sla.DSparseTensor.lsqr`、:meth:`~torch_sla.DSparseTensor.lsmr`。
+若原地修改了 ``D._local_tensor``,需在所有 rank 上集体调用
+:func:`~torch_sla.distributed.invalidate_precond_cache`,以清空本地 CSR、
+预处理子及全局视图缓存。
 
 **API** :meth:`~torch_sla.DSparseTensor.solve`。
 

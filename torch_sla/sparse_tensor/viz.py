@@ -40,9 +40,10 @@ def spy(
     else:
         vals = self.values
 
-    row = self.row_indices.cpu().numpy()
-    col = self.col_indices.cpu().numpy()
-    vals_np = vals.abs().cpu().numpy()
+    from .._materialize import to_numpy
+    row = to_numpy(self.row_indices)
+    col = to_numpy(self.col_indices)
+    vals_np = to_numpy(vals.abs())
     M, N = self.sparse_shape
 
     created_fig = False

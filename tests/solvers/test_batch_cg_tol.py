@@ -114,6 +114,44 @@ def test_batch_same_layout_explicit_rtol_takes_effect_forward_and_backward(metho
     assert rel_gb < 1e-10, f"{method} backward b grad rel err {rel_gb:.2e} >= 1e-10"
 
 
+@pytest.mark.parametrize("method", ["cg", "bicgstab"])
+def test_batch_same_layout_explicit_rtol_second_derivative(method):
+    """Explicit rtol is forwarded through recursive apply for second derivatives."""
+    val0, row, col, shape, b0 = _tridiag_batch(n=200, batch_size=2, scale_b=1.0)
+    g = torch.Generator().manual_seed(123)
+    dv = torch.randn(val0.shape, generator=g, dtype=torch.float64)
+    db = torch.randn(b0.shape, generator=g, dtype=torch.float64)
+
+    # Dense autograd reference HVP
+    n = shape[0]
+    val_r = val0.clone().requires_grad_(True)
+    b_r = b0.clone().requires_grad_(True)
+    xs_r = []
+    for i in range(2):
+        A_i = torch.zeros((n, n), dtype=torch.float64).index_put(
+            (row, col), val_r[i], accumulate=True
+        )
+        xs_r.append(torch.linalg.solve(A_i, b_r[i]))
+    x_r = torch.stack(xs_r, dim=0)
+    gv_r, gb_r = torch.autograd.grad(0.5 * (x_r ** 2).sum(), (val_r, b_r), create_graph=True)
+    hv_ref, hb_ref = torch.autograd.grad((gv_r * dv).sum() + (gb_r * db).sum(), (val_r, b_r))
+
+    # Sparse with tight rtol=1e-12: dropping rtol on recursive apply falls back
+    # to 1e-6 and produces HVP error ~1e-6 (well above 1e-9).
+    val = val0.clone().requires_grad_(True)
+    b = b0.clone().requires_grad_(True)
+    x = spsolve_batch_same_layout(
+        val, row, col, shape, b, method=method, atol=1e-14, rtol=1e-12, maxiter=10000
+    )
+    gv, gb = torch.autograd.grad(0.5 * (x ** 2).sum(), (val, b), create_graph=True)
+    hv, hb = torch.autograd.grad((gv * dv).sum() + (gb * db).sum(), (val, b))
+
+    rel_hv = (hv - hv_ref).norm().item() / hv_ref.norm().item()
+    rel_hb = (hb - hb_ref).norm().item() / hb_ref.norm().item()
+    assert rel_hv < 1e-9, f"{method} 2nd-deriv val HVP rel err {rel_hv:.2e} >= 1e-9"
+    assert rel_hb < 1e-9, f"{method} 2nd-deriv b HVP rel err {rel_hb:.2e} >= 1e-9"
+
+
 def test_parallel_batch_solver_forwards_rtol():
     """ParallelBatchSolver.solve forwards rtol to spsolve_batch_same_layout."""
     val_batch, row, col, shape, b_batch = _tridiag_batch(n=150, batch_size=2, scale_b=1e2)

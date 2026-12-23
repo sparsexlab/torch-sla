@@ -77,6 +77,19 @@ Scatter / gather 在全局向量与分片布局之间来回搬运:
 每个分布式结果都是\ *与 rank 无关*\ 的:无论 world size 或分区方法如何,都得到
 相同的全局解、特征值或分量标注。
 
+.. note::
+
+   ``DSparseTensor`` **的复数输入支持**：``D @ x``、``D.solve`` 的
+   ``cg`` / ``pcg``、``bicgstab``、``gmres``、``fgmres``、``lsqr``、``lsmr``
+   （配合 ``none``、``block_jacobi``、``polynomial``、``neumann`` 或可调用
+   预条件子）、``D.nonlinear_solve`` （含 ``adjoint_dLdu``）、``D.logdet``、
+   ``D.eigsh`` 以及汇聚回退方法均支持复数张量。``method="minres"`` 以及仅支持
+   实数的预条件子 ``jacobi``、``jacobi_l1``、``ssor``、``amg``、``pyamg``、
+   ``amgx``、``torch_amgx`` 在入口处对复数输入抛出 ``TypeError`` 并提示可用替代方案。
+   基于 ``safetensors`` 的持久化方法（ ``DSparseTensor.save`` /
+   ``save_dsparse`` / ``save_sparse_sharded`` ）同样对复数张量抛出
+   ``TypeError``；请分别保存实部与虚部或改用 ``save_mtx``。
+
 .. code-block:: python
 
    b = D.scatter(global_b)
@@ -155,3 +168,29 @@ SpMV。这使每个 rank 的内存和计算都正比于它在矩阵中所占的�
 :meth:`~torch_sla.DSparseTensor.save` / :meth:`~torch_sla.DSparseTensor.load`
 以及函数式的 :func:`~torch_sla.save_distributed` /
 :func:`~torch_sla.load_partition` 处理。
+
+实例级缓存与原地修改
+--------------------
+
+为了避免分布式 Krylov 迭代中出现主机同步或重复的 CSR 转换,
+:class:`~torch_sla.DSparseTensor` 会在实例上缓存本地 CSR / 转置 CSR 的 matvec
+表示、各 rank 预处理子因子(block-Jacobi / SSOR 的本区块、PyAMG 层级结构、
+AmgX 求解器)以及集合全局视图(``full_tensor``、``global_nnz``)。
+
+在多次求解之间应将 ``DSparseTensor`` 视为不可变对象;如果确需原地修改
+``D._local_tensor`` 或 ``D.values``\ (``D.values`` 与
+``D._local_tensor.values`` 共享底层张量),必须在下一次矩阵—向量乘、求解或
+结构性查询之前,在\ **所有 rank 上集体调用**
+:func:`~torch_sla.distributed.invalidate_precond_cache`:
+
+.. code-block:: python
+
+   from torch_sla.distributed import invalidate_precond_cache
+
+   D.values.mul_(2.0)            # 与 D._local_tensor.values 别名同一张量
+   invalidate_precond_cache(D)   # 清空 CSR、预处理子及全局视图缓存
+
+由于 ``D._spec.placement.partition`` 不会被重建,原地修改稀疏模式仅在保持原有
+分区与 halo 拓扑不变的前提下有效。所有 rank 必须一同调用
+``invalidate_precond_cache(D)``,以确保跨 mesh 的集合缓存(如 ``full_tensor``
+和 ``global_nnz``)保持一致。
