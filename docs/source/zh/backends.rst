@@ -105,6 +105,14 @@ dtype、问题规模以及已安装的可选依赖来选择。
      粗化仅支持实数，遇到复数输入会抛出 ``TypeError``。当
      ``preconditioner="auto"`` 为大规模病态复数矩阵选择 AMG 时，会自动启用
      smoothed aggregation。
+   - ``backend="amgx"`` （ ``amgx_solve`` 、 ``amgx_preconditioner`` 、
+     ``amg(..., backend="amgx")`` ）仅支持实数 ``float32`` / ``float64`` 输入，
+     遇到复数输入会在入口处抛出 ``TypeError`` ；复数 CUDA 矩阵请改用
+     ``backend="cudss"`` 或 ``backend="pytorch"`` 。
+   - ``safetensors`` 写入函数（ ``save_sparse`` 、 ``save_dsparse`` 、
+     ``save_sparse_sharded`` ）仅支持实数/整数张量，遇到复数输入会在入口处抛出
+     ``TypeError`` ；请分别保存实部与虚部，或改用 Matrix Market 格式
+     （ ``save_mtx`` / ``load_mtx`` ）。
 
 .. note::
 

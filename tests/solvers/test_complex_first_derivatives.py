@@ -1177,15 +1177,138 @@ def test_lazy_conj_and_neg_views_across_entry_points(view_kind, tmp_path):
         A_hpd_dense = _to_dense(v_hpd_view.resolve_conj().resolve_neg(), r_hpd, c_hpd, (4, 4))
         torch.testing.assert_close(x_amg, torch.linalg.solve(A_hpd_dense, b_phys), rtol=1e-7, atol=1e-7)
 
-    # 9. I/O: save_mtx (and save_sparse if safetensors installed)
+    # 9. I/O: Matrix Market (.mtx) supports complex round-trip cleanly
+    from torch_sla import load_mtx
+
     mtx_path = tmp_path / f"mat_{view_kind}.mtx"
     save_mtx(A_view, mtx_path)
     assert mtx_path.exists() and mtx_path.stat().st_size > 0
-    try:
-        from torch_sla import load_sparse, save_sparse
-        st_path = tmp_path / f"mat_{view_kind}.safetensors"
-        save_sparse(A_view, st_path)
-        A_loaded = load_sparse(st_path)
-        torch.testing.assert_close(A_loaded.to_dense(), A_dense, rtol=1e-12, atol=1e-12)
-    except ImportError:
-        pass
+    A_mtx = load_mtx(mtx_path)
+    torch.testing.assert_close(A_mtx.to_dense(), A_dense, rtol=1e-12, atol=1e-12)
+
+
+def test_safetensors_io_complex_refused_and_real_lazy_views(tmp_path):
+    """Safetensors writers (``save_sparse``, ``save_dsparse``,
+    ``save_sparse_sharded``) cleanly refuse complex inputs at entry with
+    ``TypeError`` and round-trip real tensors including lazy negative views."""
+    pytest.importorskip("safetensors", reason="safetensors not installed")
+    from torch_sla import (
+        DSparseTensor,
+        load_dsparse,
+        load_sparse,
+        save_dsparse,
+        save_sparse,
+        save_sparse_sharded,
+    )
+    from torch_sla.partition import Partition
+
+    def _make_single_rank_dsparse(A_st):
+        n = int(A_st.shape[0])
+        part = Partition(
+            partition_id=0,
+            local_nodes=torch.arange(n, dtype=torch.int64),
+            owned_nodes=torch.arange(n, dtype=torch.int64),
+            halo_nodes=torch.empty(0, dtype=torch.int64),
+            neighbor_partitions=[],
+            send_indices={},
+            recv_indices={},
+            global_to_local=torch.arange(n, dtype=torch.int64),
+            local_to_global=torch.arange(n, dtype=torch.int64),
+        )
+        return DSparseTensor.from_sparse_local(
+            A_st, mesh=None, partition=part, axis=0, global_shape=A_st.sparse_shape
+        )
+
+    # 1. Every safetensors writer refuses complex64 & complex128 with TypeError
+    for cdt in (torch.complex64, torch.complex128):
+        val_c = torch.tensor([2.0 + 1.0j, 3.0 - 0.5j], dtype=cdt)
+        A_c = SparseTensor(val_c, torch.tensor([0, 1]), torch.tensor([0, 1]), (2, 2))
+        D_c = _make_single_rank_dsparse(A_c)
+
+        with pytest.raises(TypeError, match="save_sparse.*complex"):
+            save_sparse(A_c, tmp_path / f"bad_{cdt}.safetensors")
+        with pytest.raises(TypeError, match="save_sparse.*complex"):
+            A_c.save(tmp_path / f"bad_m_{cdt}.safetensors")
+        with pytest.raises(TypeError, match="save_dsparse.*complex"):
+            save_dsparse(D_c, tmp_path / f"bad_d_{cdt}")
+        with pytest.raises(TypeError, match="save_dsparse.*complex"):
+            D_c.save(tmp_path / f"bad_dm_{cdt}")
+        with pytest.raises(TypeError, match="save_sparse_sharded.*complex"):
+            save_sparse_sharded(A_c, tmp_path / f"bad_s_{cdt}", num_partitions=2)
+        with pytest.raises(TypeError, match="save_sparse_sharded.*complex"):
+            A_c.save_distributed(tmp_path / f"bad_sm_{cdt}", num_partitions=2)
+
+    # 2. Real tensors including lazy torch._neg_view round-trip cleanly
+    val_r = torch.tensor([2.5, -1.25, 3.75], dtype=torch.float64)
+    val_neg = torch._neg_view(val_r)
+    A_neg = SparseTensor(
+        val_neg, torch.tensor([0, 0, 1]), torch.tensor([0, 1, 1]), (2, 2)
+    )
+    sp_path = tmp_path / "real_neg.safetensors"
+    save_sparse(A_neg, sp_path)
+    A_loaded = load_sparse(sp_path)
+    torch.testing.assert_close(A_loaded.to_dense(), A_neg.to_dense(), rtol=0, atol=0)
+
+    D_neg = _make_single_rank_dsparse(A_neg)
+    d_dir = tmp_path / "real_neg_dsparse"
+    save_dsparse(D_neg, d_dir, rank=0)
+    D_loaded = load_dsparse(d_dir, rank=0, target_world_size=1)
+    torch.testing.assert_close(
+        D_loaded._local_tensor.to_dense(), A_neg.to_dense(), rtol=0, atol=0
+    )
+
+    sh_dir = tmp_path / "real_neg_sharded"
+    save_sparse_sharded(A_neg, sh_dir, num_partitions=2)
+    D_sh_loaded = load_dsparse(sh_dir, target_world_size=1)
+    torch.testing.assert_close(
+        D_sh_loaded._local_tensor.to_dense(), A_neg.to_dense(), rtol=0, atol=0
+    )
+
+
+def test_amgx_refuses_complex_all_routes(monkeypatch):
+    """Every route reaching AmgX refuses complex64/complex128 at entry with
+    ``TypeError`` before calling into ``torch-amgx``."""
+    from torch_sla.backends import amgx_backend
+    from torch_sla.backends.amgx_backend import (
+        AmgXSolver,
+        amgx_preconditioner,
+        amgx_solve,
+    )
+
+    def _forbid_extension(*args, **kwargs):
+        raise AssertionError("torch-amgx extension must not be called for complex inputs")
+
+    monkeypatch.setattr(amgx_backend, "_load_torch_amgx", _forbid_extension)
+    monkeypatch.setattr(amgx_backend, "is_amgx_available", lambda: True)
+    import torch_sla.linear_solve as _ls
+    monkeypatch.setattr(_ls, "is_amgx_available", lambda: True)
+
+    row, col, _, _, v_gen, _, b_c = _tridiag_complex(4)
+    for cdt in (torch.complex64, torch.complex128):
+        vc = v_gen.to(cdt)
+        bc = b_c.to(cdt)
+        Ac = SparseTensor(vc, row, col, (4, 4))
+
+        with pytest.raises(TypeError, match="amgx.*real"):
+            spsolve(vc, row, col, (4, 4), bc, backend="amgx")
+        with pytest.raises(TypeError, match="amgx.*real"):
+            solve(Ac, bc, backend="amgx")
+        with pytest.raises(TypeError, match="amgx.*real"):
+            Ac.solve(bc, backend="amgx")
+        with pytest.raises(TypeError, match="amgx.*real"):
+            Ac.solve_batch(vc.unsqueeze(0), bc.unsqueeze(0), backend="amgx")
+        with pytest.raises(TypeError, match="amgx.*real"):
+            amgx_solve(vc, row, col, (4, 4), bc)
+        with pytest.raises(TypeError, match="amgx.*real"):
+            amgx_preconditioner(vc, row, col, (4, 4))
+        with pytest.raises(TypeError, match="amgx.*real"):
+            AmgXSolver.from_coo(vc, row, col, (4, 4), config_str="config_version=2")
+
+        # Direct AmgXSolver.solve refusal on complex b and complex x0
+        fake = object.__new__(AmgXSolver)
+        fake._is_setup = True
+        fake._solver = _forbid_extension
+        with pytest.raises(TypeError, match="amgx.*real"):
+            fake.solve(bc)
+        with pytest.raises(TypeError, match="amgx.*real"):
+            fake.solve(torch.ones(4, dtype=torch.float64), x0=bc)

@@ -92,7 +92,10 @@ eigenvalue or component labelling regardless of world size or partition method.
    ``method="minres"`` and the real-only preconditioners ``jacobi``,
    ``jacobi_l1``, ``ssor``, ``amg``, ``pyamg``, ``amgx``, and ``torch_amgx``
    refuse complex inputs at entry with a ``TypeError`` naming supported
-   alternatives.
+   alternatives. Safetensors persistence (``DSparseTensor.save`` /
+   ``save_dsparse`` / ``save_sparse_sharded``) likewise refuses complex
+   tensors with ``TypeError``; save real and imaginary parts separately or use
+   ``save_mtx``.
 
 .. code-block:: python
 

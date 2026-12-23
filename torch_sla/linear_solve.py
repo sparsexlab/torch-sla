@@ -1088,6 +1088,12 @@ def spsolve(
     # AmgX backend (Linux + Windows + NVIDIA CUDA only)
     # ========================================================================
     elif backend == "amgx":
+        if val.is_complex() or b.is_complex():
+            raise TypeError(
+                f"backend='amgx' only supports real float32/float64 inputs, got "
+                f"val.dtype={val.dtype}, b.dtype={b.dtype}; use backend='cudss' "
+                "or backend='pytorch' for complex matrices."
+            )
         if not val.is_cuda:
             raise ValueError("AmgX backend requires CUDA tensors")
         if not is_amgx_available():

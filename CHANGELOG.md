@@ -122,6 +122,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     - `scipy` backend `method="minres"` on complex inputs: cleanly refuses
       with `TypeError` on SciPy `< 1.18` (whose `scipy.sparse.linalg.minres`
       only supported real symmetric matrices).
+    - `backend="amgx"` (`spsolve`, `solve`, `solve_batch`, `amgx_solve`,
+      `amgx_preconditioner`, `AmgXSolver`): cleanly refuses complex inputs at
+      entry with `TypeError` before calling the `torch-amgx` extension.
+    - `safetensors` persistence writers (`save_sparse`, `save_dsparse`,
+      `save_sparse_sharded`, since 0.1.0): cleanly refuse complex inputs at
+      entry with `TypeError` (previously crashed with `KeyError` inside
+      `safetensors`), recommending saving real/imaginary parts separately or
+      using `save_mtx` / `torch.save`. Real tensors (including lazy negative
+      views) continue to save and load unchanged.
     - `SparseTensor.eigs()` and `scipy_eigs` (since 0.1.0): previously routed
       non-Hermitian complex matrices through Hermitian `EigshAdjoint` and took
       `.real` in `scipy_eigs`, silently dropping imaginary parts; now dispatches

@@ -39,6 +39,16 @@ def _ensure_safetensors():
         )
 
 
+def _reject_complex_safetensors(dtype: torch.dtype, fn_name: str) -> None:
+    """Refuse complex dtypes cleanly before calling safetensors.save_file."""
+    if dtype.is_complex:
+        raise TypeError(
+            f"{fn_name} cannot store complex dtype {dtype} because safetensors "
+            "only supports real/integer tensors; save real and imaginary parts "
+            "separately or use Matrix Market format (save_mtx) / torch.save."
+        )
+
+
 # =============================================================================
 # Matrix Market (.mtx) Format
 # =============================================================================
@@ -316,6 +326,7 @@ def save_sparse(
     
     if not isinstance(tensor, SparseTensor):
         raise TypeError(f"Expected SparseTensor, got {type(tensor)}")
+    _reject_complex_safetensors(tensor.values.dtype, "save_sparse")
     
     from ._materialize import materialize_tensor
     # Prepare tensors dict
@@ -473,6 +484,7 @@ def save_dsparse(tensor: "DSparseTensor", directory: Union[str, Path],
 
     if not isinstance(tensor, DSparseTensor):
         raise TypeError(f"Expected DSparseTensor, got {type(tensor).__name__}")
+    _reject_complex_safetensors(tensor.dtype, "save_dsparse")
 
     if rank is None:
         try:
@@ -697,6 +709,7 @@ def save_sparse_sharded(tensor: "SparseTensor", directory: Union[str, Path],
 
     if tensor.is_batched:
         raise ValueError("save_sparse_sharded does not support batched SparseTensor")
+    _reject_complex_safetensors(tensor.values.dtype, "save_sparse_sharded")
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)

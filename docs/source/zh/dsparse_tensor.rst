@@ -86,6 +86,9 @@ Scatter / gather 在全局向量与分片布局之间来回搬运:
    ``D.eigsh`` 以及汇聚回退方法均支持复数张量。``method="minres"`` 以及仅支持
    实数的预条件子 ``jacobi``、``jacobi_l1``、``ssor``、``amg``、``pyamg``、
    ``amgx``、``torch_amgx`` 在入口处对复数输入抛出 ``TypeError`` 并提示可用替代方案。
+   基于 ``safetensors`` 的持久化方法（ ``DSparseTensor.save`` /
+   ``save_dsparse`` / ``save_sparse_sharded`` ）同样对复数张量抛出
+   ``TypeError``；请分别保存实部与虚部或改用 ``save_mtx``。
 
 .. code-block:: python
 

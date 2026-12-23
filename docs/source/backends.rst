@@ -107,6 +107,14 @@ The current backend lineup and what each supports:
      Ruge-Stuben coarsening is real-only and raises ``TypeError`` on complex
      inputs. ``preconditioner="auto"`` automatically selects smoothed
      aggregation when choosing AMG for a large ill-conditioned complex matrix.
+   - ``backend="amgx"`` (``amgx_solve``, ``amgx_preconditioner``,
+     ``amg(..., backend="amgx")``) only supports real ``float32`` / ``float64``
+     inputs and refuses complex inputs at entry with ``TypeError``; use
+     ``backend="cudss"`` or ``backend="pytorch"`` for complex CUDA matrices.
+   - ``safetensors`` writers (``save_sparse``, ``save_dsparse``,
+     ``save_sparse_sharded``) only support real/integer tensors and refuse
+     complex inputs at entry with ``TypeError``; save real and imaginary parts
+     separately or use Matrix Market format (``save_mtx`` / ``load_mtx``).
 
 .. note::
 
