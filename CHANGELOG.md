@@ -96,15 +96,27 @@ ordered most serious first:
     non-symmetric / non-Hermitian input and for `which="LI"` / `"SI"` on
     symmetric / Hermitian input, and raises `NotImplementedError` for
     non-symmetric / non-Hermitian `n > 1024` on CUDA or with
-    `requires_grad=True` (previously returned real floats in 0.5.0). Real
-    symmetric `SparseTensor.eigs()` with a valid `which` (`"LM"`, `"SM"`,
-    `"LA"`, `"SA"`, `"LR"`, `"SR"`) still dispatches to `eigsh()` and is
-    unchanged in `float32` / `float64`.
+    `requires_grad=True` (previously returned real floats in 0.5.0).
+  - *`SparseTensor.eigs()` on real symmetric and complex Hermitian matrices:*
+    dispatches to `eigsh()` and keeps the real dtype (`float32` / `float64`).
+    For real symmetric matrices, `which` in `{"LM", "SM", "LA", "SA"}` (and
+    `"SR"` for `n <= 1024` or on CUDA) is unchanged. **`which="LR"` (affected
+    v0.1.0 through v0.5.0):** previously returned the smallest eigenvalues
+    instead of the largest for both real symmetric (`float32` / `float64`) and
+    complex Hermitian (`complex64` / `complex128`) matrices on CPU `n <= 1024`
+    and on CUDA (because `EigshAdjoint` treated any `which` outside
+    `("LM", "LA")` as smallest), and raised `KeyError: 'LR'` on CPU `n > 1024`
+    from **v0.3.1** through **v0.5.0** (as did `which="SR"` on CPU `n > 1024`).
+    `SparseTensor.eigs()` now maps `"LR"` to `"LA"` and `"SR"` to `"SA"` before
+    calling `eigsh()`, returning the largest eigenvalues for `"LR"` (and
+    smallest for `"SR"`, including CPU `n > 1024`) while keeping the real dtype
+    (`float32` / `float64`).
 - **Complex inputs: wrong forward values, wrong Wirtinger first derivatives,
   return-dtype changes, and explicit `TypeError` refusals.** (Real inputs
   affected by this release are called out individually in this section:
-  `det()`, distributed BiCGStab, `scipy_eigs` and non-symmetric
-  `SparseTensor.eigs()`, 2-D right-hand sides in `SparseSolveFunction`, and
+  `det()`, distributed BiCGStab, `scipy_eigs`, non-symmetric
+  `SparseTensor.eigs()`, symmetric `SparseTensor.eigs(..., which="LR")` (and
+  `"SR"` at `n > 1024`), 2-D right-hand sides in `SparseSolveFunction`, and
   lazily negated views.)
   - *Wrong forward values and first derivatives fixed (affected released
     versions noted per path, through v0.5.0):*
