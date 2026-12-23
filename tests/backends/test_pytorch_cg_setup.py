@@ -166,12 +166,26 @@ class TestCachedSparseMatrixFastPath:
 
         monkeypatch.setattr(torch.Tensor, "amin", fail_amin)
         assert not _is_sorted_unique_coo(col, row, *shape)
+        # Inversion ONLY on the very last pair inside the prefix (index 2 -> 3):
+        # catches any off-by-one shortening of _CSR_PREFIX_CHUNK.
+        r_last, c_last = row.clone(), col.clone()
+        r_last[2], r_last[3] = r_last[3].item(), r_last[2].item()
+        c_last[2], c_last[3] = c_last[3].item(), c_last[2].item()
+        assert not _is_sorted_unique_coo(r_last, c_last, *shape)
         monkeypatch.setattr(torch.Tensor, "amin", orig_amin)
+
+        # Input shorter than or equal to the prefix (nnz <= _CSR_PREFIX_CHUNK)
+        # bypasses the prefix and is still checked exactly by the main loop.
+        assert _is_sorted_unique_coo(row[:3], col[:3], *shape)
+        assert not _is_sorted_unique_coo(col[:3], row[:3], *shape)
+        assert _is_sorted_unique_coo(row[:4], col[:4], *shape)
+
         # Inversion right across prefix boundary (index 3 and 4)
         r_b, c_b = row.clone(), col.clone()
         r_b[3], r_b[4] = r_b[4].item(), r_b[3].item()
         c_b[3], c_b[4] = c_b[4].item(), c_b[3].item()
         assert not _is_sorted_unique_coo(r_b, c_b, *shape)
+
         # Out-of-bounds row in the middle (r[0] >= 0 and r[-1] < m still hold,
         # but monotonicity rejects it)
         assert not _is_sorted_unique_coo(
@@ -191,6 +205,26 @@ class TestCachedSparseMatrixFastPath:
             assert _is_sorted_unique_coo(row, col, *shape)
         finally:
             torch.use_deterministic_algorithms(prev_det)
+
+    def test_sorted_prefix_1024_with_later_inversion_and_duplicate(self):
+        # Unpatched _CSR_PREFIX_CHUNK (1024): first 1024 entries strictly sorted,
+        # defect right at boundary (1023 -> 1024) and well past prefix (1100 -> 1101).
+        val, row, col, shape = _spd_tridiag(400, torch.float64)
+        assert row.numel() > pb._CSR_PREFIX_CHUNK
+        assert _is_sorted_unique_coo(row, col, *shape)
+
+        for idx in (pb._CSR_PREFIX_CHUNK - 1, pb._CSR_PREFIX_CHUNK + 50):
+            r_inv, c_inv = row.clone(), col.clone()
+            r_inv[idx], r_inv[idx + 1] = r_inv[idx + 1].item(), r_inv[idx].item()
+            c_inv[idx], c_inv[idx + 1] = c_inv[idx + 1].item(), c_inv[idx].item()
+            assert not _is_sorted_unique_coo(r_inv, c_inv, *shape)
+            _assert_csr_bitwise_equal(_coo_to_csr(val, r_inv, c_inv, shape), _ref_csr(val, r_inv, c_inv, shape))
+
+            r_dup, c_dup = row.clone(), col.clone()
+            r_dup[idx + 1] = r_dup[idx]
+            c_dup[idx + 1] = c_dup[idx]
+            assert not _is_sorted_unique_coo(r_dup, c_dup, *shape)
+            _assert_csr_bitwise_equal(_coo_to_csr(val, r_dup, c_dup, shape), _ref_csr(val, r_dup, c_dup, shape))
 
     @pytest.mark.parametrize(
         "r,c",
