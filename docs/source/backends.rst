@@ -813,15 +813,77 @@ the loop's verdict while ``SolveInfo.residual`` is the true residual
 CG with one right-hand side also keeps the residual norms of its iterations in
 ``info.residual_norms``.
 
-The gradients of the PyTorch backend (every method, with or without a
-preconditioner) and of PyAMG can be differentiated again
-(``create_graph=True``, Hessian-vector products): the backward pass solves the
-adjoint system with the same differentiable solve, so the second derivatives
-come from the adjoint method too and the iterations are not differentiated
-through. The SciPy backend solves its adjoint system outside the graph:
-differentiating its gradients raises ``RuntimeError``. The other backends
-(cuDSS, AmgX, STRUMPACK) do not support second derivatives yet: do not
-differentiate their gradients.
+Second derivatives (``create_graph=True``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every differentiable operation in ``torch_sla`` either computes exact second
+derivatives (Hessian-vector products, ``gradgradcheck``) or raises
+``RuntimeError`` through every differentiation route (``.backward()``,
+``torch.autograd.grad``, ``allow_unused=True``, and losses that reach the same
+inputs by another path). First derivatives with ``create_graph=True`` still
+succeed on every path.
+
+.. list-table:: Second-derivative support by backend and operation
+   :header-rows: 1
+   :widths: 34 22 44
+
+   * - Backend / operation
+     - Second derivatives
+     - Mechanism / notes
+   * - ``solve`` / ``spsolve``, ``backend="pytorch"``
+     - Supported
+     - Differentiates the adjoint solve via ``SparseLinearSolvePyTorch`` (all methods, with or without a preconditioner).
+   * - ``solve`` / ``spsolve``, ``backend="pyamg"``
+     - Supported
+     - Differentiates the adjoint solve via ``SparseLinearSolvePyAMG`` (Ruge-Stuben and smoothed aggregation).
+   * - ``solve`` / ``spsolve``, ``backend="pardiso"``
+     - Supported
+     - Routes through :class:`~torch_sla.SparseFactorization` (reuses the Cholesky factors for the adjoint solve).
+   * - :meth:`SparseTensor.factorize` + ``.solve()`` (``scipy``, ``cudss``, ``pardiso``)
+     - Supported
+     - Differentiates the adjoint solve through the kept factors (``_FactorizationSolve``).
+   * - ``solve`` / ``spsolve``, ``backend="scipy"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph; use ``A.factorize(backend="scipy").solve(b)`` or ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
+   * - ``solve`` / ``spsolve``, ``backend="cudss"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph; use ``A.factorize(backend="cudss").solve(b)`` or ``backend="pytorch"`` / ``"pyamg"``.
+   * - ``solve`` / ``spsolve``, ``backend="amgx"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph.
+   * - ``solve`` / ``spsolve``, ``backend="strumpack"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph.
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` real; ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr`` real & complex)
+     - Supported
+     - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout`` (exact to arbitrary order).
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` complex, ``cudss_*``, ``strumpack``)
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph; use a supported PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
+   * - ``SparseTensor @ SparseTensor`` (real)
+     - Supported
+     - Recursive sparse-sparse backward (exact to arbitrary order, ``O(nnz)`` memory).
+   * - ``SparseTensor @ SparseTensor`` (complex)
+     - Raises ``RuntimeError``
+     - Complex sparse-sparse backward runs outside the autograd graph.
+   * - :func:`~torch_sla.galerkin_product`
+     - Raises ``RuntimeError``
+     - Sparse-sparse backward runs outside the autograd graph.
+   * - :func:`~torch_sla.vi_solve` (explicit differentiable ``jacobian_fn`` and built-in ``linear_solver``)
+     - Supported
+     - Differentiates the active-set implicit-function adjoint through the Jacobian and linear solve (under strict complementarity); a ``jacobian_fn`` that detaches ``u`` or ``params`` gives wrong higher derivatives for a nonlinear problem. Third and higher derivatives require a twice-differentiable ``linear_solver`` (``pytorch`` / ``pyamg`` / ``pardiso``).
+   * - :func:`~torch_sla.vi_solve` (``jacobian_fn=None`` or callable ``linear_solver``)
+     - Raises ``RuntimeError``
+     - Matrix-free Krylov / custom callable adjoint runs outside the autograd graph.
+   * - :func:`~torch_sla.nonlinear_solve`, ``SparseTensor.nonlinear_solve()``
+     - Raises ``RuntimeError``
+     - Implicit-function adjoint runs outside the autograd graph.
+   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``eigs()``, ``svd()``
+     - Raises ``RuntimeError``
+     - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``1x1`` ``eigsh()`` has a structurally constant eigenvector and stays exact to arbitrary order).
+   * - ``SparseTensor @ dense``, ``dense @ SparseTensor``, element-wise ops and reductions
+     - Supported
+     - Native PyTorch autograd.
 
 ----
 

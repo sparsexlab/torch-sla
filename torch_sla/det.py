@@ -313,18 +313,26 @@ class HutchLogDetAdjoint(torch.autograd.Function):
         # forward estimate's noise).
         gen = _make_gen((ctx.seed if ctx.seed is not None else 0) + 991)
 
-        grad_val = torch.zeros_like(val)
-        for _ in range(ctx.num_probes):
-            if ctx.distribution == "rademacher":
-                z_cpu = torch.randint(0, 2, (N,), dtype=torch.long,
-                                       generator=gen) * 2 - 1
-                z = z_cpu.to(device=device, dtype=dtype)
-            else:
-                z = torch.randn(N, dtype=dtype, generator=gen).to(device)
-            x = ctx.solve_fn(z)            # A^{-T} z
-            grad_val = grad_val + ctx.gather_fn(z, x)
+        with torch.no_grad():
+            grad_val = torch.zeros_like(val)
+            for _ in range(ctx.num_probes):
+                if ctx.distribution == "rademacher":
+                    z_cpu = torch.randint(0, 2, (N,), dtype=torch.long,
+                                           generator=gen) * 2 - 1
+                    z = z_cpu.to(device=device, dtype=dtype)
+                else:
+                    z = torch.randn(N, dtype=dtype, generator=gen).to(device)
+                x = ctx.solve_fn(z)            # A^{-T} z
+                grad_val = grad_val + ctx.gather_fn(z, x)
 
-        grad_val = grad_val * (grad_output / ctx.num_probes)
+            grad_val = grad_val * (grad_output / ctx.num_probes)
+
+        if torch.is_grad_enabled():
+            from .linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "logdet(method='hutchinson')", grad_val, val, grad_output,
+                reason="its backward pass solves the probe systems outside the autograd "
+                       "graph, so a second derivative (create_graph=True) would be wrong.")
         return (grad_val,) + (None,) * 10
 
 

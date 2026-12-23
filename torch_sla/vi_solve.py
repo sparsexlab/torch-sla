@@ -34,7 +34,7 @@ from torch import Tensor
 from torch.autograd import Function
 
 from ._line_search import bisection_line_search, resolve_line_search
-from .linear_solve import spsolve
+from .linear_solve import _first_derivative_only, spsolve
 
 __all__ = ["vi_solve", "VISolveAdjoint"]
 
@@ -339,23 +339,67 @@ class VISolveAdjoint(Function):
         residual_fn, jacobian_fn = cfg["residual_fn"], cfg["jacobian_fn"]
         need_lower, need_upper = ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         need_params = [is_t and ctx.needs_input_grad[4 + i] for i, is_t in enumerate(ctx.param_is_tensor)]
+
+        # Differentiable adjoint path (create_graph=True) when an explicit
+        # jacobian_fn and a built-in linear_solver backend are given: keeps
+        # u, *params, jacobian_fn(u, *params) and the adjoint solve in the
+        # graph so second derivatives with respect to bounds and parameters
+        # are exact for linear and nonlinear VIs alike (under strict
+        # complementarity). Fresh zero-leaf perturbations `dp` prevent
+        # torch.autograd.grad from traversing back into VISolveAdjointBackward
+        # on `u` during the first backward while preserving `u`'s live graph
+        # edges for the second backward.
+        if torch.is_grad_enabled() and jacobian_fn is not None and not callable(cfg["linear_solver"]):
+            rhs = torch.where(keep, grad_u, torch.zeros_like(grad_u))
+            val, row, col = _as_coo(jacobian_fn(u, *params), n)
+            rv, rr, rc = _reduced_coo(val, row, col, keep, n)
+            lam = _linear_solve(cfg, rv, rc, rr, n, rhs)  # transpose: swap row and col
+            lam = torch.where(keep, lam, torch.zeros_like(lam))
+
+            grads_params = [None] * len(params)
+            if any(need_params):
+                dps = [torch.zeros_like(p, requires_grad=True) if need else None
+                       for p, need in zip(params, need_params)]
+                p_in = [p + dp if dp is not None else p for p, dp in zip(params, dps)]
+                F = residual_fn(u, *p_in)
+                wrt = [dp for dp in dps if dp is not None]
+                g = torch.autograd.grad(F, wrt, grad_outputs=lam,
+                                        create_graph=True, allow_unused=True)
+                g_it = iter(g)
+                for i, need in enumerate(need_params):
+                    if need:
+                        gi = next(g_it)
+                        grads_params[i] = None if gi is None else -gi
+
+            grad_lower = grad_upper = None
+            if need_lower or need_upper:
+                JTlam = torch.zeros_like(lam).index_add(0, col, val * lam[row])
+                g_bound = grad_u - JTlam
+                zero = torch.zeros_like(g_bound)
+                if need_lower:
+                    grad_lower = torch.where(ctx.at_lower | ctx.fixed, g_bound, zero)
+                if need_upper:
+                    grad_upper = torch.where(ctx.at_upper, g_bound, zero)
+
+            return (None, grad_lower, grad_upper, None, *grads_params)
+
         params_detached = tuple(p.detach() if isinstance(p, Tensor) else p for p in params)
 
         # adjoint: [J_II 0; 0 I]^T lambda = [g_I; 0]
-        rhs = torch.where(keep, grad_u, torch.zeros_like(grad_u))
-        J = None
-        if jacobian_fn is not None:
-            with torch.no_grad():
+        with torch.no_grad():
+            rhs = torch.where(keep, grad_u, torch.zeros_like(grad_u))
+            J = None
+            if jacobian_fn is not None:
                 val, row, col = _as_coo(jacobian_fn(u, *params_detached), n)
-            rv, rr, rc = _reduced_coo(val.detach(), row, col, keep, n)
-            lam = _linear_solve(cfg, rv, rc, rr, n, rhs)  # transpose: swap row and col
-            J = (val.detach(), row, col)
-        else:
-            def matvec_t(v):
-                JTv = _vjp(residual_fn, u, params_detached, torch.where(keep, v, torch.zeros_like(v)))
-                return torch.where(keep, JTv, v)
-            lam = _krylov_solve(cfg, matvec_t, n, rhs)
-        lam = torch.where(keep, lam, torch.zeros_like(lam))
+                rv, rr, rc = _reduced_coo(val.detach(), row, col, keep, n)
+                lam = _linear_solve(cfg, rv, rc, rr, n, rhs)  # transpose: swap row and col
+                J = (val.detach(), row, col)
+            else:
+                def matvec_t(v):
+                    JTv = _vjp(residual_fn, u, params_detached, torch.where(keep, v, torch.zeros_like(v)))
+                    return torch.where(keep, JTv, v)
+                lam = _krylov_solve(cfg, matvec_t, n, rhs)
+            lam = torch.where(keep, lam, torch.zeros_like(lam))
 
         grads_params = [None] * len(params)
         if any(need_params):
@@ -374,18 +418,35 @@ class VISolveAdjoint(Function):
 
         grad_lower = grad_upper = None
         if need_lower or need_upper:
-            if J is not None:
-                val, row, col = J
-                JTlam = torch.zeros_like(lam).index_add_(0, col, val * lam[row])
-            else:
-                JTlam = _vjp(residual_fn, u, params_detached, lam)
-            g_bound = grad_u - JTlam
-            zero = torch.zeros_like(g_bound)
-            if need_lower:
-                # fixed components (lower == upper) report to `lower` only
-                grad_lower = torch.where(ctx.at_lower | ctx.fixed, g_bound, zero)
-            if need_upper:
-                grad_upper = torch.where(ctx.at_upper, g_bound, zero)
+            with torch.no_grad():
+                if J is not None:
+                    val, row, col = J
+                    JTlam = torch.zeros_like(lam).index_add_(0, col, val * lam[row])
+                else:
+                    JTlam = _vjp(residual_fn, u, params_detached, lam)
+                g_bound = grad_u - JTlam
+                zero = torch.zeros_like(g_bound)
+                if need_lower:
+                    # fixed components (lower == upper) report to `lower` only
+                    grad_lower = torch.where(ctx.at_lower | ctx.fixed, g_bound, zero)
+                if need_upper:
+                    grad_upper = torch.where(ctx.at_upper, g_bound, zero)
+
+        if torch.is_grad_enabled():
+            what = ("vi_solve with a callable linear_solver"
+                    if callable(cfg["linear_solver"])
+                    else "vi_solve without jacobian_fn")
+            reason = (
+                "second derivatives (create_graph=True) require an explicit "
+                "differentiable jacobian_fn and a built-in linear_solver backend."
+            )
+            deps = (grad_u, u, *tensors)
+            grad_lower = _first_derivative_only(what, grad_lower, *deps, reason=reason)
+            grad_upper = _first_derivative_only(what, grad_upper, *deps, reason=reason)
+            grads_params = [
+                _first_derivative_only(what, g, *deps, reason=reason) if g is not None else None
+                for g in grads_params
+            ]
         return (None, grad_lower, grad_upper, None, *grads_params)
 
 
@@ -472,7 +533,18 @@ def vi_solve(
     (J^{T}\lambda)_{\mathcal A}` for the bounds an active component sits on
     (a fixed component reports to ``lower``). The derivative assumes strict
     complementarity; it is not defined where a component is on a bound with
-    :math:`F_i = 0`.
+    :math:`F_i = 0`. Second derivatives (``create_graph=True``) are supported
+    when an explicit differentiable ``jacobian_fn`` (or constant Jacobian for
+    a linear VI) and a built-in ``linear_solver`` backend are used; matrix-free
+    solves (``jacobian_fn=None``) and callable ``linear_solver`` raise
+    ``RuntimeError``. A ``jacobian_fn`` that detaches ``u`` or ``params``
+    gives wrong higher derivatives for a nonlinear problem (``vi_solve`` cannot
+    distinguish a detached nonlinear Jacobian from a constant linear-VI
+    Jacobian). Third and higher derivatives are supported when
+    ``linear_solver`` is itself twice-differentiable (``"pytorch"``,
+    ``"pyamg"``, ``"pardiso"``), and raise ``RuntimeError`` for
+    once-differentiable linear backends (``"scipy"``, ``"cudss"``, ``"amgx"``,
+    ``"strumpack"``).
 
     Parameters
     ----------
