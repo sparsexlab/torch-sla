@@ -8,56 +8,389 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **PyTorch backend CSR setup and CG preconditioner evaluation.**
-  `CachedSparseMatrix` now builds its CSR matrix directly via chunked
-  bounds/sortedness verification and `torch.searchsorted` when the input COO
-  pattern is already sorted row-major with unique entries, avoiding the
-  per-solve `torch.stack` + `sparse_coo_tensor` + `coalesce` copy (~64 B/nnz
-  peak, ~24 B/nnz retained) while keeping outputs bitwise identical; unsorted
-  or duplicate inputs reject in a small prefix check and fall back directly to
-  PyTorch's `sparse_coo_tensor(...).to_sparse_csr()`. Because the direct CSR
-  path shares storage with sorted unique COO inputs, callers (including
-  callable preconditioners) must not modify `A` in place while a solve is
-  running. `pcg_solve_optimized`
-  now checks convergence before applying the preconditioner so a `k`-iteration
-  CG solve calls the preconditioner `k` times instead of `k + 1` (and `0`
-  times when the initial residual already meets the tolerance), preserving the
-  single host sync per iteration and bitwise identical solutions, residual
-  histories, and breakdown reports.
-- **Consistent second-derivative behaviour across every autograd path**: every
-  custom `torch.autograd.Function` in `torch_sla` now either computes exact
-  second derivatives or raises a clear `RuntimeError` via
-  `_first_derivative_only` through every differentiation route
-  (`.backward()`, `torch.autograd.grad`, `allow_unused=True`, and losses
-  that also reach the same inputs by another path).
-  - **Now second-differentiable**:
-    - `SparseTensor @ SparseTensor` (real and complex, exact to arbitrary
-      order in `O(nnz)` memory, fixing the `aten::_coalesced_` error on
-      quadratic and nonlinear losses while keeping linear losses exact).
+  `CachedSparseMatrix` now builds its CSR matrix directly via a 1,024-entry
+  order pre-check, chunked bounds/sortedness verification, and
+  `torch.searchsorted` when the input COO pattern is already sorted row-major
+  with unique entries, avoiding the per-solve `torch.stack` +
+  `sparse_coo_tensor` + `coalesce` copy (~64 B/nnz peak, ~24 B/nnz retained)
+  while keeping outputs bitwise identical; unsorted or duplicate inputs reject
+  in the small prefix pre-check and fall back directly to PyTorch's
+  `sparse_coo_tensor(...).to_sparse_csr()` with no extra copy. Because the
+  direct CSR path shares storage with sorted unique COO inputs, callers
+  (including callable preconditioners) must not modify `A` in place while a
+  solve is running. `pcg_solve_optimized` now checks convergence before
+  applying the preconditioner so a `k`-iteration CG solve calls the
+  preconditioner `k` times instead of `k + 1` (and `0` times when the initial
+  residual already meets the tolerance), preserving the single host sync per
+  iteration and bitwise identical solutions, residual histories, and breakdown
+  reports.
+
+## [0.5.1] - 2026-12-23
+
+Patch release fixing wrong numerical results in sparse determinants (`det()`),
+distributed BiCGStab, non-symmetric/non-Hermitian eigenvalues (`eigs()` /
+`scipy_eigs`), complex forward/backward paths, safetensors serialization of
+lazy negative views, and stale solver/structural caches. It also makes
+second-derivative behaviour (`create_graph=True`) consistent across every
+autograd path, updates eigenvalue/singular-value/norm/logdet return dtypes
+(complex `svd`, `eigsh`, `scipy_norm`, and Cholesky `logdet` to real;
+`scipy_eigs` and non-symmetric `eigs()` to complex), forwards `rtol` in batched
+solves, refuses unsupported complex inputs cleanly with `TypeError` (including
+STRUMPACK and AmgX), and fixes multi-process distributed test harness and
+documentation issues.
+
+### Upgrading from 0.5.0
+
+This patch release fixes wrong numerical results in previously released
+versions and changes return dtypes or error behaviour on affected inputs,
+ordered most serious first:
+
+- **Wrong sign in `SparseTensor.det()` / `scipy_det` and its gradients
+  (affected v0.2.0 through v0.5.0).** `scipy_det` computed the permutation
+  parity from SuperLU's row permutation (`lu.perm_r`) alone and omitted the
+  column permutation (`lu.perm_c`) from SuperLU's factorization
+  `P_r A P_c = L U`. Every call routed through `scipy_det` returned `-det(A)`
+  -- and gradients backpropagated through `det()` via `DetAdjoint` carried the
+  same wrong sign `-det(A) * A^{-T}` -- whenever `sign(lu.perm_c) == -1` (~50%
+  of sparse matrices of size `n >= 4` and ~26–39% at `n = 3`, across SPD,
+  symmetric indefinite, non-symmetric, and complex matrices in `float32`,
+  `float64`, `complex64`, and `complex128`).
+  - *Affected released versions:* **v0.2.0, v0.2.1, v0.3.1, v0.3.2, v0.3.3,
+    v0.4.0, v0.4.1, v0.4.2, and v0.5.0**.
+  - *Affected public calls:* `SparseTensor.det()` (single, batched, and
+    disconnected-component paths on CPU, and on CUDA under the default
+    `DetConfig(cpu_fallback=True)`, whenever Cholesky via `scikit-sparse` is
+    not used), `SparseTensorList.det()`, `DSparseTensor.det()`, and direct
+    `scipy_det()` calls, together with their gradients through `DetAdjoint`
+    (CPU SuperLU, CUDA cuDSS, and CUDA dense-inverse fallback).
+  - *Unaffected:* `logdet()` (takes `abs(det)` or uses Cholesky/Hutchinson),
+    block-sparse `SparseTensor.det()`, CUDA `SparseTensor.det()` with
+    `DetConfig(cpu_fallback=False)`, and SPD `det()` when `scikit-sparse`
+    CHOLMOD succeeds.
+  - *Fix:* `scipy_det` now multiplies by both `_permutation_sign(lu.perm_r)`
+    and `_permutation_sign(lu.perm_c)`, keeping every magnitude and every
+    previously right-signed result bitwise identical.
+- **Distributed BiCGStab (`bicgstab_shard`) buffer aliasing (affected v0.3.1
+  through v0.5.0).** `shard_matvec` returns a slice view into the cached output
+  buffer `D._y_full_cache`. `bicgstab_shard` held `v = D._shard_matvec(p_hat)`
+  across `M_apply(s)` (which calls `D._shard_matvec` for `"polynomial"` /
+  `"neumann"` preconditioners) and `t = D._shard_matvec(s_hat)`, overwriting
+  `v` in place with `t` before the next iteration's
+  `p = r + beta * (p - omega * v)` update.
+  - *Affected released versions and inputs:* **v0.3.1 through v0.5.0**, every
+    caller of distributed BiCGStab (`DSparseTensor.solve(...,
+    method="bicgstab")`, `solve_distributed_shard`, or `torch_sla.solve(D, b,
+    method="bicgstab")`) on real matrices (non-symmetric systems being the
+    usual case, as well as real SPD matrices; complex distributed BiCGStab is
+    covered by the same fix alongside the complex fixes below), causing 1.5x to
+    46x extra iterations or silent non-convergence within `maxiter=1000`
+    (returning an inaccurate solution, e.g. 1.45% relative error on 1-D
+    convection-diffusion and 2.05% on a 1-D SPD Laplacian).
+  - *Fix:* `bicgstab_shard` now copies into its preallocated `v` buffer via
+    `v.copy_(D._shard_matvec(p_hat))`, restoring convergence matching
+    single-process BiCGStab without changing `shard_matvec` or any other
+    solver.
+- **Return-dtype and correctness changes in `scipy_eigs` and
+  `SparseTensor.eigs()` on real and complex matrices (since v0.1.0).**
+  - *`scipy_eigs` on real inputs (including real symmetric matrices that
+    returned real floats in 0.5.0):* `scipy_eigs` previously took `.real` on
+    SciPy's output and returned `float32` / `float64`; it now always returns
+    `complex64` / `complex128` for both eigenvalues and eigenvectors, even for
+    real matrices. For real symmetric matrices the eigenvalues' real parts are
+    the same (imaginary parts are zero) and only the dtype changed; take
+    `.real` on the returned tensors, or call `scipy_eigsh` /
+    `SparseTensor.eigsh()` for symmetric input, to obtain real `float32` /
+    `float64` values matching 0.5.0.
+  - *`SparseTensor.eigs()` on real non-symmetric and complex non-Hermitian
+    matrices:* in 0.5.0, non-symmetric and non-Hermitian matrices were routed
+    through Hermitian `EigshAdjoint` (`torch.linalg.eigh` on the lower
+    triangle), returning real floats that were wrong (e.g. `[-1.0, 1.0, 2.0,
+    3.0]` for a 4x4 real non-symmetric matrix whose true eigenvalues are
+    `3, 2, +1j, -1j`, and silently dropping imaginary parts on complex
+    matrices). `SparseTensor.eigs()` now dispatches via `is_hermitian()` and
+    returns true complex eigenvalues and eigenvectors (`complex64` /
+    `complex128`, even when all eigenvalues of a real non-symmetric matrix are
+    real) via `torch.linalg.eig` (differentiable, including
+    `create_graph=True`, for `n <= 1024`) or `scipy_eigs` (CPU `n > 1024`, no
+    grad). It now raises `ValueError` for `which="LA"` / `"SA"` on
+    non-symmetric / non-Hermitian input and for `which="LI"` / `"SI"` on
+    symmetric / Hermitian input, and raises `NotImplementedError` for
+    non-symmetric / non-Hermitian `n > 1024` on CUDA or with
+    `requires_grad=True` (previously returned real floats in 0.5.0).
+  - *`SparseTensor.eigs()` on real symmetric and complex Hermitian matrices:*
+    dispatches to `eigsh()` and keeps the real dtype (`float32` / `float64`).
+    For real symmetric matrices, `which` in `{"LM", "SM", "LA", "SA"}` (and
+    `"SR"` for `n <= 1024` or on CUDA) is unchanged. **`which="LR"` (affected
+    v0.1.0 through v0.5.0):** previously returned the smallest eigenvalues
+    instead of the largest for both real symmetric (`float32` / `float64`) and
+    complex Hermitian (`complex64` / `complex128`) matrices on CPU `n <= 1024`
+    and on CUDA (because `EigshAdjoint` treated any `which` outside
+    `("LM", "LA")` as smallest), and raised `KeyError: 'LR'` on CPU `n > 1024`
+    from **v0.3.1** through **v0.5.0** (as did `which="SR"` on CPU `n > 1024`).
+    `SparseTensor.eigs()` now maps `"LR"` to `"LA"` and `"SR"` to `"SA"` before
+    calling `eigsh()`, returning the largest eigenvalues for `"LR"` (and
+    smallest for `"SR"`, including CPU `n > 1024`) while keeping the real dtype
+    (`float32` / `float64`).
+- **Complex inputs: wrong forward values, wrong Wirtinger first derivatives,
+  return-dtype changes, and explicit `TypeError` refusals.** (Real inputs
+  affected by this release are called out individually in this section:
+  `det()`, distributed BiCGStab, `scipy_eigs`, non-symmetric
+  `SparseTensor.eigs()`, symmetric `SparseTensor.eigs(..., which="LR")` (and
+  `"SR"` at `n > 1024`), 2-D right-hand sides in `SparseSolveFunction`, and
+  lazily negated views.)
+  - *Wrong forward values and first derivatives fixed (affected released
+    versions noted per path, through v0.5.0):*
+    - `spsolve_batch_same_layout(..., method="cg")` (`batched_cg_same_pattern`,
+      since **v0.3.2**): unconjugated inner products returned wrong or
+      divergent forward solutions on complex HPD inputs (e.g. `[0, 0]` for
+      `A = 2I, b = [1, 1j]`) and wrong gradients; now uses Hermitian inner
+      products, conjugates `val_batch` / `u_batch` in `backward`, and supports
+      exact arbitrary-order complex derivatives.
+    - `logdet(method="hutchinson")` (`_logdet_hutchinson` /
+      `HutchLogDetAdjoint`, single-process and distributed, since **v0.3.1**):
+      returned wrong complex forward values on complex HPD (e.g. `-0.636+0j`
+      Rademacher / `-0.271-0.257j` Gaussian where exact is `+2.621`),
+      zero-mean noise gradients for Gaussian probes, conjugated off-diagonal
+      gradients for Rademacher probes, and crashed in distributed backward
+      (`cg_shard` `float(complex)` / unconjugated `_shard_dot`); now uses
+      Hermitian Lanczos returning real `float64`/`float32` scalars, conjugates
+      `x_solved` in `gather_fn`, and uses Hermitian inner products and real
+      norms in distributed `cg_shard`, `bicgstab_shard`, `_shard_dot`, and
+      `_shard_norm`.
+    - Distributed complex Krylov and nonlinear solvers
+      (`torch_sla.distributed`, `gmres_shard`/`bicgstab_shard` since
+      **v0.3.1**; `gmres_shard_op`/`newton_shard`/`lsqr_shard`/`lsmr_shard`
+      since **v0.3.2**): `gmres`/`fgmres`/`gmres_shard_op` now use unitary
+      complex Givens rotations (fixing 70.7% error on `[[1j, 1], [1, 1j]]`
+      blocks); `shard_rmatvec` and `newton_adjoint_shard` now apply the
+      conjugate transpose `A^H` and `d.conj()` (fixing 4.8%–41% errors in
+      distributed `lsqr`, `lsmr`, and `nonlinear_solve(adjoint_dLdu=...)`);
+      and `cg_shard` / `bicgstab_shard` check convergence every iteration on
+      complex inputs.
+    - Single-process `ic0` preconditioner, `preconditioner="auto"`, and 2-D
+      complex RHS `cg` (`pytorch_backend.py`, since **v0.1.0**): `ic0` now
+      forms `L L^H` instead of unconjugated `L L^T` (fixing 87%–97% errors in
+      complex `cg` and `minres`); `estimate_condition_number` takes `.real` on
+      complex Rayleigh quotients; `preconditioner="auto"` selects
+      `smoothed_aggregation` instead of real-only Ruge-Stüben for large
+      ill-conditioned complex matrices; and `backend="pytorch", method="cg"`
+      with 2-D complex RHS (`batched_pcg_solve`) now works across all supported
+      complex 1-D preconditioners with Hermitian inner products instead of
+      crashing with `"gt_cpu" not implemented for 'ComplexDouble'`.
+    - `nonlinear_solve` (`NonlinearSolveAdjoint`, since **v0.1.0**):
+      matrix-free (`jacobian_fn=None`) forward no longer crashes on complex
+      inputs (`NotImplementedError: "lt_cpu"`), explicit `jacobian_fn` solves
+      `J^H` instead of `J^T` (~22% gradient error), `_anderson_solve` uses
+      Hermitian `dF.mH`, and complex matrix-free calls reject non-CG
+      `linear_method` with `ValueError`.
+    - `SparseTensor.nonlinear_solve()` (`NonlinearSolveFunction`, since
+      **v0.3.2**): no longer crashes on lazy conjugate bits in complex
+      backward, and default `jac_fn=None` now assembles the exact `2n x 2n`
+      real Jacobian (exact for both holomorphic and non-holomorphic residuals)
+      instead of using the conjugated Jacobian from
+      `torch.autograd.functional.jacobian`.
+    - `SparseTensor @ SparseTensor` (`SparseSparseMatmulFunction`, since
+      **v0.1.0**): conjugates `val_b` and `val_a` in `backward`
+      (`grad_C @ B^H`, `A^H @ grad_C`) and supports exact arbitrary-order
+      complex derivatives.
+    - `SparseSolveFunction`: fixes the lazy conjugate-bit crash in complex
+      backward (present in **v0.3.1–v0.5.0**; lacked conjugation in
+      **v0.1.0–v0.2.1**) and fixes 2-D multi-RHS (`[n, K]`) backward gradient
+      shape for both real and complex inputs (since **v0.1.0**).
+    - `DetConfig(method="components")` on disconnected complex matrices
+      (`torch_sla/det.py`, since **v0.3.1**): uses `torch.sgn` instead of
+      real-only `torch.sign`.
+    - Lazily conjugated or negated views (`x.conj()`, `x.mH`, `x.mT.conj()`,
+      `torch._neg_view(x)`, `A.H()`): every external boundary (`.numpy()`,
+      `safetensors`, C/CUDA extensions, `torch.view_as_real`) now routes
+      through `torch_sla._materialize`, fixing crashes across SciPy solves,
+      `DetAdjoint.backward`, PyTorch ILU, PyAMG coarse LU,
+      `LUFactorization.solve`, `save_mtx`/`save_sparse`, and distributed AMG.
+  - *Return-dtype changes (complex inputs now returning real `float32`/`float64`;
+    see also `scipy_eigs` and non-symmetric `SparseTensor.eigs()` above, which
+    now return `complex64`/`complex128` for real inputs as well):*
+    - `SparseTensor.svd()` (`scipy_svds` since **v0.1.0** / `SvdAdjoint` since
+      **v0.3.1**): returns real singular values `S` (matching
+      `torch.linalg.svd`), fixing `S.sum().backward()` and complex `gradcheck`
+      (callers using strict-dtype ops like `U @ torch.diag(S) @ Vt` should
+      cast `S.to(U.dtype)` or use `(U * S) @ Vt`).
+    - `SparseTensor.eigsh()` on CPU `n > 1024` (`scipy_eigsh` since **v0.1.0**
+      / `EigshAdjoint` since **v0.3.1**) and on CUDA / `DSparseTensor.eigsh`
+      (`_lobpcg_core` since **v0.3.1**): returns real eigenvalues (matching
+      `torch.linalg.eigh` and CPU `n <= 1024`), fixing `.sum().backward()`.
+    - `scipy_norm` (since **v0.1.0**): returns a real scalar.
+    - `SparseTensor.logdet(method="cholesky")`, and `method="auto"` when it
+      selects Cholesky (complex HPD with `n < 256` when `scikit-sparse` is
+      installed, since **v0.3.1**): returns a real scalar (`float32` for
+      `complex64`, `float64` for `complex128`, matching `method="lu"`,
+      `method="hutchinson"`, and `torch.linalg.slogdet`). Direct `logdet`
+      (`method="lu"` and `method="cholesky"`) remains detached (no autograd
+      gradient), now stated explicitly in docstrings and EN/zh docs.
+  - *Complex support overview (what works vs what is refused at entry with
+    `TypeError`):*
+    - **Supported (right results, and Wirtinger gradients where the operation
+      is differentiable):** single-process `pytorch` (`cg` 1-D and 2-D RHS,
+      `minres`, `gmres`, `bicgstab`, `lsqr`, `lsmr`, with `none`, `auto`,
+      `jacobi`, `ssor`, `block_jacobi`, `polynomial`, `ic0`, `ilu`/`ilu0`,
+      `asm`, `smoothed_aggregation` AMG via
+      `PreconditionerConfig(kind="amg", amg_coarsening="smoothed_aggregation")`
+      or `torch_sla.amg(A, method="smoothed_aggregation")`, or a callable;
+      bare `preconditioner="amg"` / `"pyamg"` defaults to real-only
+      Ruge-Stüben and is refused with `TypeError`), `scipy` (`lu`, `cg`,
+      `bicgstab`, `gmres`, `lgmres`, `qmr`, and `minres` on SciPy `>= 1.18`),
+      `pyamg` (`smoothed_aggregation`), `cudss`, `pardiso`,
+      `SparseFactorization.solve`, `SparseTensor.lu().solve`,
+      `SparseSolveFunction`, `spsolve_batch_same_layout` (`cg`, `bicgstab`,
+      `gmres`, `minres`, `lsqr`, `lsmr`), `spsolve_batch_different_layout`,
+      `SparseTensor @ SparseTensor`, `galerkin_product`, `det`, `logdet`,
+      `eigsh`, `eigs`, `svd`, `scipy_norm`, `nonlinear_solve`,
+      `SparseTensor.nonlinear_solve`, `save_mtx`/`load_mtx`, and distributed
+      `DSparseTensor` (`cg`/`pcg`, `bicgstab`, `gmres`, `fgmres`, `lsqr`,
+      `lsmr` with `none`, `block_jacobi`, `polynomial`, `neumann`, or callable
+      preconditioner; `nonlinear_solve`, `logdet`, `eigsh`, `solve_batch`
+      `cg`).
+    - **Refused at entry with `TypeError`:**
+      - `backend="strumpack"` / `method="strumpack"` and direct
+        `strumpack_backend` helpers (`torch-strumpack` compiles real `double`
+        only — `StrumpackSparseSolver<double, int>` — and previously cast
+        inputs to `float64`, silently discarding imaginary parts). In addition,
+        `BatchSparseLinearSolveSameLayout.backward` for STRUMPACK now
+        transposes in COO `(col, row)` and factors `A^T` once instead of
+        factoring `A` and lazily re-factoring `A^T` inside `solve_transpose`.
+      - `backend="amgx"` (`spsolve`, `solve`, `SparseTensor.solve_batch`,
+        `amgx_solve`, `amgx_preconditioner`, `AmgXSolver`).
+      - Bare `preconditioner="amg"` / `"pyamg"` on complex inputs (defaults to
+        real-only Ruge-Stüben; request `smoothed_aggregation` instead).
+      - Real preconditioners, coarse solvers, and cast sites given complex
+        inputs (`AMGPreconditioner.__call__` on a real hierarchy across all
+        `torch_sla.amg` backends, `PyAMGHierarchy.v_cycle` / `pyamg_solve` /
+        `_ScaledLU.solve` on a real hierarchy, real `ilu0_preconditioner`,
+        float32 / mixed-precision preconditioners & `MixedPrecisionMatrix` /
+        `pcg_solve_mixed_precision`, `pcg_solve_optimized` when a
+        preconditioner returns a complex tensor for a real residual —
+        `pcg_solve_optimized` itself supports complex systems,
+        `PardisoCholesky.refactor` on a real factor, `scipy_solve` with complex
+        `b` or `M` on a real matrix, `spsolve` with complex `x0` on a real
+        matrix, and distributed `amgx` apply).
+      - `scipy` backend `method="minres"` on SciPy `< 1.18`.
+      - `DSparseTensor.solve` with `method="minres"` or real-only distributed
+        preconditioners (`jacobi`, `jacobi_l1`, `ssor`, `amg`, `pyamg`, `amgx`,
+        `torch_amgx`).
+      - `vi_solve` (since **v0.4.0**) with complex unknowns `u0` or complex
+        bounds (complex `*params` in a real VI continue to work).
+      - `safetensors` writers (`save_sparse`, `save_dsparse`,
+        `save_sparse_sharded`) — see below.
+- **Saving to `safetensors` (`save_sparse`, `save_dsparse`,
+  `save_sparse_sharded`, since v0.1.0).** Previously, saving a real tensor
+  whose `values` was a lazily negated view (`torch._neg_view(val)`) wrote the
+  un-negated underlying storage bytes (because `.contiguous()` does not resolve
+  PyTorch's negation bit and `safetensors` reads raw storage); `values` is now
+  materialised before saving so lazy negative views round-trip accurately.
+  Saving complex tensors to `safetensors` is now refused at entry with
+  `TypeError` (previously crashed with `KeyError` inside `safetensors`),
+  recommending saving real/imaginary parts separately or using `save_mtx` /
+  `torch.save`.
+- **Consistent second-derivative behaviour (`create_graph=True`) across every
+  autograd path.** Every custom `torch.autograd.Function` in `torch_sla` now
+  either computes exact second derivatives or raises a clear `RuntimeError` via
+  `_first_derivative_only` through every differentiation route (`.backward()`,
+  `torch.autograd.grad`, `allow_unused=True`, and losses that also reach the
+  same inputs by another path), instead of silently returning wrong numbers,
+  zeros, `None`, or internal PyTorch errors in v0.5.0 and earlier. First
+  derivatives (with `create_graph=False` and `create_graph=True`) still succeed
+  on every path; `nonlinear_solve._solve_adjoint_system` now detaches its norm
+  scale outside the autograd graph.
+  - *Now second-differentiable:*
+    - `SparseTensor @ SparseTensor` (real and complex, exact to arbitrary order
+      in `O(nnz)` memory, fixing the `aten::_coalesced_` error on quadratic and
+      nonlinear losses while keeping linear losses exact).
     - `vi_solve` with an explicit differentiable `jacobian_fn` (or constant
       Jacobian for a linear VI) and a built-in `linear_solver` backend (exact
       for parameters, matrix values, lower/upper bounds, and fixed components
       on both linear and nonlinear VIs; previously only linear-VI bound
       derivatives worked while parameter and coupled derivatives were missing
-      or wrong).
+      or wrong; third and higher derivatives require a twice-differentiable
+      `linear_solver` — `pytorch`, `pyamg`, or `pardiso`). **Documented
+      limitation:** a user-supplied `jacobian_fn` that detaches `u` or `params`
+      produces wrong higher derivatives for a nonlinear problem (`vi_solve`
+      cannot distinguish a detached nonlinear Jacobian from a constant
+      linear-VI Jacobian).
     - `spsolve_batch_same_layout` with PyTorch iterative methods (`cg`,
       `bicgstab`, `gmres`, `minres`, `lsqr`, `lsmr`, real and complex),
       differentiating the batched adjoint solve to arbitrary order.
+    - `SparseTensor.eigs()` for non-Hermitian matrices with `n <= 1024` (uses
+      native `torch.linalg.eig` autograd).
     - `backend="pytorch"`, `backend="pyamg"`, `backend="pardiso"`, and
       `SparseTensor.factorize().solve()` across `scipy` / `cudss` / `pardiso`.
-  - **Behaviour change — now raises `RuntimeError` on `create_graph=True`
-    instead of silent wrong numbers, zeros, `None` or internal errors**:
-    `spsolve` / `solve` with `backend="cudss"`, `"amgx"` or `"strumpack"`;
-    `SparseSolveFunction`; `spsolve_batch_same_layout` with `cudss_*` or
-    `strumpack`; `galerkin_product` (replaces `@once_differentiable`, which
-    left `torch.autograd.grad` gaps); `SparseTensor.det()`;
-    `logdet(method="hutchinson")`; `SparseTensor.eigsh()` / `eigs()` (for
-    `n > 1`; `1x1` stays exact); `SparseTensor.svd()`; `nonlinear_solve`;
-    `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn`
-    or with a callable `linear_solver`.
-  - Forward results and first derivatives (with `create_graph=False` and
-    `create_graph=True`) are bitwise unchanged.
-    `nonlinear_solve._solve_adjoint_system` now detaches its norm scale
-    outside the autograd graph.
+  - *Now raises `RuntimeError` on `create_graph=True`:* `spsolve` / `solve`
+    with `backend="cudss"`, `"amgx"`, or `"strumpack"` (in addition to
+    `"scipy"`); `SparseSolveFunction`; `spsolve_batch_same_layout` with
+    `cudss_*` or `strumpack`; `galerkin_product` (replaces
+    `@once_differentiable`, which left `torch.autograd.grad` gaps);
+    `SparseTensor.det()`; `logdet(method="hutchinson")`; `SparseTensor.eigsh()`
+    and symmetric/Hermitian `SparseTensor.eigs()` for `n > 1` (`1x1` stays
+    exact); `SparseTensor.svd()`; `nonlinear_solve`;
+    `SparseTensor.nonlinear_solve()`; and `vi_solve` without `jacobian_fn` or
+    with a callable `linear_solver`.
+- **Exact cache verification and invalidation across `SparseTensor`,
+  `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`.**
+  - *What was wrong:* `SparseTensor.is_symmetric` (since **v0.1.0**),
+    `is_hermitian` (since **v0.3.1**), and `is_positive_definite` (since
+    **v0.1.0**) returned stale per-instance cached verdicts after in-place
+    value edits (`A.values[i] = ...`, `.data`, or shared NumPy buffers) or
+    across differing tolerance / method arguments (for example, mutating an SPD
+    `SparseTensor` in place caused a subsequent default `A.solve(b)` to reuse
+    the stale SPD verdict and pick CG or Cholesky). Pattern caches
+    (`structural._PAIRING_CACHE`, `SparseFactorization._same_pattern`, and
+    `CUDSS_CACHE`, since **v0.4.2**) accepted lookups on object identity /
+    `_version` alone, missing index edits through `.data` and shared NumPy
+    buffers. `SolverCache.get_or_build` had an ABA-edit gap when normal and
+    inference tensors were mixed in one key. `invalidate_precond_cache(D)`
+    (since **v0.3.1**) cleared only preconditioner caches, leaving local CSR
+    matvec caches, scratch/halo buffers, and collective global-view caches
+    stale after in-place edits to `D._local_tensor.values`.
+  - *What changed:* per-instance caches on `is_symmetric`, `is_hermitian`, and
+    the default O(nnz) `"gershgorin"` mode of `is_positive_definite` were
+    dropped (zero extra memory on `SparseTensor`, zero clone overhead on fresh
+    `SparseTensor` solves); the O(N^3) dense `"cholesky"` and `"eigenvalue"`
+    modes of `is_positive_definite` remain cached per method with exact
+    `torch.equal` verification against detached contiguous clones (`24 B/nnz`
+    for `float64` + `int64`, allocated only when those dense modes are called).
+    Pattern caches confirm `(row, col)` element-wise via `torch.equal`
+    (`SparseFactorization` and `CUDSS_CACHE` reuse their existing index copies
+    with zero extra memory; `_PAIRING_CACHE` keeps index clones under an
+    updated `512 MiB` default byte budget and frees them with the index tensors
+    via weakref). `SolverCache.get_or_build` checks each non-inference tensor's
+    `_version` individually after `build()`.
+    `torch_sla.distributed.invalidate_precond_cache(D)` (now also re-exported
+    from `torch_sla.distributed`) clears every per-instance cache on
+    `DSparseTensor` (`_local_csr_cache`, `_local_csrT_cache`, scratch/halo
+    buffers, `_owned_block_cache`, `_amg_hierarchy_cache`, `_amgx_solver_cache`,
+    `_full_tensor_cache`, `_global_nnz_cache`, and any cached dense
+    positive-definiteness verdict on `D._local_tensor`).
+  - *Extra cost per solve:* repeated default `A.solve(b)` calls on the same
+    `SparseTensor` without `matrix_type=` or a named `method=` now re-run the
+    O(nnz) value and Gershgorin checks. Measured on an NVIDIA GeForce RTX 3090
+    (CUDA 12.8, PyTorch 2.10.0, `nvmath-python` 1.0.1 / cuDSS 0.8.0.10, 3-D
+    7-point Laplacian, `float64`, 1.03M nonzeros), this adds `+0.99 ms` on
+    repeated `A.solve(b, backend="cudss")` (`2.95 -> 3.94 ms`) and `+0.86 ms`
+    on repeated `A.solve(b, backend="pytorch", atol=1e-6)` (`24.31 ->
+    25.17 ms`); passing `matrix_type="spd"` reduces this to `+0.10 ms` on
+    cuDSS (exact index verification) and `0.00 ms` on PyTorch CG. Passing
+    `matrix_type=` or a named `method=` skips inspection with zero overhead on
+    CPU as well.
+- **`spsolve_batch_same_layout` and `ParallelBatchSolver.solve` now accept and
+  forward `rtol` to PyTorch iterative solvers (including batched CG, across
+  forward, backward, and higher-order derivatives).** The default remains
+  `rtol=1e-6` (with `atol=1e-10`), so callers who omit `rtol` keep the same
+  stopping tolerance as in 0.5.0 (unchanged real forward and first-derivative
+  results; complex batched CG and higher derivatives reflect the fixes above);
+  callers who need a tighter stop can now pass `rtol=1e-10` (matching
+  single-solve `spsolve`) or `rtol=0.0` (to stop on `atol` alone), as
+  documented in docstrings and EN/zh performance tips.
+
+### Changed
+
 - Restructured the performance tips guide (EN and zh) into lookup tables
   (backend selection, preconditioners, troubleshooting) with the v0.5.0
   iterative stopping criterion, while keeping the `factorize`, `CUDSS_CACHE`,
@@ -70,255 +403,31 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **Behaviour change — `SparseTensor.logdet(method="cholesky")`, and
-  `method="auto"` when it selects Cholesky, now return a real scalar for
-  complex Hermitian positive definite inputs** (`float32` for `complex64`,
-  `float64` for `complex128`, matching `method="lu"`, `method="hutchinson"`,
-  and `torch.linalg.slogdet`). Previously `method="cholesky"` (and
-  `method="auto"` on complex HPD matrices with `n < 256` when `scikit-sparse`
-  is installed) returned a complex tensor (`complex64` / `complex128`). Direct
-  `logdet` (`method="lu"` and `method="cholesky"`) remains detached (no
-  autograd gradient), which is now stated explicitly in docstrings and
-  documentation (EN and zh).
-- **Behaviour change — STRUMPACK backend now refuses complex inputs with
-  `TypeError` and avoids double factorization in batched backward.** The
-  `torch-strumpack` extension instantiates real `double` precision only
-  (`StrumpackSparseSolver<double, int>`) and casts inputs to `float64` (silently
-  discarding imaginary parts). `torch-sla` now raises `TypeError` for complex
-  matrix values or right-hand sides on `backend="strumpack"` / `method="strumpack"`
-  and direct `strumpack_backend` helpers, and updates docstrings and EN/zh
-  documentation. In `BatchSparseLinearSolveSameLayout.backward`, the STRUMPACK
-  path now transposes in COO `(col, row)`, factors `A^T` once, and calls `solve`
-  (matching `SparseLinearSolveStrumpack.backward` instead of factoring `A` and
-  lazily re-factoring `A^T` inside `solve_transpose`).
-- **`spsolve_batch_same_layout` and `ParallelBatchSolver.solve` now accept and
-  forward `rtol` to PyTorch iterative solvers (including batched CG, across
-  forward, backward, and higher-order derivatives).** The default remains
-  `rtol=1e-6` (with `atol=1e-10`), so callers who pass no new arguments receive
-  bitwise identical results (forward, first, and higher derivatives); callers
-  who need a tighter stop can now pass `rtol=1e-10` (matching single-solve
-  `spsolve`) or `rtol=0.0` (to stop on `atol` alone), as documented in
-  docstrings and EN/zh performance tips.
-- **Complex forward results, output dtypes, and Wirtinger first derivatives across
-  `torch_sla`** (behaviour change on complex inputs — existing complex calls that
-  previously returned wrong forward values, wrong imaginary signs in gradients,
-  wrong complex output dtypes, or crashed now return right results or raise clear
-  errors; real forward results and first derivatives stay bitwise identical on
-  every touched path):
-  - **Forward-value fixes on complex inputs**:
-    - `spsolve_batch_same_layout(..., method="cg")` (`batched_cg_same_pattern`,
-      since 0.3.2): previously returned wrong or divergent forward solutions on
-      complex HPD inputs (e.g. `[0, 0]` for `A = 2I, b = [1, 1j]`) and wrong
-      gradients because inner products were unconjugated; now uses Hermitian
-      inner products, conjugates `val_batch` / `u_batch` in `backward`, and
-      supports exact arbitrary-order complex derivatives.
-    - `logdet(method="hutchinson")` (`_logdet_hutchinson` / `HutchLogDetAdjoint`,
-      single-process and distributed, since 0.3.1): previously returned wrong
-      complex forward values on complex HPD (e.g. `-0.636+0j` Rademacher /
-      `-0.271-0.257j` Gaussian where exact is `+2.621`), zero-mean noise
-      gradients for Gaussian probes, conjugated off-diagonal gradients for
-      Rademacher probes, and crashed in distributed backward (`cg_shard`
-      `float(complex)` / unconjugated `_shard_dot`); now uses Hermitian Lanczos
-      returning real `float64`/`float32` scalars, conjugated `gather_fn`, and
-      Hermitian inner products / real norms in distributed `cg_shard`,
-      `bicgstab_shard`, `_shard_dot`, and `_shard_norm`.
-    - `nonlinear_solve` (`NonlinearSolveAdjoint`, since 0.1.0): matrix-free
-      (`jacobian_fn=None`) previously crashed in forward on complex inputs
-      (`NotImplementedError: "lt_cpu"`), explicit `jacobian_fn` solved `J^T`
-      instead of `J^H` (~22% gradient error), and `_anderson_solve` used
-      unconjugated `dF.T`; now uses Hermitian inner products, real norm checks,
-      `J^H` adjoint solves, and Hermitian `dF.mH` in Anderson mixing, and
-      structurally rejects non-CG `linear_method` on complex matrix-free calls.
-    - `SparseTensor.nonlinear_solve()` (`NonlinearSolveFunction`, since 0.3.2):
-      previously crashed in complex backward (conjugate bit) and with default
-      `jac_fn=None` used the conjugated Jacobian from
-      `torch.autograd.functional.jacobian` in both forward Newton steps and
-      backward; now assembles the exact `2n x 2n` real Jacobian for complex
-      `jac_fn=None` (exact for both holomorphic and non-holomorphic residuals)
-      and materialises lazy conjugate/negative views before `view_as_real`.
-    - Distributed complex Krylov and nonlinear solvers (`torch_sla.distributed`,
-      since 0.3.1 for `gmres_shard`/`bicgstab_shard` and 0.3.2 for
-      `gmres_shard_op`/`newton_shard`/`lsqr_shard`/`lsmr_shard`):
-      `gmres`/`fgmres`/`gmres_shard_op` now use unitary complex Givens
-      rotations (fixing 70.7% error on `[[1j, 1], [1, 1j]]` blocks);
-      `shard_rmatvec` and `newton_adjoint_shard` now apply the conjugate
-      transpose `A^H` and conjugated diagonal shift `d.conj()` (fixing
-      4.8%–41% errors in distributed `lsqr`, `lsmr`, and
-      `nonlinear_solve(adjoint_dLdu=...)`); `bicgstab_shard` and `cg_shard`
-      check convergence every iteration on complex inputs; and
-      `DSparseTensor.solve` cleanly refuses unsupported complex `method="minres"` and real-only
-      preconditioners (`jacobi`, `jacobi_l1`, `ssor`, `amg`, `pyamg`, `amgx`,
-      `torch_amgx`) at entry with `TypeError`.
-    - Single-process `ic0` preconditioner (`pytorch_backend.py`, since 0.1.0):
-      now conjugates `L` to form `L L^H` on complex inputs (previously formed
-      unconjugated `L L^T`, causing 87%–97% errors in complex `cg` and
-      `minres`), `estimate_condition_number` takes `.real` on complex Rayleigh
-      quotients, and `preconditioner="auto"` selects `smoothed_aggregation`
-      instead of real-only Ruge-Stüben when choosing AMG for large
-      ill-conditioned complex matrices.
-    - `backend="pytorch", method="cg"` with 2-D complex RHS (`batched_pcg_solve`,
-      since 0.1.0): previously crashed with `"gt_cpu" not implemented for
-      'ComplexDouble'` and used unconjugated inner products; now supports
-      complex 2-D RHS across all 1-D preconditioners and uses Hermitian inner
-      products in `batched_pcg_solve`.
-    - `DetConfig(method="components")` on disconnected complex matrices
-      (`torch_sla/det.py`, since 0.3.1): uses `torch.sgn` instead of real-only
-      `torch.sign`.
-    - `scipy` backend `method="minres"` on complex inputs: cleanly refuses
-      with `TypeError` on SciPy `< 1.18` (whose `scipy.sparse.linalg.minres`
-      only supported real symmetric matrices).
-    - `backend="amgx"` (`spsolve`, `solve`, `solve_batch`, `amgx_solve`,
-      `amgx_preconditioner`, `AmgXSolver`): cleanly refuses complex inputs at
-      entry with `TypeError` before calling the `torch-amgx` extension.
-    - Real preconditioners, coarse solvers, and cast sites on complex inputs
-      (`AMGPreconditioner.__call__` across every `torch_sla.amg` backend,
-      `PyAMGHierarchy.v_cycle` / `pyamg_solve` / `_ScaledLU.solve`, real
-      `ilu0_preconditioner`, float32/mixed-precision preconditioners and
-      `MixedPrecisionMatrix` / `pcg_solve_mixed_precision`, `pcg_solve_optimized`,
-      `PardisoCholesky.refactor`, `scipy_solve`, `spsolve` with complex `x0`,
-      and distributed `amgx` apply): refuse complex inputs at entry with
-      `TypeError` before any cast or backend call instead of silently dropping
-      imaginary parts; real-to-real precision casts and complex hierarchies
-      remain unchanged.
-    - `safetensors` persistence writers (`save_sparse`, `save_dsparse`,
-      `save_sparse_sharded`, since 0.1.0): cleanly refuse complex inputs at
-      entry with `TypeError` (previously crashed with `KeyError` inside
-      `safetensors`), recommending saving real/imaginary parts separately or
-      using `save_mtx` / `torch.save`. Real tensors (including lazy negative
-      views) continue to save and load unchanged.
-    - `SparseTensor.eigs()` and `scipy_eigs` (since 0.1.0): previously routed
-      non-Hermitian complex matrices through Hermitian `EigshAdjoint` and took
-      `.real` in `scipy_eigs`, silently dropping imaginary parts; now dispatches
-      via `is_hermitian()`, returns true complex eigenvalues/eigenvectors via
-      `torch.linalg.eig` (differentiable for `n <= 1024`, for both complex
-      non-Hermitian and real non-symmetric matrices) or `scipy_eigs` (CPU
-      `n > 1024`, no grad), and raises clear errors where unsupported.
-  - **Public output-dtype changes on complex inputs**:
-    - `SparseTensor.svd()` (`scipy_svds`, since 0.1.0 / `SvdAdjoint`, since
-      0.3.1): returns real singular values `S` (`float64`/`float32`, matching
-      `torch.linalg.svd`) instead of complex, fixing `S.sum().backward()` and
-      complex `gradcheck` (callers using strict-dtype ops like
-      `U @ torch.diag(S) @ Vt` should cast `S.to(U.dtype)` or use
-      `(U * S) @ Vt`).
-    - `SparseTensor.eigsh()` on CPU `n > 1024` (`scipy_eigsh`, since 0.1.0 /
-      `EigshAdjoint`, since 0.3.1) and on CUDA / distributed (`_lobpcg_core`,
-      since 0.3.1): returns real eigenvalues (`float64`/`float32`, matching
-      `torch.linalg.eigh` and CPU `n <= 1024`) instead of complex, fixing
-      `.sum().backward()`.
-    - `scipy_norm` (since 0.1.0): returns a real scalar (`float64`/`float32`)
-      instead of complex.
-  - **Complex backward, multi-RHS, view-bit, and input-validation fixes**:
-    - `SparseTensor @ SparseTensor` (`SparseSparseMatmulFunction`, since 0.1.0):
-      conjugates `val_b` and `val_a` in `backward` (`grad_C @ B^H`,
-      `A^H @ grad_C`) and enables exact arbitrary-order complex derivatives.
-    - `SparseSolveFunction`: fixes the lazy conjugate-bit crash in complex
-      backward (crash present in 0.3.1–0.5.0; lacked conjugation in
-      0.1.0–0.2.1) and fixes 2-D multi-RHS (`[n, K]`) backward gradient shape
-      for both real and complex inputs (since 0.1.0).
-    - Lazily conjugated or negated views (`x.conj()`, `x.mH`, `x.mT.conj()`,
-      `torch._neg_view(x)`, `A.H()`): every external boundary (`.numpy()`,
-      `safetensors`, C/CUDA extensions) now routes through a single
-      materialisation helper (`torch_sla._materialize`), fixing crashes across
-      SciPy solves, `DetAdjoint.backward`, PyTorch ILU, PyAMG coarse LU,
-      `LUFactorization.solve`, `save_mtx`/`save_sparse`, and distributed AMG.
-    - `vi_solve` (since 0.4.0): rejects complex unknowns `u0` and complex
-      bounds at entry with a clear `TypeError` (complex parameters with a real
-      VI continue to work).
-- **Distributed `bicgstab_shard` buffer aliasing on real inputs (since
-  `v0.3.1`).** `shard_matvec` returns a slice view into the cached output
-  buffer `D._y_full_cache`. `bicgstab_shard` held `v = D._shard_matvec(p_hat)`
-  across `M_apply(s)` (which calls `D._shard_matvec` for `"polynomial"` /
-  `"neumann"` preconditioners) and `t = D._shard_matvec(s_hat)`, overwriting `v`
-  in place with `t` before the next iteration's `p = r + beta * (p - omega * v)`
-  update. Every caller of distributed BiCGStab (`DSparseTensor.solve(...,
-  method="bicgstab")`, `solve_distributed_shard`, or `torch_sla.solve(D, b,
-  method="bicgstab")`) on any real matrix (non-symmetric systems being the usual
-  case, as well as real symmetric positive definite matrices) from `v0.3.1`
-  through `v0.5.0` was affected, experiencing 1.5x to 46x extra iterations or
-  silent non-convergence within `maxiter=1000` (returning an inaccurate
-  solution, e.g. 1.45% relative error on 1-D convection-diffusion and 2.05% on
-  a 1-D SPD Laplacian). `bicgstab_shard` now copies `D._shard_matvec(p_hat)`
-  into its preallocated `v` buffer via `v.copy_(D._shard_matvec(p_hat))`,
-  restoring convergence matching single-process BiCGStab without changing
-  `shard_matvec` or any other solver.
-- **Wrong sign in sparse determinant (`scipy_det` / `SparseTensor.det()` and its
-  gradient) in v0.2.0 through v0.5.0.** `scipy_det` computed the permutation
-  parity from SuperLU's row permutation (`lu.perm_r`) alone and omitted the
-  column permutation (`lu.perm_c`) from SuperLU's factorization
-  `P_r A P_c = L U`. Every call routed through `scipy_det` returned `-det(A)`
-  (and gradients backpropagated through `det` via `DetAdjoint` carried the same
-  wrong sign `-det(A) * A^{-T}`) whenever `sign(lu.perm_c) == -1` (~50% of
-  sparse matrices of size `n >= 4` and ~26–39% at `n = 3`, across SPD,
-  symmetric indefinite, non-symmetric, and complex matrices in `float32`,
-  `float64`, `complex64`, and `complex128`). Affected public calls in released
-  versions **v0.2.0, v0.2.1, v0.3.1, v0.3.2, v0.3.3, v0.4.0, v0.4.1, v0.4.2,
-  and v0.5.0**: `SparseTensor.det()` (single, batched, and
-  disconnected-component paths on CPU, and on CUDA under the default
-  `DetConfig(cpu_fallback=True)`, whenever Cholesky via `scikit-sparse` is not
-  used), `SparseTensorList.det()`, `DSparseTensor.det()`, and direct
-  `scipy_det()` calls, together with their gradients through `DetAdjoint` (CPU
-  SuperLU, CUDA cuDSS, and CUDA dense-inverse fallback). Unaffected: `logdet()`
-  (which takes `abs(det)` or uses Cholesky/Hutchinson), block-sparse
-  `SparseTensor.det()`, CUDA `SparseTensor.det()` with
-  `DetConfig(cpu_fallback=False)`, and SPD `det()` when `scikit-sparse` CHOLMOD
-  succeeds. `scipy_det` now multiplies by both `_permutation_sign(lu.perm_r)`
-  and `_permutation_sign(lu.perm_c)`, keeping every magnitude and every
-  previously right-signed result bitwise identical.
-- **Exact cache verification and invalidation across `SparseTensor`,
-  `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`**:
-  - `SparseTensor.is_symmetric`, `is_hermitian`, and the default O(nnz)
-    `"gershgorin"` mode of `is_positive_definite` no longer cache stale
-    per-instance verdicts across in-place value edits or differing tolerance /
-    method arguments (zero extra memory on `SparseTensor`, zero clone overhead
-    on fresh `SparseTensor` solves; passing `matrix_type=` or a named `method=`
-    still skips inspection entirely). The O(N^3) dense `"cholesky"` and
-    `"eigenvalue"` modes of `is_positive_definite` remain cached per method,
-    confirmed on every hit via exact `torch.equal` against detached contiguous
-    clones (`24 B/nnz` for `float64` + `int64`, allocated only when those dense
-    modes are called).
-  - Pattern caches (`structural._PAIRING_CACHE`, `SparseFactorization._same_pattern`,
-    and `CUDSS_CACHE`) now confirm `(row, col)` element-wise via `torch.equal`
-    against stored index clones on every lookup instead of accepting on object
-    identity / `_version` alone, detecting edits through `.data` and shared
-    NumPy buffers (`SparseFactorization` and `CUDSS_CACHE` reuse their existing
-    index copies with zero extra memory; `_PAIRING_CACHE` keeps index clones
-    under an updated `512 MiB` default byte budget and frees them with the
-    index tensors via weakref).
-  - `SolverCache.get_or_build` now checks each non-inference tensor's
-    `_version` individually after `build()`, closing an ABA-edit gap when
-    normal and inference tensors are mixed in one matrix key.
-  - `torch_sla.distributed.invalidate_precond_cache(D)` (now also re-exported
-    from `torch_sla.distributed`) now clears **every** per-instance cache on
-    `DSparseTensor`: local CSR / transposed-CSR matvec caches
-    (`_local_csr_cache`, `_local_csrT_cache`), scratch / halo buffers,
-    preconditioner caches (`_owned_block_cache`, `_amg_hierarchy_cache`,
-    `_amgx_solver_cache`), collective global-view caches (`_full_tensor_cache`,
-    `_global_nnz_cache`), and any cached dense positive-definiteness verdict on
-    `D._local_tensor`.
-- **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
-  clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
-  Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values
-  (with duplicates across files), left `GLOO_SOCKET_IFNAME` unset (allowing
-  Gloo to bind the first address returned by `getaddrinfo(socket.gethostname())`,
-  which can be a non-loopback interface where the macOS Application Firewall
-  stalls incoming traffic after TCP connect for unsigned or ad-hoc-signed
-  Python builds such as `uv`-managed Python), omitted `SIGKILL` escalation on
-  timeout (leaving orphaned ranks that blocked `pytest` in `Py_FinalizeEx`),
-  and let test child processes run `Py_FinalizeEx` while PyTorch's
-  `ProcessGroupGloo` background `runLoop` threads were still alive past
-  `dist.destroy_process_group()` due to retained `DTensor` references
-  (`pytorch/pytorch#179238`, fix pending in `pytorch/pytorch#205282`), causing
-  intermittent `SIGABRT` (`-6`, `terminate called without an active exception`)
-  on Linux with PyTorch 2.10–2.16 and Python < 3.14. All 20 multi-process
-  distributed test modules now share `tests/_mp_helpers.py`: loopback
-  `GLOO_SOCKET_IFNAME` (`lo0`/`lo`), per-run isolated `FileStore` directories,
-  a shared hard deadline with fast-fail and guaranteed `terminate()`/`kill()`
-  cleanup, and orderly `dist.barrier()` + `dist.destroy_process_group()` +
-  `gc.collect()` followed by IPC queue / stdio flush and `os._exit()` in
-  spawned test children so `Py_FinalizeEx` never races surviving Gloo threads.
-  Updated `examples/distributed/launch.sh` and the distributed scaling guides
-  (EN/ZH) to use explicit loopback `--master_addr=127.0.0.1 --master_port=...`
-  with loopback `GLOO_SOCKET_IFNAME` (replacing `torchrun --standalone`, which
+- **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent
+  port clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on
+  exit.** Single-machine Gloo tests previously relied on hardcoded
+  `MASTER_PORT` values (with duplicates across files), left
+  `GLOO_SOCKET_IFNAME` unset (allowing Gloo to bind the first address returned
+  by `getaddrinfo(socket.gethostname())`, which can be a non-loopback
+  interface where the macOS Application Firewall stalls incoming traffic after
+  TCP connect for unsigned or ad-hoc-signed Python builds such as `uv`-managed
+  Python), omitted `SIGKILL` escalation on timeout (leaving orphaned ranks that
+  blocked `pytest` in `Py_FinalizeEx`), and let test child processes run
+  `Py_FinalizeEx` while PyTorch's `ProcessGroupGloo` background `runLoop`
+  threads were still alive past `dist.destroy_process_group()` due to retained
+  `DTensor` references (`pytorch/pytorch#179238`, fix pending in
+  `pytorch/pytorch#205282`), causing intermittent `SIGABRT` (`-6`,
+  `terminate called without an active exception`) on Linux with PyTorch
+  2.10–2.16 and Python < 3.14. All 20 multi-process distributed test modules
+  now share `tests/_mp_helpers.py`: loopback `GLOO_SOCKET_IFNAME` (`lo0`/`lo`),
+  per-run isolated `FileStore` directories, a shared hard deadline with
+  fast-fail and guaranteed `terminate()`/`kill()` cleanup, and orderly
+  `dist.barrier()` + `dist.destroy_process_group()` + `gc.collect()` followed
+  by IPC queue / stdio flush and `os._exit()` in spawned test children so
+  `Py_FinalizeEx` never races surviving Gloo threads. Updated
+  `examples/distributed/launch.sh` and the distributed scaling guides (EN/ZH)
+  to use explicit loopback `--master_addr=127.0.0.1 --master_port=...` with
+  loopback `GLOO_SOCKET_IFNAME` (replacing `torchrun --standalone`, which
   already hung on macOS when `socket.getfqdn()` did not resolve) and to
   document the upstream Linux Gloo teardown caveat honestly.
 - Updated legacy `DSparseTensor(val, row, col, ..., num_partitions=...)` and
@@ -333,6 +442,32 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   author in the `introduction.rst` BibTeX entries, the stray `x = ` in the
   `zh/index.rst` contact email, overstated multi-GPU scale claims in
   `zh/index.rst`, and redundant figure caption text in `operations.rst`.
+
+### Known issues
+
+- **Distributed Krylov and Newton solvers do not warn on non-convergence, and
+  `solve(D, b, return_info=True)` always reports `converged=True`.** None of
+  the distributed Shard(0) Krylov solvers (`cg_shard`, `bicgstab_shard`,
+  `gmres_shard`, and `minres_shard` since **v0.3.1**; `gmres_shard_op`,
+  `lsqr_shard`, and `lsmr_shard` since **v0.3.2**) emit a warning when they
+  stop at `maxiter` without reaching tolerance, `newton_shard` (since
+  **v0.3.2**) likewise stops at `max_iter` without warning, and
+  `torch_sla.solve(D, b, return_info=True)` on a distributed `DSparseTensor`
+  (since **v0.3.1**) returns `SolveInfo(iter_count=0, residual=float("nan"),
+  converged=True, ...)` regardless of whether the solver converged. Check the
+  residual `D @ x - b` (or nonlinear residual) directly when convergence
+  matters.
+- **STRUMPACK and Cholesky `logdet` changes were tested against stand-ins, not
+  against the optional compiled packages.** The STRUMPACK complex `TypeError`
+  guard and single-factorization batched backward were verified against
+  `torch-strumpack`'s source (`sparsexlab/torch-strumpack@4ab4cde`) and a
+  module-boundary stand-in in the test suite, not against a compiled
+  `torch-strumpack` wheel. Likewise, the complex `logdet(method="cholesky")`
+  real-dtype fix was verified against a stand-in for `scikit-sparse`
+  (`sksparse.cholmod`), not against the real `scikit-sparse` package.
+- **Distributed solvers were not run on a real multi-GPU machine for this
+  release.** Multi-process distributed tests ran on CPU (Gloo); real multi-GPU
+  (NCCL) execution was not exercised for v0.5.1.
 
 ## [0.5.0] - 2026-12-22
 
