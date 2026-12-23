@@ -396,6 +396,12 @@ class _ScaledLU:
         return self.lu.U.dtype
 
     def solve(self, b: np.ndarray) -> np.ndarray:
+        if np.iscomplexobj(b) and not np.issubdtype(self.dtype, np.complexfloating):
+            raise TypeError(
+                f"_ScaledLU coarse solver (dtype={self.dtype}) cannot be applied to a "
+                f"complex input (dtype={np.asarray(b).dtype}): the imaginary part "
+                "would be dropped."
+            )
         s = self.s if b.ndim == 1 else self.s[:, None]
         return s * self.lu.solve(np.ascontiguousarray(s * b, dtype=self.dtype))
 
@@ -763,6 +769,14 @@ class PyAMGHierarchy:
                 f"PyAMGHierarchy.v_cycle expects a vector [{n}] or a block "
                 f"[{n}, k], got shape {tuple(b.shape)}"
             )
+        if b.is_complex() and not self.dtype.is_complex:
+            raise TypeError(
+                f"PyAMGHierarchy (dtype={self.dtype}) cannot be applied to a "
+                f"complex input (dtype={b.dtype}): the imaginary part would be "
+                "dropped; build a complex hierarchy with "
+                "method='smoothed_aggregation', or apply to the real and "
+                "imaginary parts separately."
+            )
         return self._v_cycle(b.to(device=self.device, dtype=self.dtype))
 
     # Make instances usable as a preconditioner callable.
@@ -838,6 +852,14 @@ def pyamg_solve(val: Tensor, row: Tensor, col: Tensor,
     if hierarchy is None:
         hierarchy = _build_or_lookup_hierarchy(
             val, row, col, shape, method=method, kwargs=kwargs,
+        )
+    if b.is_complex() and not hierarchy.dtype.is_complex:
+        raise TypeError(
+            f"pyamg_solve with a real hierarchy (dtype={hierarchy.dtype}) "
+            f"cannot solve for a complex right-hand side (dtype={b.dtype}): "
+            "the imaginary part would be dropped; build a complex hierarchy "
+            "with method='smoothed_aggregation', or solve the real and "
+            "imaginary parts separately."
         )
 
     # Build a torch sparse handle for the finest-level A used in residual

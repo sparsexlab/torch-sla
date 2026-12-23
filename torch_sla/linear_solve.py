@@ -889,6 +889,12 @@ def spsolve(
             raise ValueError(
                 f"x0 must be a tensor of the shape of b {tuple(b.shape)}, got "
                 f"{tuple(x0.shape) if isinstance(x0, torch.Tensor) else type(x0).__name__}")
+        if x0.is_complex() and not b.is_complex():
+            raise TypeError(
+                f"spsolve initial guess x0 is complex ({x0.dtype}) for a real "
+                f"system (dtype={b.dtype}): the imaginary part would be dropped; "
+                "pass a real x0."
+            )
         x0 = x0.detach().to(dtype=b.dtype, device=b.device)
     if adjoint_rtol is not None:
         try:

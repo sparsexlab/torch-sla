@@ -614,6 +614,11 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
         U_vals_t = [_to_tensor(vs) if vs else None for vs in U_val_by_row]
 
         def apply(r: Tensor) -> Tensor:
+            if r.is_complex() and not complex_problem:
+                raise TypeError(
+                    f"ilu0_preconditioner (dtype={dtype}) cannot be applied to a "
+                    f"complex input (dtype={r.dtype}): the imaginary part would be dropped."
+                )
             # Forward solve L y = r  (unit lower diagonal).
             y = r.clone()
             for i in range(n):
@@ -638,6 +643,11 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
     complex_problem = dtype.is_complex
 
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex() and not complex_problem:
+            raise TypeError(
+                f"ilu0_preconditioner (dtype={dtype}) cannot be applied to a "
+                f"complex input (dtype={r.dtype}): the imaginary part would be dropped."
+            )
         r_np = to_numpy(r)
         z = lu.solve(r_np)
         if complex_problem:
@@ -1026,6 +1036,11 @@ def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
 def _wrap_mixed_precision(precond: Callable[[Tensor], Tensor]) -> Callable[[Tensor], Tensor]:
     """Wrap preconditioner to compute in float32."""
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex():
+            raise TypeError(
+                f"mixed-precision preconditioner only supports real inputs, "
+                f"got dtype={r.dtype}: the imaginary part would be dropped."
+            )
         r_f32 = r.float()
         z_f32 = precond(r_f32)
         return z_f32.to(r.dtype)
@@ -1038,6 +1053,11 @@ def polynomial_preconditioner_f32(A: CachedSparseMatrix, degree: int = 5) -> Cal
     
     Same as polynomial_preconditioner but computed in float32 for speed.
     """
+    if A.dtype.is_complex:
+        raise TypeError(
+            f"polynomial_preconditioner_f32 only supports real matrices, "
+            f"got dtype={A.dtype}: the imaginary part would be dropped."
+        )
     n = A.n
     device = A.device
     
@@ -1053,6 +1073,11 @@ def polynomial_preconditioner_f32(A: CachedSparseMatrix, degree: int = 5) -> Cal
     D_inv_f32 = 1.0 / torch.where(torch.abs(diag_f32) < eps, torch.ones_like(diag_f32), diag_f32)
     
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex():
+            raise TypeError(
+                f"polynomial_preconditioner_f32 only supports real inputs, "
+                f"got dtype={r.dtype}: the imaginary part would be dropped."
+            )
         r_f32 = r.float()
         z = D_inv_f32 * r_f32
         
@@ -1074,6 +1099,11 @@ def amg_preconditioner_f32(A: CachedSparseMatrix, num_smooth: int = 1, omega: fl
     """
     AMG preconditioner computed in float32 for speed.
     """
+    if A.dtype.is_complex:
+        raise TypeError(
+            f"amg_preconditioner_f32 only supports real matrices, "
+            f"got dtype={A.dtype}: the imaginary part would be dropped."
+        )
     n = A.n
     device = A.device
     
@@ -1099,6 +1129,11 @@ def amg_preconditioner_f32(A: CachedSparseMatrix, num_smooth: int = 1, omega: fl
                                           torch.ones_like(D_coarse_f32), D_coarse_f32)
     
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex():
+            raise TypeError(
+                f"amg_preconditioner_f32 only supports real inputs, "
+                f"got dtype={r.dtype}: the imaginary part would be dropped."
+            )
         r_f32 = r.float()
         
         # Pre-smooth
@@ -1241,6 +1276,11 @@ class MixedPrecisionMatrix:
     performs matvec in float32, returns float64.
     """
     def __init__(self, val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]):
+        if val.is_complex():
+            raise TypeError(
+                f"MixedPrecisionMatrix only supports real matrices, "
+                f"got dtype={val.dtype}: the imaginary part would be dropped."
+            )
         self.shape = shape
         self.device = val.device
         self.n = shape[0]
@@ -1258,6 +1298,11 @@ class MixedPrecisionMatrix:
     
     def matvec(self, x_f64: Tensor) -> Tensor:
         """Matrix-vector product: float32 matvec, float64 output."""
+        if x_f64.is_complex():
+            raise TypeError(
+                f"MixedPrecisionMatrix.matvec only supports real inputs, "
+                f"got dtype={x_f64.dtype}: the imaginary part would be dropped."
+            )
         x_f32 = x_f64.to(torch.float32)
         y_f32 = torch.mv(self._csr, x_f32)
         return y_f32.to(torch.float64)
@@ -1287,6 +1332,11 @@ def pcg_solve_mixed_precision(
     - High precision solution (float64 accumulation)
     - Same memory as float32 for matrix storage
     """
+    if A.dtype.is_complex or b.is_complex() or (x0 is not None and x0.is_complex()):
+        raise TypeError(
+            "pcg_solve_mixed_precision only supports real inputs: "
+            "the imaginary part would be dropped."
+        )
     device = A.device
     n = A.n
     
@@ -1451,7 +1501,13 @@ def pcg_solve_optimized(
 
     # Pre-allocate the preconditioned-residual buffer z (reused every iter).
     z = torch.empty_like(r)
-    z.copy_(preconditioner(r))
+    z_out = preconditioner(r)
+    if z_out.is_complex() and not complex_:
+        raise TypeError(
+            f"preconditioner returned a complex tensor (dtype={z_out.dtype}) "
+            f"for a real residual (dtype={dtype}): the imaginary part would be dropped."
+        )
+    z.copy_(z_out)
     p = z.clone()
     rz_old = torch.vdot(r, z)
 
@@ -1551,7 +1607,13 @@ def pcg_solve_optimized(
 
         # Preconditioned residual -- in-place into the pre-allocated z buffer
         # so we don't allocate a fresh n-sized tensor each iter.
-        z.copy_(preconditioner(r))
+        z_out = preconditioner(r)
+        if z_out.is_complex() and not complex_:
+            raise TypeError(
+                f"preconditioner returned a complex tensor (dtype={z_out.dtype}) "
+                f"for a real residual (dtype={dtype}): the imaginary part would be dropped."
+            )
+        z.copy_(z_out)
 
         rz_new = torch.vdot(r, z)
         if definite:
@@ -2711,6 +2773,11 @@ def pytorch_solve(
             M = get_preconditioner(A, preconditioner)
             # Wrap preconditioner for float64
             def M_f64(r):
+                if r.is_complex():
+                    raise TypeError(
+                        f"mixed-precision preconditioner only supports real inputs, "
+                        f"got dtype={r.dtype}: the imaginary part would be dropped."
+                    )
                 return M(r.to(torch.float32)).to(torch.float64)
             result = pcg_solve_mixed_precision(A, b, x0=x0, atol=atol, rtol=rtol,
                                                maxiter=maxiter, preconditioner=M_f64)

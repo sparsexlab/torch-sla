@@ -108,7 +108,10 @@ dtype、问题规模以及已安装的可选依赖来选择。
    - ``backend="amgx"`` （ ``amgx_solve`` 、 ``amgx_preconditioner`` 、
      ``amg(..., backend="amgx")`` ）仅支持实数 ``float32`` / ``float64`` 输入，
      遇到复数输入会在入口处抛出 ``TypeError`` ；复数 CUDA 矩阵请改用
-     ``backend="cudss"`` 或 ``backend="pytorch"`` 。
+     ``backend="cudss"`` 或 ``backend="pytorch"`` 。将任意后端构造的实数
+     :class:`~torch_sla.AMGPreconditioner` 或实数 ``PyAMGHierarchy`` 应用于
+     复数向量（无论直接调用还是作为 ``preconditioner=M`` 传入复数求解），
+     同样会在调用后端前抛出 ``TypeError`` 。
    - ``safetensors`` 写入函数（ ``save_sparse`` 、 ``save_dsparse`` 、
      ``save_sparse_sharded`` ）仅支持实数/整数张量，遇到复数输入会在入口处抛出
      ``TypeError`` ；请分别保存实部与虚部，或改用 Matrix Market 格式

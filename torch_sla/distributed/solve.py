@@ -195,6 +195,11 @@ def make_preconditioner(D, kind: Any, *, omega: float = 1.0,
         solver.setup_csr(crow, ccol, cval, no)
 
         def apply_amgx(r):
+            if r.is_complex():
+                raise TypeError(
+                    f"Distributed preconditioner 'amgx' supports real inputs only, "
+                    f"got dtype={r.dtype}: the imaginary part would be dropped."
+                )
             return solver.solve(r.contiguous())
 
         # Hold a reference so the AmgX C handles stay alive for the

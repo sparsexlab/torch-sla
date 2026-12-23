@@ -127,6 +127,18 @@ def scipy_solve(
     """
     if not SCIPY_AVAILABLE:
         raise ImportError("SciPy is required for CPU sparse operations")
+    if b.is_complex() and not val.is_complex():
+        raise TypeError(
+            f"scipy_solve with a real matrix (dtype={val.dtype}) cannot solve "
+            f"for a complex right-hand side (dtype={b.dtype}): the imaginary "
+            "part would be dropped; cast the matrix to a complex dtype first."
+        )
+    if M is not None and M.is_complex() and not val.is_complex():
+        raise TypeError(
+            f"scipy_solve with a real matrix (dtype={val.dtype}) cannot use a "
+            f"complex preconditioner (dtype={M.dtype}): the imaginary part "
+            "would be dropped."
+        )
     
     # Convert to SciPy
     A = torch_coo_to_scipy_csr(val, row, col, shape)

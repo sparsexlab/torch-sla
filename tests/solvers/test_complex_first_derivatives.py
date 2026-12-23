@@ -1312,3 +1312,344 @@ def test_amgx_refuses_complex_all_routes(monkeypatch):
             fake.solve(bc)
         with pytest.raises(TypeError, match="amgx.*real"):
             fake.solve(torch.ones(4, dtype=torch.float64), x0=bc)
+
+
+def test_amg_preconditioner_real_hierarchy_refuses_complex_standin_amgx(monkeypatch):
+    """A real ``AMGPreconditioner(backend='amgx')`` refuses complex vectors
+    directly and inside complex solves before invoking the AmgX backend;
+    real cross-precision casts keep their existing behaviour."""
+    import torch_sla.multigrid as multigrid
+    from torch_sla import amg
+
+    calls = []
+
+    class _StandinAmgxSolver:
+        def solve(self, r):
+            calls.append((r.dtype, tuple(r.shape)))
+            return 0.25 * r
+
+    def _fake_setup_amgx(val, row, col, shape, backend, options):
+        return _StandinAmgxSolver(), {"config": "{}"}
+
+    monkeypatch.setattr(multigrid, "_setup_amgx", _fake_setup_amgx)
+
+    n = 6
+    row, col, _, _, _, v_hpd, b_c = _tridiag_complex(n)
+    val_r = v_hpd.real.contiguous()
+    Ar64 = SparseTensor(val_r.to(torch.float64), row, col, (n, n))
+    Ar32 = SparseTensor(val_r.to(torch.float32), row, col, (n, n))
+    M64 = amg(Ar64, backend="amgx")
+    M32 = amg(Ar32, backend="amgx")
+
+    # Real same-precision and cross-precision casts keep exact behaviour
+    br64 = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
+    br32 = br64.to(torch.float32)
+    z64 = M64(br64)
+    assert z64.dtype == torch.float64
+    torch.testing.assert_close(z64, 0.25 * br64, rtol=0, atol=0)
+    z64_from_32 = M64(br32)
+    assert z64_from_32.dtype == torch.float64
+    torch.testing.assert_close(z64_from_32, 0.25 * br32.to(torch.float64), rtol=0, atol=0)
+    z32_from_64 = M32(br64)
+    assert z32_from_64.dtype == torch.float32
+    torch.testing.assert_close(z32_from_64, 0.25 * br64.to(torch.float32), rtol=0, atol=0)
+    assert len(calls) == 3
+
+    calls.clear()
+    for M in (M64, M32):
+        for cdt in (torch.complex64, torch.complex128):
+            Ac = SparseTensor(v_hpd.to(cdt), row, col, (n, n))
+            bc = b_c.to(cdt)
+            bc2 = torch.stack([bc, 1j * bc], dim=1)
+            for vec in (bc, bc.conj(), bc2, torch.zeros(n, 0, dtype=cdt)):
+                with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                    M(vec)
+            for method in ("cg", "bicgstab", "gmres", "minres"):
+                with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                    solve(Ac, bc, backend="pytorch", method=method, preconditioner=M)
+                with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                    solve(Ac, bc2, backend="pytorch", method=method, preconditioner=M)
+    assert calls == [], f"stand-in AmgX backend must never be called, got {calls}"
+
+
+def test_amg_preconditioner_real_hierarchy_refuses_complex_pyamg():
+    """A real ``AMGPreconditioner(backend='pyamg')`` refuses complex vectors
+    directly and inside complex solves without invoking ``_v_cycle``; real
+    cross-precision casts and complex smoothed-aggregation hierarchies remain
+    unchanged."""
+    pytest.importorskip("pyamg")
+    from torch_sla import amg
+
+    n = 8
+    row, col, _, _, _, v_hpd, b_c = _tridiag_complex(n)
+    val_r = v_hpd.real.contiguous()
+    Ar64 = SparseTensor(val_r.to(torch.float64), row, col, (n, n))
+    Ar32 = SparseTensor(val_r.to(torch.float32), row, col, (n, n))
+    M64 = amg(Ar64, backend="pyamg")
+    M32 = amg(Ar32, backend="pyamg")
+
+    # Real cross-precision casts keep exact behaviour (bitwise equal to _v_cycle)
+    br64 = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
+    br32 = br64.to(torch.float32)
+    torch.testing.assert_close(
+        M64(br32), M64._impl._v_cycle(br32.to(torch.float64)), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        M32(br64), M32._impl._v_cycle(br64.to(torch.float32)), rtol=0, atol=0
+    )
+
+    # Spy on _v_cycle: must never be invoked for complex inputs
+    invoked = []
+    for M in (M64, M32):
+        orig = M._impl._v_cycle
+
+        def _spy(r, _orig=orig):
+            invoked.append(r.dtype)
+            return _orig(r)
+
+        M._impl._v_cycle = _spy
+        for cdt in (torch.complex64, torch.complex128):
+            Ac = SparseTensor(v_hpd.to(cdt), row, col, (n, n))
+            bc = b_c.to(cdt)
+            bc2 = torch.stack([bc, 1j * bc], dim=1)
+            for vec in (bc, bc.conj(), bc2, torch.zeros(n, 0, dtype=cdt)):
+                with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                    M(vec)
+            for method in ("cg", "bicgstab", "gmres", "minres"):
+                with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                    solve(Ac, bc, backend="pytorch", method=method, preconditioner=M)
+                with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                    solve(Ac, bc2, backend="pytorch", method=method, preconditioner=M)
+    assert invoked == []
+
+    # Complex hierarchy (smoothed_aggregation) with complex vector is unchanged
+    for cdt in (torch.complex64, torch.complex128):
+        Ac = SparseTensor(v_hpd.to(cdt), row, col, (n, n))
+        bc = b_c.to(cdt)
+        Mc = amg(Ac, backend="pyamg", method="smoothed_aggregation")
+        zc = Mc(bc)
+        assert zc.dtype == cdt and torch.isfinite(zc).all()
+        torch.testing.assert_close(
+            Mc(bc.conj()), Mc(bc.conj().resolve_conj()), rtol=0, atol=0
+        )
+        assert Mc(br64).dtype == cdt
+        x = solve(Ac, bc, backend="pytorch", method="cg", preconditioner=Mc,
+                  atol=1e-6 if cdt == torch.complex64 else 1e-12)
+        x_ref = torch.linalg.solve(Ac.to_dense(), bc)
+        tol = 1e-4 if cdt == torch.complex64 else 1e-10
+        torch.testing.assert_close(x, x_ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.cuda
+def test_amg_preconditioner_real_hierarchy_refuses_complex_cuda():
+    """On CUDA, real AMG hierarchies (PyAMG and, when available, AmgX) refuse
+    complex vectors directly and inside complex solves with ``TypeError``."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from torch_sla import amg
+    from torch_sla.backends.amgx_backend import is_amgx_available
+    from torch_sla.backends.pyamg_backend import is_pyamg_available
+
+    backends = []
+    if is_pyamg_available():
+        backends.append("pyamg")
+    if is_amgx_available():
+        backends.append("amgx")
+    if not backends:
+        pytest.skip("neither pyamg nor torch-amgx available")
+
+    n = 8
+    row, col, _, _, _, v_hpd, b_c = _tridiag_complex(n)
+    row_g, col_g = row.cuda(), col.cuda()
+    Ar = SparseTensor(v_hpd.real.contiguous().cuda(), row_g, col_g, (n, n))
+    Ac = SparseTensor(v_hpd.cuda(), row_g, col_g, (n, n))
+    bc = b_c.cuda()
+    br = torch.ones(n, dtype=torch.float64, device="cuda")
+
+    for bk in backends:
+        M = amg(Ar, backend=bk)
+        try:
+            assert M(br).dtype == torch.float64
+            assert M(br.float()).dtype == torch.float64
+            with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                M(bc)
+            with pytest.raises(TypeError, match="imaginary part would be dropped"):
+                solve(Ac, bc, backend="pytorch", method="cg", preconditioner=M)
+        finally:
+            M.free()
+
+
+def test_real_preconditioners_and_cast_sites_refuse_complex(monkeypatch):
+    """Every other preconditioner, coarse solver, cached operator, and solver
+    entry cast site refuses complex inputs on real operators with ``TypeError``
+    instead of silently dropping imaginary parts."""
+    import numpy as np
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spla
+    from torch_sla.backends import pyamg_backend, pytorch_backend, scipy_backend
+    from torch_sla.backends.pardiso_backend import PardisoCholesky
+    from torch_sla.backends.pytorch_backend import (
+        CachedSparseMatrix,
+        MixedPrecisionMatrix,
+        _wrap_mixed_precision,
+        amg_preconditioner_f32,
+        ilu0_preconditioner,
+        jacobi_preconditioner,
+        pcg_solve_mixed_precision,
+        pcg_solve_optimized,
+        polynomial_preconditioner_f32,
+    )
+
+    n = 6
+    row, col, _, _, _, v_hpd, b_c = _tridiag_complex(n)
+    val_r = v_hpd.real.contiguous()
+    br = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
+    bc = b_c.to(torch.complex128)
+    A_real = CachedSparseMatrix(val_r, row, col, (n, n))
+    A_cplx = CachedSparseMatrix(v_hpd, row, col, (n, n))
+
+    # 1. PyAMGHierarchy.v_cycle / __call__ / pyamg_solve (when pyamg installed)
+    if pyamg_backend.is_pyamg_available():
+        H = pyamg_backend.pyamg_preconditioner(val_r, row, col, (n, n))
+        assert H(br.float()).dtype == torch.float64
+        with pytest.raises(TypeError, match="imaginary part would be dropped"):
+            H(bc)
+        with pytest.raises(TypeError, match="imaginary part would be dropped"):
+            H.v_cycle(torch.stack([bc, bc], dim=1))
+        with pytest.raises(TypeError, match="imaginary part would be dropped"):
+            pyamg_backend.pyamg_solve(val_r, row, col, (n, n), bc, hierarchy=H)
+
+    # 2. _ScaledLU.solve coarse solver
+    A_csc = sp.coo_matrix(
+        (val_r.numpy(), (row.numpy(), col.numpy())), shape=(n, n)
+    ).tocsc()
+    scaled_lu = pyamg_backend._ScaledLU(spla.splu(A_csc), np.ones(n, dtype=np.float64))
+    assert np.allclose(A_csc @ scaled_lu.solve(br.numpy()), br.numpy())
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        scaled_lu.solve(bc.numpy())
+
+    # 3. ilu0_preconditioner (pure-Python path and spilu fallback)
+    M_ilu = ilu0_preconditioner(A_real)
+    assert M_ilu(br).dtype == torch.float64
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        M_ilu(bc)
+
+    real_np_full = np.full
+    full_calls = [0]
+
+    def _fail_second_full(*args, **kwargs):
+        full_calls[0] += 1
+        if full_calls[0] == 2:
+            raise RuntimeError("force spilu fallback")
+        return real_np_full(*args, **kwargs)
+
+    monkeypatch.setattr(np, "full", _fail_second_full)
+    M_ilu_fb = ilu0_preconditioner(A_real)
+    monkeypatch.setattr(np, "full", real_np_full)
+    assert M_ilu_fb(br).dtype == torch.float64
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        M_ilu_fb(bc)
+
+    # 4. Mixed-precision float32/float64 preconditioners and solver
+    M_mp = _wrap_mixed_precision(jacobi_preconditioner(
+        CachedSparseMatrix(val_r.float(), row, col, (n, n))
+    ))
+    assert M_mp(br).dtype == torch.float64
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        M_mp(bc)
+
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        polynomial_preconditioner_f32(A_cplx)
+    M_poly32 = polynomial_preconditioner_f32(A_real)
+    assert M_poly32(br).dtype == torch.float64
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        M_poly32(bc)
+
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        amg_preconditioner_f32(A_cplx)
+    M_amg32 = amg_preconditioner_f32(A_real)
+    assert M_amg32(br).dtype == torch.float64
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        M_amg32(bc)
+
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        MixedPrecisionMatrix(v_hpd, row, col, (n, n))
+    MPM = MixedPrecisionMatrix(val_r, row, col, (n, n))
+    assert MPM.matvec(br).dtype == torch.float64
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        MPM.matvec(bc)
+
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        pcg_solve_mixed_precision(A_cplx, br)
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        pcg_solve_mixed_precision(A_real, bc)
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        pcg_solve_mixed_precision(A_real, br, x0=bc)
+    assert pcg_solve_mixed_precision(A_real, br).converged
+
+    # 5. pcg_solve_optimized direct call with preconditioner returning complex
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        pcg_solve_optimized(A_real, br, preconditioner=lambda r: r.to(torch.complex128))
+
+    # 6. PardisoCholesky.refactor on real factor with complex data
+    fake_pd = object.__new__(PardisoCholesky)
+    fake_pd.dtype = np.dtype(np.float64)
+    with pytest.raises(TypeError, match="complex values need complex factors"):
+        fake_pd.refactor(bc.numpy())
+
+    # 7. scipy_solve direct call with real matrix and complex b / M
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        scipy_backend.scipy_solve(val_r, row, col, (n, n), bc)
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        scipy_backend.scipy_solve(
+            val_r, row, col, (n, n), br, method="cg",
+            M=torch.eye(n, dtype=torch.complex128),
+        )
+
+    # 8. spsolve initial guess x0 complex on real system (real precision cast stays ok)
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        spsolve(val_r, row, col, (n, n), br, backend="pytorch", method="cg", x0=bc)
+    x_from_f32_x0 = spsolve(
+        val_r, row, col, (n, n), br, backend="pytorch", method="cg", x0=br.float()
+    )
+    assert x_from_f32_x0.dtype == torch.float64
+
+    # 9. distributed make_preconditioner('amgx') apply_amgx refuses complex r
+    import sys
+    import types
+    from torch_sla.distributed.solve import make_preconditioner
+
+    amgx_calls = []
+
+    class _FakeAmgxCfg:
+        def __init__(self, **kwargs):
+            pass
+
+    class _FakeAmgxSlv:
+        def __init__(self, cfg, device=None):
+            pass
+
+        def setup_csr(self, crow, ccol, cval, n_rows):
+            pass
+
+        def solve(self, r):
+            amgx_calls.append(r.dtype)
+            return r
+
+    fake_mod = types.ModuleType("torch_amgx")
+    fake_mod.Config = _FakeAmgxCfg
+    fake_mod.Solver = _FakeAmgxSlv
+    monkeypatch.setitem(sys.modules, "torch_amgx", fake_mod)
+
+    dummy_part = types.SimpleNamespace(owned_nodes=torch.arange(n))
+    dummy_D = types.SimpleNamespace(
+        _spec=types.SimpleNamespace(placement=types.SimpleNamespace(partition=dummy_part)),
+        _local_tensor=SparseTensor(val_r, row, col, (n, n)),
+    )
+    apply_amgx = make_preconditioner(dummy_D, "amgx")
+    assert apply_amgx(br).dtype == torch.float64
+    assert len(amgx_calls) == 1
+    amgx_calls.clear()
+    with pytest.raises(TypeError, match="imaginary part would be dropped"):
+        apply_amgx(bc)
+    assert amgx_calls == []

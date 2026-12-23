@@ -111,6 +111,10 @@ The current backend lineup and what each supports:
      ``amg(..., backend="amgx")``) only supports real ``float32`` / ``float64``
      inputs and refuses complex inputs at entry with ``TypeError``; use
      ``backend="cudss"`` or ``backend="pytorch"`` for complex CUDA matrices.
+     Applying a real :class:`~torch_sla.AMGPreconditioner` (from any
+     :func:`~torch_sla.amg` backend) or real ``PyAMGHierarchy`` to a complex
+     vector — directly or via ``preconditioner=M`` in a complex solve — also
+     raises ``TypeError`` before any backend is invoked.
    - ``safetensors`` writers (``save_sparse``, ``save_dsparse``,
      ``save_sparse_sharded``) only support real/integer tensors and refuse
      complex inputs at entry with ``TypeError``; save real and imaginary parts

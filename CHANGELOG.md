@@ -125,6 +125,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     - `backend="amgx"` (`spsolve`, `solve`, `solve_batch`, `amgx_solve`,
       `amgx_preconditioner`, `AmgXSolver`): cleanly refuses complex inputs at
       entry with `TypeError` before calling the `torch-amgx` extension.
+    - Real preconditioners, coarse solvers, and cast sites on complex inputs
+      (`AMGPreconditioner.__call__` across every `torch_sla.amg` backend,
+      `PyAMGHierarchy.v_cycle` / `pyamg_solve` / `_ScaledLU.solve`, real
+      `ilu0_preconditioner`, float32/mixed-precision preconditioners and
+      `MixedPrecisionMatrix` / `pcg_solve_mixed_precision`, `pcg_solve_optimized`,
+      `PardisoCholesky.refactor`, `scipy_solve`, `spsolve` with complex `x0`,
+      and distributed `amgx` apply): refuse complex inputs at entry with
+      `TypeError` before any cast or backend call instead of silently dropping
+      imaginary parts; real-to-real precision casts and complex hierarchies
+      remain unchanged.
     - `safetensors` persistence writers (`save_sparse`, `save_dsparse`,
       `save_sparse_sharded`, since 0.1.0): cleanly refuse complex inputs at
       entry with `TypeError` (previously crashed with `KeyError` inside

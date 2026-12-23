@@ -331,6 +331,14 @@ class AMGPreconditioner:
         if r.dim() not in (1, 2) or r.shape[0] != n:
             raise ValueError(f"expected a vector [{n}] or a block [{n}, k], "
                              f"got shape {tuple(r.shape)}")
+        if r.is_complex() and not self.dtype.is_complex:
+            raise TypeError(
+                f"AMGPreconditioner (backend={self.backend!r}, dtype={self.dtype}) "
+                f"cannot be applied to a complex input (dtype={r.dtype}): "
+                "the imaginary part would be dropped; build a complex hierarchy "
+                "with backend='pyamg' and method='smoothed_aggregation', or "
+                "apply to the real and imaginary parts separately."
+            )
         with torch.no_grad():
             r = r.to(device=self.device, dtype=self.dtype)
             if r.numel() == 0:
