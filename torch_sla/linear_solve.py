@@ -705,7 +705,8 @@ def spsolve(
         ``"jacobi"`` (default), ``"ssor"``, ``"ic0"``, ``"amg"``, ``"none"``,
         ...; AmgX: its preconditioners), or a callable ``r -> z``, a linear map
         on vectors of ``b``'s dtype and device applied to one ``[n]`` vector at a
-        time without a graph (it is not differentiated through). A callable is
+        time without a graph (it is not differentiated through); do not modify
+        ``A`` in place while a solve is running. A callable is
         used by the PyTorch backend's ``"cg"`` and ``"minres"`` (the map must be
         symmetric -- Hermitian -- positive definite; CG stops when
         ``r^H z <= 0`` or ``p^H A p <= 0`` shows that the map or ``A`` is not,

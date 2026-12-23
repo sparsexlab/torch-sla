@@ -655,7 +655,8 @@ callable 作为 ``preconditioner`` 传入即可,例如一个 AMG 循环、一个
   PyTorch 后端, ``method="auto"`` 即 BiCGStab;其他后端或方法,或
   ``mixed_precision=True``,会抛出 ``ValueError``。
 - 映射每次接收一个 ``[n]`` 向量( ``[n, K]`` 右端项的各列依次求解),并且必须返回
-  形状、dtype 和设备都相同的张量。
+  形状、dtype 和设备都相同的张量。求解进行期间不要原地修改 ``A`` (其值或索引):
+  对已排序的 COO 输入,PyTorch 后端直接共享其底层存储。
 - 反向传播用同样的方法、容差和映射求解 ``A^H lambda = dL/dx``,其右端项被归一化
   为单位范数(因此梯度与损失的尺度无关):它在相对 ``||dL/dx||`` 达到
   ``max(atol, rtol)`` 时停止,给定 ``adjoint_rtol`` 时则在 ``adjoint_rtol`` 处停止

@@ -1,8 +1,11 @@
 """Tests for B1 (CachedSparseMatrix direct CSR fast path & fallback index release)."""
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
+
 from torch_sla import SparseTensor, solve
 from torch_sla.backends import pytorch_backend as pb
 from torch_sla.backends.pytorch_backend import (
@@ -224,6 +227,79 @@ class TestCachedSparseMatrixFastPath:
         x2 = solve(A2, b2, backend="pytorch", method="cg", preconditioner="jacobi", rtol=1e-12, atol=0.0)
         assert torch.allclose(x2, 0.5 * x1, rtol=1e-10, atol=1e-10)
 
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+    @pytest.mark.parametrize("sorted_input", [True, False])
+    def test_direct_grad_tracked_real_and_complex_match_reference(self, dtype, sorted_input):
+        val0, row, col, shape = _spd_tridiag(6, dtype)
+        if not sorted_input:
+            perm = torch.arange(val0.numel() - 1, -1, -1)
+            val0, row, col = val0[perm], row[perm], col[perm]
+        base = val0.clone().requires_grad_(True)
+        val = base * 2.0  # non-leaf tensor requiring grad
+
+        with torch.enable_grad():
+            if dtype.is_complex:
+                with pytest.raises(RuntimeError) as ref_exc:
+                    _ref_csr(val, row, col, shape)
+                with pytest.raises(RuntimeError) as got_exc:
+                    _coo_to_csr(val, row, col, shape)
+                assert type(got_exc.value) is type(ref_exc.value)
+            else:
+                ref = _ref_csr(val, row, col, shape)
+                got = _coo_to_csr(val, row, col, shape)
+                assert type(got.grad_fn) is type(ref.grad_fn)
+                g_ref = torch.autograd.grad(ref.values().sum(), base, create_graph=True)[0]
+                g_got = torch.autograd.grad(got.values().sum(), base, create_graph=True)[0]
+                assert g_got.requires_grad == g_ref.requires_grad
+                assert torch.equal(g_got, g_ref)
+
+    def test_public_solve_requires_grad_keeps_direct_fast_path(self, monkeypatch):
+        val, row, col, shape = _spd_tridiag(12, torch.float64)
+        val.requires_grad_(True)
+        b = torch.linspace(1.0, 2.0, 12, dtype=torch.float64, requires_grad=True)
+        A = SparseTensor(val, row, col, shape)
+
+        orig_stack = torch.stack
+        orig_coo = torch.sparse_coo_tensor
+
+        def fail_stack(*args, **kwargs):
+            raise AssertionError("forward solve() with requires_grad must keep direct CSR path")
+
+        def fail_coo(*args, **kwargs):
+            raise AssertionError("forward solve() with requires_grad must keep direct CSR path")
+
+        monkeypatch.setattr(torch, "stack", fail_stack)
+        monkeypatch.setattr(torch, "sparse_coo_tensor", fail_coo)
+        x = solve(A, b, backend="pytorch", method="cg", preconditioner="jacobi", rtol=1e-12, atol=0.0)
+        monkeypatch.setattr(torch, "stack", orig_stack)
+        monkeypatch.setattr(torch, "sparse_coo_tensor", orig_coo)
+
+        g_val, g_b = torch.autograd.grad((x ** 2).sum(), (val, b), create_graph=True)
+        h_val, h_b = torch.autograd.grad((g_val ** 2).sum() + (g_b ** 2).sum(), (val, b))
+        assert torch.isfinite(h_val).all() and torch.isfinite(h_b).all()
+
+    def test_int32_large_m_uses_int64_boundaries(self, monkeypatch):
+        class _StopAfterCheck(Exception):
+            pass
+
+        seen = {}
+        orig_arange = torch.arange
+
+        def capture_arange(*args, **kwargs):
+            seen["args"] = args
+            seen["dtype"] = kwargs.get("dtype")
+            raise _StopAfterCheck()
+
+        row = torch.tensor([0], dtype=torch.int32)
+        col = torch.tensor([0], dtype=torch.int32)
+        val = torch.tensor([1.0], dtype=torch.float64)
+        m = (1 << 31) - 1
+        monkeypatch.setattr(torch, "arange", capture_arange)
+        with pytest.raises(_StopAfterCheck):
+            _coo_to_csr(val, row, col, (m, 1))
+        monkeypatch.setattr(torch, "arange", orig_arange)
+        assert seen["dtype"] == torch.int64
+
     def test_all_cached_sparse_matrix_consumers(self):
         val, row, col, shape = _spd_tridiag(12, torch.float64)
         A = SparseTensor(val, row, col, shape)
@@ -342,6 +418,115 @@ class TestPCGNoWastedPreconditionerCall:
         )
         assert not resn.converged and resn.num_iters == 0 and calls == 0
         assert rn["breakdown"] == "the residual is not finite"
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+    def test_maxiter_zero_residual_bitwise_matches_torch_norm(self, dtype):
+        val, row, col, shape = _spd_tridiag(16, dtype)
+        cm = CachedSparseMatrix(val, row, col, shape)
+        b_real = torch.linspace(1.0, 2.0, 16, dtype=torch.float64)
+        if dtype.is_complex:
+            b = b_real.to(dtype) + 0.5j * torch.linspace(0.5, 1.5, 16, dtype=torch.float64).to(dtype)
+        else:
+            b = b_real.to(dtype)
+        calls = 0
+
+        def precond(r):
+            nonlocal calls
+            calls += 1
+            return r * 0.25
+
+        # Unconverged maxiter=0: residual matches torch.norm(r).item() bit-for-bit
+        rep = {}
+        res = pb.pcg_solve_optimized(
+            cm, b, atol=0.0, rtol=1e-10, maxiter=0,
+            preconditioner=precond, definite=True, report=rep, warn=False,
+        )
+        expected = torch.norm(b).item()
+        assert not res.converged and res.num_iters == 0 and calls == 0
+        assert res.residual == expected
+        assert rep["residual_norms"] == [expected]
+
+        # Converged x0 with maxiter=0: residual still matches torch.norm(r_0).item()
+        x_exact = torch.linalg.solve(SparseTensor(val, row, col, shape).to_dense(), b)
+        r0 = b - cm.matvec(x_exact)
+        expected_conv = torch.norm(r0).item()
+        rep_c = {}
+        rtol = 1e-5 if dtype in (torch.float32, torch.complex64) else 1e-10
+        res_c = pb.pcg_solve_optimized(
+            cm, b, x0=x_exact, atol=0.0, rtol=rtol, maxiter=0,
+            preconditioner=precond, definite=True, report=rep_c, warn=False,
+        )
+        assert res_c.converged and res_c.num_iters == 0 and calls == 0
+        assert res_c.residual == expected_conv
+        assert rep_c["residual_norms"] == [expected_conv]
+
+        # Verify this test actually distinguishes torch.norm(r) from sqrt(vdot(r, r))
+        # on float32/float64/complex64 (as in base vs vdot-sqrt).
+        if dtype in (torch.float32, torch.float64, torch.complex64):
+            vdot_res = math.sqrt(
+                (torch.vdot(b, b).real if dtype.is_complex else torch.vdot(b, b)).item()
+            )
+            assert expected != vdot_res
+
+    def test_definite_beta_breakdown_nonhermitian_and_underflow_overflow(self):
+        # 1. Complex non-Hermitian preconditioner: rz_0 = 1+1j, rz_1 = 1-1j =>
+        #    Re(r^H z) > 0 but beta = -1j has Re(beta) = 0 -> rz_breakdown after iter 1.
+        val_c, row_c, col_c, sh_c = _spd_tridiag(4, torch.complex128)
+        cm_c = CachedSparseMatrix(val_c, row_c, col_c, sh_c)
+        b_c = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.complex128)
+        cnt_c = [0]
+
+        def nonherm_pc(r):
+            cnt_c[0] += 1
+            return r * (1.0 + 1.0j) if cnt_c[0] == 1 else r * (1.0 - 1.0j)
+
+        rep_nh = {}
+        res_nh = pb.pcg_solve_optimized(
+            cm_c, b_c, atol=0.0, rtol=1e-10, maxiter=5,
+            preconditioner=nonherm_pc, definite=True, report=rep_nh, warn=False,
+        )
+        assert not res_nh.converged and res_nh.num_iters == 1
+        assert rep_nh["breakdown"] is not None
+        assert "r^H z" in rep_nh["breakdown"] and "after iteration 1" in rep_nh["breakdown"]
+
+        # 2. beta underflow (1e140 then 1e-200) and overflow (1e-140 then 1e200):
+        #    iteration 0 succeeds (pAp_0 ~ 1e+-280 is finite and positive),
+        #    rz_1 > 0 is finite, but beta = rz_1 / rz_0 underflows to 0 or
+        #    overflows to inf -> must report rz_breakdown after iteration 1
+        #    (not pap_breakdown).
+        val_r, row_r, col_r, sh_r = _spd_tridiag(16, torch.float64)
+        cm_r = CachedSparseMatrix(val_r, row_r, col_r, sh_r)
+        b_r = torch.tensor([1.0 / 3.0, 1.0 / 7.0, 1.0 / 11.0, 1.0 / 13.0] * 4, dtype=torch.float64)
+        for s0, s1 in [(1e140, 1e-200), (1e-140, 1e200)]:
+            cnt = [0]
+
+            def scale_pc(r, s0=s0, s1=s1, cnt=cnt):
+                cnt[0] += 1
+                return r * (s0 if cnt[0] == 1 else s1)
+
+            rep_s = {}
+            res_s = pb.pcg_solve_optimized(
+                cm_r, b_r, atol=0.0, rtol=1e-10, maxiter=5,
+                preconditioner=scale_pc, definite=True, report=rep_s, warn=False,
+            )
+            assert not res_s.converged and res_s.num_iters == 1
+            assert rep_s["breakdown"] is not None
+            assert "r^H z" in rep_s["breakdown"] and "after iteration 1" in rep_s["breakdown"]
+
+        # Reverse order (1e-200 then 1e140) underflows p^H A p on iteration 0 -> pap_breakdown
+        cnt_rev = [0]
+
+        def rev_pc(r):
+            cnt_rev[0] += 1
+            return r * (1e-200 if cnt_rev[0] == 1 else 1e140)
+
+        rep_rev = {}
+        res_rev = pb.pcg_solve_optimized(
+            cm_r, b_r, atol=0.0, rtol=1e-10, maxiter=5,
+            preconditioner=rev_pc, definite=True, report=rep_rev, warn=False,
+        )
+        assert not res_rev.converged and res_rev.num_iters == 0
+        assert rep_rev["breakdown"] is not None and "p^H A p" in rep_rev["breakdown"]
 
     def test_maxiter_hit_calls_preconditioner_maxiter_times(self):
         val, row, col, shape = _spd_tridiag(24, torch.float64)

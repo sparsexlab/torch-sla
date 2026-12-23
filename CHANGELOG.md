@@ -14,7 +14,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per-solve `torch.stack` + `sparse_coo_tensor` + `coalesce` copy (~64 B/nnz
   peak, ~24 B/nnz retained) while keeping outputs bitwise identical; on the
   unsorted/duplicate fallback path it clones `col_indices` so the `[2, nnz]`
-  coalesced COO index buffer is released immediately. `pcg_solve_optimized`
+  coalesced COO index buffer is released immediately. Because the direct CSR
+  path shares storage with sorted unique COO inputs, callers (including
+  callable preconditioners) must not modify `A` in place while a solve is
+  running. `pcg_solve_optimized`
   now checks convergence before applying the preconditioner so a `k`-iteration
   CG solve calls the preconditioner `k` times instead of `k + 1` (and `0`
   times when the initial residual already meets the tolerance), preserving the

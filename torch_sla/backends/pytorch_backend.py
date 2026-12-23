@@ -195,6 +195,7 @@ def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -
     ``col_indices`` if it views the ``[2, nnz]`` coalesced COO index buffer so
     the dead row-index row can be released immediately.
     """
+    grad_tracked = torch.is_grad_enabled() and val.requires_grad
     if len(shape) == 2:
         m, n = int(shape[0]), int(shape[1])
         can_direct = (
@@ -208,8 +209,11 @@ def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -
             and col.device == val.device
             and row.dtype in (torch.int32, torch.int64)
             and col.dtype in (torch.int32, torch.int64)
-            # Match PyTorch's _to_sparse_csr error for complex requires_grad under grad mode.
-            and not (torch.is_grad_enabled() and val.requires_grad and val.is_complex())
+            # Preserve PyTorch's exact autograd graph / complex error when
+            # called directly under grad mode with a tracked val tensor.
+            # Public solve() runs forward/backward inside no_grad() and still
+            # takes the direct fast path.
+            and not grad_tracked
             and _is_sorted_unique_coo(row, col, m, n)
         )
         if can_direct:
@@ -257,15 +261,16 @@ def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -
     coo = torch.sparse_coo_tensor(indices, val, shape, device=val.device, dtype=val.dtype)
     csr = coo.to_sparse_csr()
     del indices, coo
-    col_ind = csr.col_indices()
-    if col_ind.untyped_storage().nbytes() > col_ind.numel() * col_ind.element_size():
-        crow = csr.crow_indices()
-        col_copy = col_ind.clone()
-        val_csr = csr.values()
-        del csr, col_ind
-        csr = torch.sparse_csr_tensor(
-            crow, col_copy, val_csr, size=shape, check_invariants=False
-        )
+    if not grad_tracked:
+        col_ind = csr.col_indices()
+        if col_ind.untyped_storage().nbytes() > col_ind.numel() * col_ind.element_size():
+            crow = csr.crow_indices()
+            col_copy = col_ind.clone()
+            val_csr = csr.values()
+            del csr, col_ind
+            csr = torch.sparse_csr_tensor(
+                crow, col_copy, val_csr, size=shape, check_invariants=False
+            )
     return csr
 
 
@@ -1491,7 +1496,7 @@ def pcg_solve_optimized(
     - Sync-free ``alpha`` / ``beta`` as 0-d GPU tensors fed to
       ``addcmul_``/``mul_`` (avoids extra ``.item()`` host syncs per iter);
       one transfer to the host per iteration, of ``||r||^2`` (bundled with
-      ``r^H z`` and ``alpha`` when ``definite=True``).
+      ``alpha`` and ``beta`` when ``definite=True``).
 
     Breakdown: the iteration stops, with the last iterate, when the residual
     is not finite or when ``r^H z`` or ``p^H A p`` is zero or not finite. The
@@ -1503,7 +1508,7 @@ def pcg_solve_optimized(
     ``definite=True`` -- the contract of a preconditioner given as a callable:
     ``A`` and the map Hermitian positive definite -- the iteration also stops
     when the real part of either is ``<= 0``, which leaves ``r`` finite: then
-    ``r^H z`` and ``alpha`` are written into a buffer that goes to the host
+    ``alpha`` and ``beta`` are written into a buffer that goes to the host
     with ``||r||^2``. A breakdown warns (``warn``) and is reported as not
     converged.
 
@@ -1534,8 +1539,9 @@ def pcg_solve_optimized(
         return SolveResult(x, iters, residual, converged)
 
     def bad(value):
-        # r^H z or alpha = r^H z / p^H A p: zero, infinite or NaN (or, if
-        # definite, negative).
+        # r^H z, or alpha = r^H z / p^H A p and beta = r^H z (new) / r^H z (old)
+        # with the r^H z they divide by checked already: zero, infinite or NaN
+        # (or, if definite, negative).
         return not math.isfinite(value) or value == 0.0 or (definite and value < 0.0)
 
     if b_norm == 0.0:
@@ -1557,8 +1563,19 @@ def pcg_solve_optimized(
     complex_ = r.is_complex()
     real = (lambda t: t.real) if complex_ else (lambda t: t)
 
+    if maxiter <= 0:
+        residual = torch.norm(r).item()
+        norms.append(residual)
+        if residual < tol_sq ** 0.5 or residual == 0.0:
+            return finish(x, maxiter, residual, True)
+        if not math.isfinite(residual):
+            return finish(x, maxiter, residual, False, "the residual is not finite")
+        if warn:
+            warnings.warn(f"PCG did not converge in {maxiter} iterations (residual={residual:.2e})")
+        return finish(x, maxiter, residual, False)
+
     # Check r_0 BEFORE calling preconditioner(r): avoids a wasted preconditioner
-    # call when x0 already meets the tolerance, r_0 is not finite, or maxiter=0.
+    # call when x0 already meets the tolerance or r_0 is not finite.
     residual_sq = real(torch.vdot(r, r)).item()
     residual = math.sqrt(residual_sq)                   # nan / inf stay so
     norms.append(residual)
@@ -1566,19 +1583,16 @@ def pcg_solve_optimized(
         return finish(x, 0, residual, False, "the residual is not finite")
     if residual_sq < tol_sq or residual_sq == 0.0:
         return finish(x, 0, residual, True)
-    if maxiter <= 0:
-        if warn:
-            warnings.warn(f"PCG did not converge in {maxiter} iterations (residual={residual:.2e})")
-        return finish(x, maxiter, residual, False)
 
     # Pre-allocate the preconditioned-residual buffer z (reused every iter).
     z = torch.empty_like(r)
     p = None
     rz_old = None
     if definite:
-        # [||r||^2, r^H z, alpha], transferred to the host in a single sync
+        # [||r||^2, alpha, beta], transferred to the host in a single sync
+        # (beta holds r_0^H z_0 on iteration 0 and rz_new / rz_old thereafter).
         buf = torch.empty(3, dtype=dtype, device=device)
-        squared, rz_buf, alpha = buf[0], buf[1], buf[2]
+        squared, alpha, beta = buf[0], buf[1], buf[2]
     previous_sq = residual_sq           # ||r||^2 of the iteration before
 
     def pap_breakdown(i, pAp):
@@ -1601,8 +1615,13 @@ def pcg_solve_optimized(
         rz_new = torch.vdot(r, z)
         if i == 0:
             p = z.clone()
+            if definite:
+                beta.copy_(rz_new)
         else:
-            beta = rz_new / rz_old  # 0-d tensor, stays on GPU
+            if definite:
+                torch.div(rz_new, rz_old, out=beta)
+            else:
+                beta = rz_new / rz_old  # 0-d tensor, stays on GPU
             # In-place search direction update: p = beta*p + z (no sync, no alloc)
             p.mul_(beta).add_(z)
         rz_old = rz_new
@@ -1614,7 +1633,6 @@ def pcg_solve_optimized(
         # as dot for real). Required for the complex CG/Wirtinger adjoint.
         pAp = torch.vdot(p, Ap)
         if definite:
-            rz_buf.copy_(rz_old)
             torch.div(rz_old, pAp, out=alpha)
         else:
             alpha = rz_old / pAp  # 0-d tensor, stays on GPU
@@ -1624,16 +1642,16 @@ def pcg_solve_optimized(
         r.addcmul_(alpha, Ap, value=-1)
 
         # Single scalar host transfer per iteration (||r_{i+1}||^2, bundled
-        # with r^H z and alpha when definite=True). Update x only once the
+        # with alpha and beta when definite=True). Update x only once the
         # step's scalars are validated.
         if definite:
             torch.vdot(r, r, out=squared)
             values = buf.tolist()
             if complex_:
                 values = [v.real for v in values]
-            residual_sq, rz_val, a_val = values
-            if bad(rz_val):
-                return rz_breakdown(i, rz_val, norms[-1])
+            residual_sq, a_val, check_val = values
+            if bad(check_val):
+                return rz_breakdown(i, real(rz_old).item(), norms[-1])
             if bad(a_val):
                 return pap_breakdown(i + 1, pAp)
         else:
