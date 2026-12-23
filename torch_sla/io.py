@@ -39,6 +39,16 @@ def _ensure_safetensors():
         )
 
 
+def _reject_complex_safetensors(dtype: torch.dtype, fn_name: str) -> None:
+    """Refuse complex dtypes cleanly before calling safetensors.save_file."""
+    if dtype.is_complex:
+        raise TypeError(
+            f"{fn_name} cannot store complex dtype {dtype} because safetensors "
+            "only supports real/integer tensors; save real and imaginary parts "
+            "separately or use Matrix Market format (save_mtx) / torch.save."
+        )
+
+
 # =============================================================================
 # Matrix Market (.mtx) Format
 # =============================================================================
@@ -86,10 +96,11 @@ def save_mtx(
     M, N = tensor.sparse_shape
     nnz = tensor.nnz
     
+    from ._materialize import to_numpy
     # Get data on CPU
-    row = tensor.row_indices.cpu().numpy()
-    col = tensor.col_indices.cpu().numpy()
-    val = tensor.values.cpu().numpy()
+    row = to_numpy(tensor.row_indices)
+    col = to_numpy(tensor.col_indices)
+    val = to_numpy(tensor.values)
     
     # Determine field type from dtype
     if tensor.dtype in (torch.complex64, torch.complex128):
@@ -315,10 +326,12 @@ def save_sparse(
     
     if not isinstance(tensor, SparseTensor):
         raise TypeError(f"Expected SparseTensor, got {type(tensor)}")
+    _reject_complex_safetensors(tensor.values.dtype, "save_sparse")
     
+    from ._materialize import materialize_tensor
     # Prepare tensors dict
     tensors = {
-        "values": tensor.values.contiguous().cpu(),
+        "values": materialize_tensor(tensor.values.detach(), contiguous=True).cpu(),
         "row_indices": tensor.row_indices.contiguous().cpu(),
         "col_indices": tensor.col_indices.contiguous().cpu(),
         "shape": torch.tensor(tensor.sparse_shape, dtype=torch.int64),
@@ -423,8 +436,9 @@ def _placement_axis(placement) -> int:
 
 
 def _partition_to_safetensors_dict(local_tensor, partition):
+    from ._materialize import materialize_tensor
     out = {
-        "values":          local_tensor.values.contiguous().cpu(),
+        "values":          materialize_tensor(local_tensor.values.detach(), contiguous=True).cpu(),
         "row_indices":     local_tensor.row_indices.contiguous().cpu(),
         "col_indices":     local_tensor.col_indices.contiguous().cpu(),
         "owned_nodes":     partition.owned_nodes.contiguous().cpu(),
@@ -470,6 +484,7 @@ def save_dsparse(tensor: "DSparseTensor", directory: Union[str, Path],
 
     if not isinstance(tensor, DSparseTensor):
         raise TypeError(f"Expected DSparseTensor, got {type(tensor).__name__}")
+    _reject_complex_safetensors(tensor.dtype, "save_dsparse")
 
     if rank is None:
         try:
@@ -694,6 +709,7 @@ def save_sparse_sharded(tensor: "SparseTensor", directory: Union[str, Path],
 
     if tensor.is_batched:
         raise ValueError("save_sparse_sharded does not support batched SparseTensor")
+    _reject_complex_safetensors(tensor.values.dtype, "save_sparse_sharded")
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)

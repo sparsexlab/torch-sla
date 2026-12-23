@@ -30,6 +30,7 @@ jobs:
         pip install numpy scipy
         pip install -e ".[test]" || pip install -e .
         pip install pytest
+        if [ "${{ matrix.python-version }}" = "3.12" ]; then pip install safetensors; fi
 
     - name: Run eigenvalue regression tests
       run: python -m pytest tests/eigen/ -v --tb=short

@@ -96,6 +96,32 @@ The current backend lineup and what each supports:
 
 .. note::
 
+   **Complex-matrix caveats:**
+
+   - ``backend="scipy", method="minres"`` requires SciPy ``>= 1.18`` for
+     complex inputs and raises ``TypeError`` on older SciPy releases; use
+     ``backend="pytorch", method="minres"`` or ``method="gmres"`` / ``"lu"``
+     instead.
+   - ``backend="pyamg"`` and ``preconditioner="amg"`` / ``"pyamg"`` support
+     complex matrices through ``method="smoothed_aggregation"``; PyAMG's
+     Ruge-Stuben coarsening is real-only and raises ``TypeError`` on complex
+     inputs. ``preconditioner="auto"`` automatically selects smoothed
+     aggregation when choosing AMG for a large ill-conditioned complex matrix.
+   - ``backend="amgx"`` (``amgx_solve``, ``amgx_preconditioner``,
+     ``amg(..., backend="amgx")``) only supports real ``float32`` / ``float64``
+     inputs and refuses complex inputs at entry with ``TypeError``; use
+     ``backend="cudss"`` or ``backend="pytorch"`` for complex CUDA matrices.
+     Applying a real :class:`~torch_sla.AMGPreconditioner` (from any
+     :func:`~torch_sla.amg` backend) or real ``PyAMGHierarchy`` to a complex
+     vector — directly or via ``preconditioner=M`` in a complex solve — also
+     raises ``TypeError`` before any backend is invoked.
+   - ``safetensors`` writers (``save_sparse``, ``save_dsparse``,
+     ``save_sparse_sharded``) only support real/integer tensors and refuse
+     complex inputs at entry with ``TypeError``; save real and imaginary parts
+     separately or use Matrix Market format (``save_mtx`` / ``load_mtx``).
+
+.. note::
+
    **All seven backends are verified correct.** Each is checked against a
    reference solution with the relative residual ‖Ax − b‖ / ‖b‖ at or near
    machine precision. The two direct GPU paths land well inside that
@@ -854,18 +880,15 @@ succeed on every path.
    * - ``solve`` / ``spsolve``, ``backend="strumpack"``
      - Raises ``RuntimeError``
      - Adjoint solve runs outside the autograd graph.
-   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` real; ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr`` real & complex)
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg``, ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr``, real & complex)
      - Supported
      - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout`` (exact to arbitrary order).
-   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg`` complex, ``cudss_*``, ``strumpack``)
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cudss_*``, ``strumpack``)
      - Raises ``RuntimeError``
      - Adjoint solve runs outside the autograd graph; use a supported PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
-   * - ``SparseTensor @ SparseTensor`` (real)
+   * - ``SparseTensor @ SparseTensor`` (real & complex)
      - Supported
      - Recursive sparse-sparse backward (exact to arbitrary order, ``O(nnz)`` memory).
-   * - ``SparseTensor @ SparseTensor`` (complex)
-     - Raises ``RuntimeError``
-     - Complex sparse-sparse backward runs outside the autograd graph.
    * - :func:`~torch_sla.galerkin_product`
      - Raises ``RuntimeError``
      - Sparse-sparse backward runs outside the autograd graph.
@@ -878,9 +901,12 @@ succeed on every path.
    * - :func:`~torch_sla.nonlinear_solve`, ``SparseTensor.nonlinear_solve()``
      - Raises ``RuntimeError``
      - Implicit-function adjoint runs outside the autograd graph.
-   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``eigs()``, ``svd()``
+   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``svd()``
      - Raises ``RuntimeError``
      - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``1x1`` ``eigsh()`` has a structurally constant eigenvector and stays exact to arbitrary order).
+   * - ``SparseTensor.eigs()`` (non-Hermitian, ``n <= 1024``)
+     - Supported
+     - Uses native ``torch.linalg.eig`` autograd (symmetric/Hermitian inputs dispatch to ``eigsh()`` above; non-Hermitian ``n > 1024`` with ``requires_grad=True`` raises ``NotImplementedError``).
    * - ``SparseTensor @ dense``, ``dense @ SparseTensor``, element-wise ops and reductions
      - Supported
      - Native PyTorch autograd.

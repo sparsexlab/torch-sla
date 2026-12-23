@@ -179,15 +179,16 @@ class DetAdjoint(Function):
                 # keeps the peak at (N * CHUNK_COLS), gathering per chunk into
                 # the final 1-D grad buffer.
                 from ..backends.scipy_backend import torch_coo_to_scipy_csr
+                from .._materialize import to_numpy
                 import scipy.sparse.linalg as spla
                 import numpy as np
 
                 A_T_csc = torch_coo_to_scipy_csr(val, row, col, shape).T.tocsc()
                 unique_cols, col_inv = torch.unique(col, return_inverse=True)
-                unique_cols_np = unique_cols.cpu().numpy()
+                unique_cols_np = to_numpy(unique_cols)
                 n_uc = int(unique_cols_np.shape[0])
                 N = int(shape[0])
-                np_dtype = val.detach().cpu().numpy().dtype
+                np_dtype = to_numpy(val[:0]).dtype
 
                 # Target ~64 MB per chunk (8 bytes/double, both E and Y live).
                 CHUNK_BYTES = 64 * 1024 * 1024
@@ -195,8 +196,8 @@ class DetAdjoint(Function):
                 chunk_cols = max(1, min(n_uc, CHUNK_BYTES // max(1, bytes_per_col)))
 
                 lu = spla.splu(A_T_csc)
-                row_np = row.cpu().numpy().astype(np.int64)
-                col_inv_np = col_inv.cpu().numpy().astype(np.int64)
+                row_np = to_numpy(row).astype(np.int64)
+                col_inv_np = to_numpy(col_inv).astype(np.int64)
 
                 # Sort nnz by col_inv so each chunk handles a contiguous slice.
                 order = np.argsort(col_inv_np, kind="stable")
@@ -417,6 +418,8 @@ class SparseSolveFunction(Function):
             grad_b = scipy_solve(val.conj(), col, row, (shape[1], shape[0]), grad_u,
                                 method=method, atol=atol, maxiter=maxiter)
             grad_val = -grad_b[row] * u[col].conj()
+            if grad_val.dim() == 2:
+                grad_val = grad_val.sum(dim=-1)
         if torch.is_grad_enabled():
             from ..linear_solve import _first_derivative_only
             what = f"SparseSolveFunction with backend='scipy' (method '{method}')"
@@ -485,9 +488,39 @@ class NonlinearSolveFunction(Function):
             return residual_fn(u, val_d, *params_d)
 
         def jacobian(u):
-            """Return (jval, jrow, jcol, jshape) of dF/du at u."""
+            """Return (jval, jrow, jcol, jshape) of dF/du at u.
+
+            When ``jac_fn`` is ``None`` and ``u`` is complex, returns the
+            ``(2n, 2n)`` real Jacobian over ``(Re u, Im u)`` -> ``(Re F, Im F)``.
+            This avoids PyTorch's Wirtinger conjugation in
+            ``torch.autograd.functional.jacobian`` and is exact for both
+            holomorphic and non-holomorphic complex residuals.
+            """
             if jac_fn is not None:
                 return jac_fn(u, val_d, *params_d)
+            if u.is_complex():
+                from .._materialize import materialize_tensor
+                with torch.enable_grad():
+                    u_real = torch.view_as_real(
+                        materialize_tensor(u.detach(), contiguous=True)
+                    ).reshape(2 * n).requires_grad_(True)
+                    J = torch.autograd.functional.jacobian(
+                        lambda ur: torch.view_as_real(
+                            materialize_tensor(
+                                residual_fn(torch.view_as_complex(ur.reshape(n, 2)), val_d, *params_d),
+                                contiguous=True,
+                            )
+                        ).reshape(2 * n),
+                        u_real,
+                        create_graph=False, vectorize=True,
+                    )
+                J = J.reshape(2 * n, 2 * n)
+                jrow, jcol = torch.nonzero(J.abs() > 0, as_tuple=True)
+                if jrow.numel() == 0:
+                    jrow = torch.arange(2 * n, device=J.device)
+                    jcol = jrow.clone()
+                jval = J[jrow, jcol]
+                return jval, jrow, jcol, (2 * n, 2 * n)
             # Dense autograd Jacobian, then sparsify (robust default).
             with torch.enable_grad():
                 u_var = u.detach().requires_grad_(True)
@@ -515,8 +548,17 @@ class NonlinearSolveFunction(Function):
                 converged = True
                 break
             jval, jrow, jcol, jshape = jacobian(u)
-            du = spsolve(jval, jrow, jcol, jshape, -F,
-                         backend=linear_solver, method=linear_method)
+            if jac_fn is None and u.is_complex():
+                from .._materialize import materialize_tensor
+                rhs_r = torch.view_as_real(
+                    materialize_tensor(-F, contiguous=True)
+                ).reshape(2 * n)
+                du_r = spsolve(jval, jrow, jcol, jshape, rhs_r,
+                               backend=linear_solver, method=linear_method)
+                du = torch.view_as_complex(du_r.reshape(n, 2).contiguous()).reshape_as(u)
+            else:
+                du = spsolve(jval, jrow, jcol, jshape, -F,
+                             backend=linear_solver, method=linear_method)
             if ls_kind == "bisection":
                 # Bisection on the directional derivative F(u + alpha * du) . du
                 # (PETSc's SNESLINESEARCHBISECTION); assumes F is a gradient.
@@ -613,6 +655,47 @@ class NonlinearSolveFunction(Function):
         with torch.no_grad():
             if jac_fn is not None:
                 jval, jrow, jcol, jshape = jac_fn(u, val_d, *params_d)
+                # Adjoint solve  J^H lambda = grad_u  (swap row/col, conj for complex).
+                # Scale-invariant: grad_u is a gradient, so an absolute stopping floor
+                # must not reach it (see linear_solve._adjoint_solve).
+                lam = _adjoint_solve(
+                    lambda rhs: spsolve(jval.conj(), jcol, jrow, (jshape[1], jshape[0]), rhs,
+                                        backend=ctx.linear_solver, method=ctx.linear_method),
+                    grad_u)
+            elif u.is_complex():
+                # 2n x 2n real Jacobian J_R over (Re u, Im u) -> (Re F, Im F):
+                # solves J_R^T lambda_R = grad_u_R so both holomorphic and
+                # non-holomorphic complex residuals satisfy the exact IFT.
+                from .._materialize import materialize_tensor
+                with torch.enable_grad():
+                    u_real = torch.view_as_real(
+                        materialize_tensor(u.detach(), contiguous=True)
+                    ).reshape(2 * n).requires_grad_(True)
+                    J = torch.autograd.functional.jacobian(
+                        lambda ur: torch.view_as_real(
+                            materialize_tensor(
+                                residual_fn(torch.view_as_complex(ur.reshape(n, 2)), val_d, *params_d),
+                                contiguous=True,
+                            )
+                        ).reshape(2 * n),
+                        u_real,
+                        create_graph=False, vectorize=True,
+                    )
+                J = J.reshape(2 * n, 2 * n)
+                jrow, jcol = torch.nonzero(J.abs() > 0, as_tuple=True)
+                if jrow.numel() == 0:
+                    jrow = torch.arange(2 * n, device=J.device)
+                    jcol = jrow.clone()
+                jval = J[jrow, jcol]
+                jshape = (2 * n, 2 * n)
+                grad_u_r = torch.view_as_real(
+                    materialize_tensor(grad_u.detach(), contiguous=True)
+                ).reshape(2 * n)
+                lam_r = _adjoint_solve(
+                    lambda rhs: spsolve(jval, jcol, jrow, (jshape[1], jshape[0]), rhs,
+                                        backend=ctx.linear_solver, method=ctx.linear_method),
+                    grad_u_r)
+                lam = torch.view_as_complex(lam_r.reshape(n, 2).contiguous()).reshape_as(grad_u)
             else:
                 with torch.enable_grad():
                     u_var = u.detach().requires_grad_(True)
@@ -627,14 +710,10 @@ class NonlinearSolveFunction(Function):
                     jcol = jrow.clone()
                 jval = J[jrow, jcol]
                 jshape = (n, n)
-
-            # Adjoint solve  J^T lambda = grad_u  (swap row/col, conj for complex).
-            # Scale-invariant: grad_u is a gradient, so an absolute stopping floor
-            # must not reach it (see linear_solve._adjoint_solve).
-            lam = _adjoint_solve(
-                lambda rhs: spsolve(jval.conj(), jcol, jrow, (jshape[1], jshape[0]), rhs,
-                                    backend=ctx.linear_solver, method=ctx.linear_method),
-                grad_u)
+                lam = _adjoint_solve(
+                    lambda rhs: spsolve(jval.conj(), jcol, jrow, (jshape[1], jshape[0]), rhs,
+                                        backend=ctx.linear_solver, method=ctx.linear_method),
+                    grad_u)
 
         # dL/dtheta = -(dF/dtheta)^T lambda  via one VJP through F at u*.
         with torch.enable_grad():
@@ -701,8 +780,8 @@ class SparseSparseMatmulFunction(Function):
     Forward: C = A @ B where A is [M, K], B is [K, N], C is [M, N]
     
     Backward:
-    - grad_A_values = (grad_C @ B^T)[A_row, A_col]  (sparse gradient at A's positions)
-    - grad_B_values = (A^T @ grad_C)[B_row, B_col]  (sparse gradient at B's positions)
+    - grad_A_values = (grad_C @ B^H)[A_row, A_col]  (sparse gradient at A's positions)
+    - grad_B_values = (A^H @ grad_C)[B_row, B_col]  (sparse gradient at B's positions)
     
     The gradients are computed only at the original non-zero positions,
     keeping memory usage proportional to nnz rather than M*N.
@@ -714,10 +793,13 @@ class SparseSparseMatmulFunction(Function):
         K2, N = shape_b
         assert K == K2, f"Inner dimensions must match: {K} vs {K2}"
         
+        from .._materialize import materialize_tensor
         # Create torch sparse tensors for multiplication (coalesced: sorted
-        # only if they are not sorted already)
-        A_coo = _coalesced_coo(row_a, col_a, val_a, (M, K))
-        B_coo = _coalesced_coo(row_b, col_b, val_b, (K, N))
+        # only if they are not sorted already). materialize_tensor() is a no-op
+        # on regular tensors and materialises any lazy conjugate/negative bit
+        # before torch.sparse.mm.
+        A_coo = _coalesced_coo(row_a, col_a, materialize_tensor(val_a), (M, K))
+        B_coo = _coalesced_coo(row_b, col_b, materialize_tensor(val_b), (K, N))
         
         # Sparse @ Sparse -> Sparse
         with torch.no_grad():
@@ -745,59 +827,49 @@ class SparseSparseMatmulFunction(Function):
         grad_val_a = None
         grad_val_b = None
 
-        is_complex = val_a.is_complex() or val_b.is_complex()
-        if torch.is_grad_enabled() and not is_complex:
+        if torch.is_grad_enabled():
             # Differentiable sparse-sparse backward via recursive
             # SparseSparseMatmulFunction.apply: gives exact derivatives of
-            # every order (2nd, 3rd, ...) for real sparse-sparse products,
-            # keeping memory O(nnz) and handling duplicates and empty products.
+            # every order (2nd, 3rd, ...) for real and complex sparse-sparse
+            # products, keeping memory O(nnz) and handling duplicates and
+            # empty products. For real tensors .conj() is a no-op; for complex
+            # tensors it forms B^H and A^H per PyTorch's Wirtinger convention.
             if ctx.needs_input_grad[0]:
                 ga_v, ga_r, ga_c = SparseSparseMatmulFunction.apply(
                     grad_C_values, row_c, col_c, (M, N),
-                    val_b, col_b, row_b, (N, K),
+                    val_b.conj(), col_b, row_b, (N, K),
                 )
                 grad_val_a = _gather_coo_at_coords(ga_r, ga_c, ga_v, row_a, col_a, K)
 
             if ctx.needs_input_grad[4]:
                 gb_v, gb_r, gb_c = SparseSparseMatmulFunction.apply(
-                    val_a, col_a, row_a, (K, M),
+                    val_a.conj(), col_a, row_a, (K, M),
                     grad_C_values, row_c, col_c, (M, N),
                 )
                 grad_val_b = _gather_coo_at_coords(gb_r, gb_c, gb_v, row_b, col_b, N)
 
             return grad_val_a, None, None, None, grad_val_b, None, None, None
 
+        from .._materialize import materialize_tensor
         with torch.no_grad():
             if ctx.needs_input_grad[0]:
-                # grad_A = (grad_C @ B^T)[A_row, A_col]
+                # grad_A = (grad_C @ B^H)[A_row, A_col]
                 # Keep sparse end-to-end; never materialise an (M, K) dense.
-                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
-                B_T_coo = torch.sparse_coo_tensor(
-                    torch.stack([col_b, row_b]), val_b, (N, K)
+                grad_C_coo = _coalesced_coo(row_c, col_c, materialize_tensor(grad_C_values), (M, N))
+                B_H_coo = torch.sparse_coo_tensor(
+                    torch.stack([col_b, row_b]), materialize_tensor(val_b.conj()), (N, K)
                 ).coalesce()
-                grad_A_sparse = torch.sparse.mm(grad_C_coo, B_T_coo)
+                grad_A_sparse = torch.sparse.mm(grad_C_coo, B_H_coo)
                 grad_val_a = _gather_sparse_at_coords(grad_A_sparse, row_a, col_a, K)
 
             if ctx.needs_input_grad[4]:
-                # grad_B = (A^T @ grad_C)[B_row, B_col]
-                A_T_coo = torch.sparse_coo_tensor(
-                    torch.stack([col_a, row_a]), val_a, (K, M)
+                # grad_B = (A^H @ grad_C)[B_row, B_col]
+                A_H_coo = torch.sparse_coo_tensor(
+                    torch.stack([col_a, row_a]), materialize_tensor(val_a.conj()), (K, M)
                 ).coalesce()
-                grad_C_coo = _coalesced_coo(row_c, col_c, grad_C_values, (M, N))
-                grad_B_sparse = torch.sparse.mm(A_T_coo, grad_C_coo)
+                grad_C_coo = _coalesced_coo(row_c, col_c, materialize_tensor(grad_C_values), (M, N))
+                grad_B_sparse = torch.sparse.mm(A_H_coo, grad_C_coo)
                 grad_val_b = _gather_sparse_at_coords(grad_B_sparse, row_b, col_b, N)
-
-        if torch.is_grad_enabled():
-            from ..linear_solve import _first_derivative_only
-            what = "SparseTensor @ SparseTensor (complex)"
-            reason = (
-                "complex sparse-sparse products do not support second derivatives "
-                "(create_graph=True); real sparse-sparse products do."
-            )
-            grad_val_a = _first_derivative_only(
-                what, grad_val_a, grad_C_values, val_b, reason=reason)
-            grad_val_b = _first_derivative_only(
-                what, grad_val_b, val_a, grad_C_values, reason=reason)
 
         return grad_val_a, None, None, None, grad_val_b, None, None, None
 

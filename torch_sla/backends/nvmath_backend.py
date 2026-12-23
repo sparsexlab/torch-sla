@@ -215,7 +215,8 @@ def _physical(t):
     ``contiguous()`` alone keeps a lazy conjugate bit, and ``data_ptr()`` then
     addresses the unconjugated values.
     """
-    return t.resolve_conj().resolve_neg().contiguous()
+    from .._materialize import materialize_tensor
+    return materialize_tensor(t, contiguous=True)
 
 
 def _is_oom(exc):
@@ -761,7 +762,8 @@ class CudssEngine:
 
     def _csr_values(self, val):
         """CSR values of COO values ``val`` (resolved before the gather)."""
-        v = val.detach().resolve_conj().resolve_neg()[self._order]
+        from .._materialize import materialize_tensor
+        v = materialize_tensor(val.detach())[self._order]
         if self._slot is not None:
             v = torch.zeros(self.nnz_csr, dtype=self.dtype, device=self.device).index_add_(
                 0, self._slot, v)

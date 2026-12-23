@@ -637,6 +637,21 @@ def vi_solve(
     ...              lower=psi, jacobian_fn=lambda u, f: A)
     >>> u.sum().backward()   # f.grad is zero where u rests on the obstacle
     """
+    if u0.is_complex():
+        raise TypeError(
+            f"vi_solve requires real unknowns u0 (variational inequalities "
+            f"l <= u <= r are defined over real vectors), got dtype {u0.dtype}"
+        )
+    if (isinstance(lower, torch.Tensor) and lower.is_complex()) or isinstance(lower, complex):
+        raise TypeError(
+            "vi_solve requires real lower bounds (variational inequalities "
+            "l <= u <= r are defined over real vectors)"
+        )
+    if (isinstance(upper, torch.Tensor) and upper.is_complex()) or isinstance(upper, complex):
+        raise TypeError(
+            "vi_solve requires real upper bounds (variational inequalities "
+            "l <= u <= r are defined over real vectors)"
+        )
     if u0.dim() != 1:
         raise ValueError(f"vi_solve: u0 must be 1-D, got shape {tuple(u0.shape)}")
     lower_t = _full_bound(u0, lower, -math.inf)

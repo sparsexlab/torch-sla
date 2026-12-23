@@ -61,13 +61,14 @@ def torch_spsolve(val: torch.Tensor, row: torch.Tensor, col: torch.Tensor,
     if M != N:
         raise ValueError(f"torch_spsolve requires square A; got {(M, N)}")
 
+    from .._materialize import materialize_tensor
     # Build CSR. PyTorch's spsolve wants int32 indices and column-major
     # for multi-RHS; we pass single-RHS through directly.
     indices = torch.stack([row.to(torch.int64), col.to(torch.int64)])
-    A_coo = torch.sparse_coo_tensor(indices, val, (M, N)).coalesce()
+    A_coo = torch.sparse_coo_tensor(indices, materialize_tensor(val), (M, N)).coalesce()
     A_csr = A_coo.to_sparse_csr()
     crow = A_csr.crow_indices().to(torch.int32)
     ccol = A_csr.col_indices().to(torch.int32)
     A32 = torch.sparse_csr_tensor(crow, ccol, A_csr.values(), (M, N))
 
-    return torch.sparse.spsolve(A32, b)
+    return torch.sparse.spsolve(A32, materialize_tensor(b))

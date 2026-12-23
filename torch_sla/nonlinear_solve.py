@@ -415,9 +415,10 @@ def _anderson_solve(
             dF = torch.stack([F_hist[i+1] - F_hist[i] for i in range(k)], dim=1)  # [n, k]
             
             # Solve least squares: min ||F_k - dF @ alpha||^2
-            # (dF^T dF) alpha = dF^T F_k
-            gram = dF.T @ dF + 1e-10 * torch.eye(k, device=device, dtype=dtype)
-            rhs = dF.T @ F_hist[-1]
+            # (dF^H dF) alpha = dF^H F_k  (same as dF^T dF for real)
+            dF_adj = dF.mH if dF.is_complex() else dF.T
+            gram = dF_adj @ dF + 1e-10 * torch.eye(k, device=device, dtype=dtype)
+            rhs = dF_adj @ F_hist[-1]
             alpha = torch.linalg.solve(gram, rhs)
             
             # Compute new iterate
@@ -431,6 +432,14 @@ def _anderson_solve(
     
     warnings.warn(f"Anderson did not converge in {max_iter} iterations")
     return u, {'converged': False, 'iterations': max_iter, 'residual': F_norm}
+
+
+def _inner(a: Tensor, b: Tensor) -> Tensor:
+    """Hermitian inner product ``<a, b> = sum(conj(a) * b)``; uses ``torch.dot``
+    on real tensors to preserve bitwise identity."""
+    if a.is_complex() or b.is_complex():
+        return (a.conj().flatten() * b.flatten()).sum()
+    return torch.dot(a.flatten(), b.flatten())
 
 
 def _jacobian_free_solve(
@@ -483,7 +492,7 @@ def _jacobian_free_solve(
     x = torch.zeros_like(rhs)
     r = rhs.clone()  # r = b - A @ x, initially r = b
     p = r.clone()
-    rs_old = torch.dot(r.flatten(), r.flatten())
+    rs_old = _inner(r, r)
     
     rhs_norm = torch.norm(rhs)
     if rhs_norm < 1e-30:
@@ -491,7 +500,7 @@ def _jacobian_free_solve(
     
     for i in range(max_iter):
         Ap = matvec(p)
-        pAp = torch.dot(p.flatten(), Ap.flatten())
+        pAp = _inner(p, Ap)
         
         if abs(pAp) < 1e-30:
             break
@@ -500,9 +509,9 @@ def _jacobian_free_solve(
         x = x + alpha * p
         r = r - alpha * Ap
         
-        rs_new = torch.dot(r.flatten(), r.flatten())
+        rs_new = _inner(r, r)
         
-        if torch.sqrt(rs_new) < tol * rhs_norm:
+        if torch.sqrt(rs_new.real) < tol * rhs_norm:
             break
         
         beta = rs_new / rs_old
@@ -546,34 +555,38 @@ def _solve_adjoint_system(
         params_d = tuple(p.detach() if isinstance(p, Tensor) else p for p in params)
 
         if jacobian_fn is not None:
-            # Explicit Jacobian: transpose and solve
+            # Explicit Jacobian: conjugate transpose J^H and solve
+            # (no-op on real; required for complex Wirtinger convention).
             val, row, col, shape = jacobian_fn(u_d, *params_d)
-            # Transpose: swap row and col
-            lambda_adj = spsolve(val.detach(), col, row, (shape[1], shape[0]), rhs,
+            lambda_adj = spsolve(val.detach().conj(), col, row, (shape[1], shape[0]), rhs,
                                  backend=linear_solver, method=linear_method,
                                  tol=tol, maxiter=max(100, n // 10))
         else:
-            # Jacobian-free: use CG with Jᵀv products
+            # Jacobian-free: use CG with J^H v products
             def matvec_transpose(v):
-                """Compute Jᵀ @ v using autograd."""
+                """Compute J^H @ v using autograd."""
                 with torch.enable_grad():
                     u_var = u_d.requires_grad_(True)
                     F = residual_fn(u_var, *params_d)
-
-                    # For Jᵀv, we use the identity: Jᵀv = ∂(v·F)/∂u
-                    vF = torch.dot(v.flatten(), F.flatten())
-                    Jtv = torch.autograd.grad(vF, u_var, retain_graph=False)[0]
+                    if v.is_complex() or F.is_complex():
+                        Jtv = torch.autograd.grad(
+                            F, u_var, grad_outputs=v, retain_graph=False
+                        )[0]
+                    else:
+                        # Preserve exact real evaluation order
+                        vF = torch.dot(v.flatten(), F.flatten())
+                        Jtv = torch.autograd.grad(vF, u_var, retain_graph=False)[0]
                 return Jtv
 
-            # CG for Jᵀ @ λ = rhs
+            # CG for J^H @ λ = rhs
             lambda_adj = torch.zeros_like(rhs)
             r = rhs.clone()
             p = r.clone()
-            rs_old = torch.dot(r.flatten(), r.flatten())
+            rs_old = _inner(r, r)
 
             for i in range(max(100, n // 10)):
                 Ap = matvec_transpose(p)
-                pAp = torch.dot(p.flatten(), Ap.flatten())
+                pAp = _inner(p, Ap)
 
                 if abs(pAp) < 1e-30:
                     break
@@ -582,9 +595,9 @@ def _solve_adjoint_system(
                 lambda_adj = lambda_adj + alpha * p
                 r = r - alpha * Ap
 
-                rs_new = torch.dot(r.flatten(), r.flatten())
+                rs_new = _inner(r, r)
 
-                if torch.sqrt(rs_new) < tol * torch.norm(rhs) + atol:
+                if torch.sqrt(rs_new.real) < tol * torch.norm(rhs) + atol:
                     break
 
                 beta = rs_new / rs_old
@@ -641,7 +654,7 @@ def nonlinear_solve(
     linear_method: str = 'cg',
     line_search_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tensor:
-    """
+    r"""
     Solve nonlinear equation F(u, θ) = 0 with adjoint-based gradients.
     
     Args:
@@ -671,6 +684,19 @@ def nonlinear_solve(
             relative to the derivative at lambda = 0), 'atol' (default 1e-6, relative to
             ||du||) and 'max_iter' (default 20, the limit on the bisections; when reached, the last
             midpoint is taken and Newton goes on).
+
+    Notes:
+        When ``jacobian_fn=None`` (matrix-free), both the Newton linear step
+        (``method='newton'``) and the adjoint solve use Conjugate Gradient with
+        reverse-mode VJP (``torch.autograd.grad``), which applies :math:`J^H v`
+        for holomorphic :math:`F`. For **complex** unknowns ``u0``, the
+        matrix-free path is therefore valid only when :math:`F(u, \theta)` is
+        holomorphic in ``u`` and its Jacobian :math:`J = \partial F / \partial u`
+        is Hermitian positive definite (HPD). For non-Hermitian or
+        non-holomorphic complex problems, pass an explicit ``jacobian_fn`` with a
+        general ``linear_method`` (e.g. ``'lu'`` or ``'bicgstab'``), or use
+        :meth:`SparseTensor.nonlinear_solve` (whose default ``jac_fn=None``
+        assembles the exact :math:`2n \times 2n` real Jacobian).
         
     Returns:
         u: Solution tensor satisfying F(u, θ) ≈ 0
@@ -688,6 +714,14 @@ def nonlinear_solve(
         >>> loss = some_loss(u)
         >>> loss.backward()  # Computes ∂L/∂A_val and ∂L/∂b via adjoint
     """
+    if u0.is_complex() and jacobian_fn is None and linear_method.lower() != 'cg':
+        raise ValueError(
+            f"nonlinear_solve with complex u0 and jacobian_fn=None only supports "
+            f"linear_method='cg' (matrix-free CG applies J^H via autograd and "
+            f"requires a holomorphic residual with Hermitian positive definite "
+            f"Jacobian), got linear_method={linear_method!r}. Pass an explicit "
+            f"jacobian_fn or use SparseTensor.nonlinear_solve()."
+        )
     config = {
         'residual_fn': residual_fn,
         'jacobian_fn': jacobian_fn,

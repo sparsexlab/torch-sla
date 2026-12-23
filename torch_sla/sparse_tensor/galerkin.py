@@ -253,7 +253,8 @@ class _Sorted:
 
     def adjoint(self) -> _Sorted:
         """The conjugate transpose, sorted."""
-        val = self.val.conj().resolve_conj() if self.val.is_complex() else self.val
+        from .._materialize import materialize_tensor
+        val = materialize_tensor(self.val.conj() if self.val.is_complex() else self.val)
         key = self.col * self.shape[0] + self.row
         order = torch.argsort(key)
         return _Sorted(self.col[order], self.row[order], val[order], (self.shape[1], self.shape[0]))

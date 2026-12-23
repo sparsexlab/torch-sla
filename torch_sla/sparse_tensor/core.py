@@ -1328,8 +1328,8 @@ class LUFactorization:
         torch.Tensor
             Solution x.
         """
-        import numpy as np
-        b_np = b.detach().cpu().numpy()
+        from .._materialize import to_numpy
+        b_np = to_numpy(b)
         x_np = self._lu.solve(b_np)
         return torch.from_numpy(x_np).to(dtype=self._dtype, device=self._device)
     

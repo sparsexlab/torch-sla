@@ -334,16 +334,22 @@ def shard_rmatvec(D, y_owned: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"y shape[0]={y_owned.shape[0]}, expected num_owned={num_owned}")
 
-    # Cache Aᵀ as a (num_local, num_owned) CSR: swap (row, col) of the
-    # local COO. Mirrors the forward CSR-build int32 fast path.
+    # Cache A^H (equals A^T on real tensors) as a (num_local, num_owned) CSR:
+    # swap (row, col) and conjugate values for complex. Mirrors the forward
+    # CSR-build path.
     csrT = getattr(D, "_local_csrT_cache", None)
     if csrT is None:
         st = D._local_tensor
-        # Transpose: rows <- cols (range num_local), cols <- rows (num_owned)
+        # Conjugate transpose: rows <- cols (range num_local), cols <- rows (num_owned)
         indices = torch.stack([st.col_indices.to(torch.int64),
                                st.row_indices.to(torch.int64)])
+        if st.values.is_complex():
+            from .._materialize import materialize_tensor
+            vals = materialize_tensor(st.values.conj())
+        else:
+            vals = st.values
         coo = torch.sparse_coo_tensor(
-            indices, st.values, (num_local, num_owned)).coalesce()
+            indices, vals, (num_local, num_owned)).coalesce()
         csrT = coo.to_sparse_csr()
         D._local_csrT_cache = csrT
 

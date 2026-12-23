@@ -889,6 +889,12 @@ def spsolve(
             raise ValueError(
                 f"x0 must be a tensor of the shape of b {tuple(b.shape)}, got "
                 f"{tuple(x0.shape) if isinstance(x0, torch.Tensor) else type(x0).__name__}")
+        if x0.is_complex() and not b.is_complex():
+            raise TypeError(
+                f"spsolve initial guess x0 is complex ({x0.dtype}) for a real "
+                f"system (dtype={b.dtype}): the imaginary part would be dropped; "
+                "pass a real x0."
+            )
         x0 = x0.detach().to(dtype=b.dtype, device=b.device)
     if adjoint_rtol is not None:
         try:
@@ -1088,6 +1094,12 @@ def spsolve(
     # AmgX backend (Linux + Windows + NVIDIA CUDA only)
     # ========================================================================
     elif backend == "amgx":
+        if val.is_complex() or b.is_complex():
+            raise TypeError(
+                f"backend='amgx' only supports real float32/float64 inputs, got "
+                f"val.dtype={val.dtype}, b.dtype={b.dtype}; use backend='cudss' "
+                "or backend='pytorch' for complex matrices."
+            )
         if not val.is_cuda:
             raise ValueError("AmgX backend requires CUDA tensors")
         if not is_amgx_available():

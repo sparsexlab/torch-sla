@@ -808,9 +808,9 @@ def test_batch_same_layout_pytorch_second_derivatives(method, loss_kind):
         torch.testing.assert_close(tb, tb_ref, rtol=5e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("method", ["minres", "bicgstab", "gmres", "lsqr", "lsmr"])
+@pytest.mark.parametrize("method", ["cg", "minres", "bicgstab", "gmres", "lsqr", "lsmr"])
 def test_batch_same_layout_pytorch_complex_second_derivatives(method):
-    symmetric = method == "minres"
+    symmetric = method in ("cg", "minres")
     row, col = _pattern()
     base = _inputs(symmetric, dtype=torch.complex128)
     v0 = _values(symmetric, *base[:-1])
@@ -858,31 +858,6 @@ def test_batch_same_layout_pytorch_complex_second_derivatives(method):
     torch.testing.assert_close(hb, hb_ref, rtol=5e-5, atol=1e-6)
     torch.testing.assert_close(tv, tv_ref, rtol=5e-5, atol=1e-6)
     torch.testing.assert_close(tb, tb_ref, rtol=5e-5, atol=1e-6)
-
-
-def test_batch_same_layout_cg_complex_refuses_second_derivatives():
-    """Complex ``spsolve_batch_same_layout(..., method='cg')`` keeps first
-    derivatives bitwise identical to ``create_graph=False`` and refuses higher
-    derivatives cleanly across all routes."""
-    row, col = _pattern()
-    base = _inputs(True, dtype=torch.complex128)
-    v0 = _values(True, *base[:-1])
-    b0 = base[-1]
-    vb0 = torch.stack([v0, v0 * 1.1])
-    bb0 = torch.stack([b0, b0 * 0.9])
-
-    def run(create_graph, extra_path):
-        vb = vb0.clone().requires_grad_(True)
-        bb = bb0.clone().requires_grad_(True)
-        x = spsolve_batch_same_layout(
-            vb, row, col, (N, N), bb, method="cg", atol=1e-13, maxiter=500)
-        loss = 0.5 * _dot(x, x) + ((vb.real ** 3).sum() if extra_path else 0.0)
-        grads = torch.autograd.grad(loss, (vb, bb), create_graph=create_graph)
-        return (vb, bb), grads
-
-    _assert_refuses_all_routes(
-        run, r"spsolve_batch_same_layout \(method 'cg', complex\).*differentiated once only"
-    )
 
 
 @needs_scipy
@@ -1066,35 +1041,36 @@ def test_sparse_sparse_matmul_real_second_and_third_derivatives():
     )
 
 
-def test_sparse_sparse_matmul_complex_refuses_second_derivatives():
-    """Complex ``SparseTensor @ SparseTensor`` refuses second derivatives
-    across all routes while leaving constant-first-derivative linear losses
-    unblocked."""
+def test_sparse_sparse_matmul_complex_second_and_third_derivatives():
+    """Complex ``SparseTensor @ SparseTensor`` computes exact 2nd and 3rd
+    derivatives matching the dense product."""
     row, col = _pattern()
-    d0, u0, _ = _inputs(True, dtype=torch.complex128)
-    v0 = _values(True, d0, u0)
+    d0, u0, l0, _ = _inputs(False, dtype=torch.complex128)
+    v0 = _values(False, d0, u0, l0)
     p_row = torch.arange(N)
     p_col = torch.arange(N) // 2
     p0 = torch.linspace(0.5, 1.5, N, dtype=torch.float64) + 0.3j * torch.linspace(-1.0, 1.0, N, dtype=torch.float64)
+    g = torch.Generator().manual_seed(53)
+    da = torch.randn(v0.shape, generator=g, dtype=torch.float64) + 1j * torch.randn(v0.shape, generator=g, dtype=torch.float64)
+    dp = torch.randn(p0.shape, generator=g, dtype=torch.float64) + 1j * torch.randn(p0.shape, generator=g, dtype=torch.float64)
 
-    def run(create_graph, extra_path):
-        av = v0.clone().requires_grad_(True)
-        pv = p0.clone().requires_grad_(True)
-        C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
-        loss = 0.5 * _dot(C.values, C.values) + ((av.real ** 3).sum() if extra_path else 0.0)
-        grads = torch.autograd.grad(loss, (av, pv), create_graph=create_graph)
-        return (av, pv), grads
+    av, pv = v0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
+    ga, gp = torch.autograd.grad(((C.values.conj() * C.values).real ** 2).sum(), (av, pv), create_graph=True)
+    ha, hp = torch.autograd.grad(_dot(ga, da) + _dot(gp, dp), (av, pv), create_graph=True)
+    ta, tp = torch.autograd.grad(_dot(ha, da) + _dot(hp, dp), (av, pv))
 
-    _assert_refuses_all_routes(
-        run, r"SparseTensor @ SparseTensor \(complex\).*differentiated once only"
-    )
-
-    # Constant first derivative (A-only linear loss) does not fire a refusal
-    av_l = v0.clone().requires_grad_(True)
-    C_l = SparseTensor(av_l, row, col, (N, N)) @ SparseTensor(p0, p_row, p_col, (N, N // 2))
-    (ga_l,) = torch.autograd.grad(C_l.values.real.sum() + (av_l.real ** 3).sum(), (av_l,), create_graph=True)
-    (ha_l,) = torch.autograd.grad(ga_l.real.sum(), (av_l,))
-    torch.testing.assert_close(ha_l.real, 6.0 * av_l.detach().real)
+    av_r, pv_r = v0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    Ad = torch.zeros((N, N), dtype=torch.complex128).index_put((row, col), av_r, accumulate=True)
+    Pd = torch.zeros((N, N // 2), dtype=torch.complex128).index_put((p_row, p_col), pv_r, accumulate=True)
+    Cd = (Ad @ Pd)[C.row_indices, C.col_indices]
+    ga_r, gp_r = torch.autograd.grad(((Cd.conj() * Cd).real ** 2).sum(), (av_r, pv_r), create_graph=True)
+    ha_r, hp_r = torch.autograd.grad(_dot(ga_r, da) + _dot(gp_r, dp), (av_r, pv_r), create_graph=True)
+    ta_r, tp_r = torch.autograd.grad(_dot(ha_r, da) + _dot(hp_r, dp), (av_r, pv_r))
+    torch.testing.assert_close(ha, ha_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(hp, hp_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(ta, ta_r, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(tp, tp_r, rtol=1e-12, atol=1e-12)
 
 
 # =====================================================================
@@ -1724,9 +1700,9 @@ def test_sparse_sparse_matmul_and_vi_solve_second_derivatives_cuda():
 
 @needs_cuda
 def test_sparse_ops_refuse_second_derivatives_cuda():
-    """``galerkin_product``, complex ``SparseTensor @ SparseTensor``, ``det``,
-    ``logdet`` (Hutchinson), ``eigsh``, ``nonlinear_solve`` and matrix-free
-    ``vi_solve`` refuse second derivatives on CUDA."""
+    """``galerkin_product``, ``det``, ``logdet`` (Hutchinson), ``eigsh``,
+    ``nonlinear_solve`` and matrix-free ``vi_solve`` refuse second derivatives
+    on CUDA."""
     device = torch.device("cuda")
     row, col = (t.to(device) for t in _pattern())
     d0, u0, b0 = _inputs(True)
@@ -1735,10 +1711,6 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
     p_row = torch.arange(N, device=device)
     p_col = torch.arange(N, device=device) // 2
     p0 = torch.linspace(0.5, 1.5, N, dtype=torch.float64, device=device)
-    dc0, uc0, _ = _inputs(True, dtype=torch.complex128)
-    vc0 = _values(True, dc0, uc0).to(device)
-    pc0 = (torch.linspace(0.5, 1.5, N, dtype=torch.float64)
-           + 0.3j * torch.linspace(-1.0, 1.0, N, dtype=torch.float64)).to(device)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1754,17 +1726,6 @@ def test_sparse_ops_refuse_second_derivatives_cuda():
             return (av, pv), torch.autograd.grad(loss, (av, pv), create_graph=cg)
 
         _assert_refuses_all_routes(run_gal, r"galerkin_product.*differentiated once only")
-
-        def run_mm_complex(cg, ep):
-            av = vc0.clone().requires_grad_(True)
-            pv = pc0.clone().requires_grad_(True)
-            C = SparseTensor(av, row, col, (N, N)) @ SparseTensor(pv, p_row, p_col, (N, N // 2))
-            loss = 0.5 * _dot(C.values, C.values) + ((av.real ** 3).sum() if ep else 0.0)
-            return (av, pv), torch.autograd.grad(loss, (av, pv), create_graph=cg)
-
-        _assert_refuses_all_routes(
-            run_mm_complex, r"SparseTensor @ SparseTensor \(complex\).*differentiated once only"
-        )
 
         def run_det(cg, ep):
             v = v0.clone().requires_grad_(True)
