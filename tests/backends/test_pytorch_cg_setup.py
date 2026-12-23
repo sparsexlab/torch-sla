@@ -172,6 +172,11 @@ class TestCachedSparseMatrixFastPath:
         r_last[2], r_last[3] = r_last[3].item(), r_last[2].item()
         c_last[2], c_last[3] = c_last[3].item(), c_last[2].item()
         assert not _is_sorted_unique_coo(r_last, c_last, *shape)
+        # Duplicate inside the prefix (index 2 == index 3) must also reject in prefix.
+        r_pdup, c_pdup = row.clone(), col.clone()
+        r_pdup[3] = r_pdup[2]
+        c_pdup[3] = c_pdup[2]
+        assert not _is_sorted_unique_coo(r_pdup, c_pdup, *shape)
         monkeypatch.setattr(torch.Tensor, "amin", orig_amin)
 
         # Input shorter than or equal to the prefix (nnz <= _CSR_PREFIX_CHUNK)
