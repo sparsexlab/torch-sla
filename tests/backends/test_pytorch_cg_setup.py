@@ -460,9 +460,10 @@ class TestPCGNoWastedPreconditionerCall:
         assert res_c.residual == expected_conv
         assert rep_c["residual_norms"] == [expected_conv]
 
-        # Verify this test actually distinguishes torch.norm(r) from sqrt(vdot(r, r))
-        # on float32/float64/complex64 (as in base vs vdot-sqrt).
-        if dtype in (torch.float32, torch.float64, torch.complex64):
+        # Verify this test distinguishes float32-precision torch.norm(r) from
+        # float64 math.sqrt(vdot(r, r)) on every architecture (float32/complex64
+        # sqrt rounds to 24-bit mantissa before widening to Python float).
+        if dtype in (torch.float32, torch.complex64):
             vdot_res = math.sqrt(
                 (torch.vdot(b, b).real if dtype.is_complex else torch.vdot(b, b)).item()
             )
