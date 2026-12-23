@@ -150,12 +150,134 @@ def compute_rcm_ordering(row: Tensor, col: Tensor, n: int) -> Tensor:
     return torch.tensor(result, dtype=torch.long, device=device)
 
 
+_CSR_CHECK_CHUNK = 1 << 20  # 1M entries (~4-8 MiB scratch per chunk)
+
+
+def _is_sorted_unique_coo(row: Tensor, col: Tensor, m: int, n: int) -> bool:
+    """Exact, chunked check that ``(row, col)`` is in bounds and strictly sorted
+    row-major (no duplicate ``(row, col)`` pairs).
+
+    Uses ``O(_CSR_CHECK_CHUNK)`` temporary memory regardless of ``nnz``.
+    """
+    nnz = row.numel()
+    if nnz == 0:
+        return True
+    if m <= 0 or n <= 0:
+        return False
+    for s in range(0, nnz, _CSR_CHECK_CHUNK):
+        # Overlap adjacent chunks by 1 entry so boundary pairs
+        # (s + _CSR_CHECK_CHUNK - 1, s + _CSR_CHECK_CHUNK) are verified too.
+        e = min(s + _CSR_CHECK_CHUNK + 1, nnz)
+        r = row[s:e]
+        c = col[s:e]
+        ok = (r >= 0).all() & (r < m).all() & (c >= 0).all() & (c < n).all()
+        if e - s > 1:
+            r0, r1 = r[:-1], r[1:]
+            c0, c1 = c[:-1], c[1:]
+            ok = ok & ((r1 > r0) | ((r1 == r0) & (c1 > c0))).all()
+        if not bool(ok):
+            return False
+    return True
+
+
+def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -> Tensor:
+    """Build a ``torch.sparse_csr_tensor`` from COO ``(val, row, col, shape)``.
+
+    Direct path: when ``(row, col)`` is already in bounds and strictly sorted
+    row-major (no duplicates), constructs the CSR tensor directly from
+    ``searchsorted`` row offsets and contiguous int64 ``col`` / ``val`` without
+    ``torch.stack`` or ``coo.coalesce()``. Shares contiguous ``col`` (int64) and
+    ``val`` storage with the caller.
+
+    Fallback path (unsorted, duplicate, out-of-bounds, or non-standard inputs):
+    delegates to ``torch.sparse_coo_tensor(...).to_sparse_csr()`` so duplicate
+    summation and error behaviour match PyTorch exactly, then clones
+    ``col_indices`` if it views the ``[2, nnz]`` coalesced COO index buffer so
+    the dead row-index row can be released immediately.
+    """
+    if len(shape) == 2:
+        m, n = int(shape[0]), int(shape[1])
+        can_direct = (
+            m >= 0
+            and n >= 0
+            and row.dim() == 1
+            and col.dim() == 1
+            and val.dim() == 1
+            and row.numel() == col.numel() == val.numel()
+            and row.device == val.device
+            and col.device == val.device
+            and row.dtype in (torch.int32, torch.int64)
+            and col.dtype in (torch.int32, torch.int64)
+            # Match PyTorch's _to_sparse_csr error for complex requires_grad under grad mode.
+            and not (torch.is_grad_enabled() and val.requires_grad and val.is_complex())
+            and _is_sorted_unique_coo(row, col, m, n)
+        )
+        if can_direct:
+            device = val.device
+            nnz = val.numel()
+            if nnz == 0:
+                crow = torch.zeros(m + 1, dtype=torch.int64, device=device)
+                col_csr = torch.empty(0, dtype=torch.int64, device=device)
+                val_csr = val if val.is_contiguous() else val.contiguous()
+            else:
+                idx_dtype = (
+                    torch.int64
+                    if (row.dtype == torch.int64 or m >= (1 << 31) - 1)
+                    else row.dtype
+                )
+                boundaries = torch.arange(m + 1, dtype=idx_dtype, device=device)
+                if row.is_contiguous() and row.dtype == idx_dtype:
+                    crow = torch.searchsorted(row, boundaries)
+                else:
+                    # Chunked searchsorted over disjoint sorted slices sums to exact
+                    # global row offsets with O(chunk) scratch and no strided warnings.
+                    crow = torch.zeros(m + 1, dtype=torch.int64, device=device)
+                    for s in range(0, nnz, _CSR_CHECK_CHUNK):
+                        r_c = row[s : min(s + _CSR_CHECK_CHUNK, nnz)].to(dtype=idx_dtype).contiguous()
+                        crow.add_(torch.searchsorted(r_c, boundaries))
+                col_csr = (
+                    col
+                    if (col.dtype == torch.int64 and col.is_contiguous())
+                    else col.to(dtype=torch.int64).contiguous()
+                )
+                val_csr = val if val.is_contiguous() else val.contiguous()
+            # Invariants established before check_invariants=False:
+            # 1. 2-D non-negative shape (m, n); crow, col_csr, val_csr are 1-D,
+            #    contiguous, on val.device, with crow/col_csr int64.
+            # 2. crow.numel() == m + 1 and col_csr.numel() == val_csr.numel() == nnz.
+            # 3. 0 <= row < m non-decreasing => crow[0] == 0, crow[m] == nnz, and
+            #    0 <= crow[i] <= crow[i + 1] <= nnz.
+            # 4. 0 <= col < n and strict row-major order => col_csr in [0, n) and
+            #    strictly increasing within every row slice [crow[i]:crow[i + 1]].
+            return torch.sparse_csr_tensor(
+                crow, col_csr, val_csr, size=(m, n), check_invariants=False
+            )
+
+    indices = torch.stack([row, col], dim=0)
+    coo = torch.sparse_coo_tensor(indices, val, shape, device=val.device, dtype=val.dtype)
+    csr = coo.to_sparse_csr()
+    del indices, coo
+    col_ind = csr.col_indices()
+    if col_ind.untyped_storage().nbytes() > col_ind.numel() * col_ind.element_size():
+        crow = csr.crow_indices()
+        col_copy = col_ind.clone()
+        val_csr = csr.values()
+        del csr, col_ind
+        csr = torch.sparse_csr_tensor(
+            crow, col_copy, val_csr, size=shape, check_invariants=False
+        )
+    return csr
+
+
 class CachedSparseMatrix:
     """
     Cached sparse matrix for efficient repeated matvec operations.
     Avoids repeated COO -> CSR conversion.
-    
-    Supports optional RCM reordering for better cache locality.
+
+    Supports optional RCM reordering for better cache locality. Internal
+    helper: shares ``val`` and (on sorted unique int64 inputs) ``col`` storage
+    with the caller and assumes neither is mutated in place while the instance
+    is alive.
     """
     def __init__(self, val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int],
                  use_rcm: bool = False):
@@ -183,9 +305,7 @@ class CachedSparseMatrix:
             self._inv_perm = None
         
         # Build CSR matrix once
-        indices = torch.stack([row, col], dim=0)
-        coo = torch.sparse_coo_tensor(indices, val, shape, device=val.device, dtype=val.dtype)
-        self._csr = coo.to_sparse_csr()
+        self._csr = _coo_to_csr(val, row, col, shape)
         
         # Store reordered indices for preconditioners
         self._row_ordered = row
