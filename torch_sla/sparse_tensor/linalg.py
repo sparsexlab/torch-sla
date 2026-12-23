@@ -1159,7 +1159,7 @@ def det(self) -> torch.Tensor:
 
     .. math::
 
-        \det(A) = \prod_i U_{ii}\quad\text{from } PA = LU,
+        \det(A) = \det(P_r)\det(P_c)\prod_i U_{ii}\quad\text{from } P_r A P_c = LU,
         \qquad U_{ii} = \text{pivots}
 
     Uses LU decomposition (CPU) or dense conversion (CUDA) to compute
@@ -1168,13 +1168,13 @@ def det(self) -> torch.Tensor:
 
     Algorithm
     ---------
-    Sparse LU factorize :math:`PA = LU` and multiply the pivots (``L`` is
-    unit-diagonal), correcting the sign by the permutation parity:
+    Sparse LU factorize :math:`P_r A P_c = LU` and multiply the pivots (``L`` is
+    unit-diagonal), correcting the sign by both permutation parities:
 
     .. code-block:: text
 
-        P, L, U = sparse_lu(A)
-        det = sign(P) * prod(diag(U))
+        P_r, P_c, L, U = sparse_lu(A)
+        det = sign(P_r) * sign(P_c) * prod(diag(U))
 
     Complexity
     ----------
