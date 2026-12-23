@@ -99,9 +99,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
       `shard_rmatvec` and `newton_adjoint_shard` now apply the conjugate
       transpose `A^H` and conjugated diagonal shift `d.conj()` (fixing
       4.8%–41% errors in distributed `lsqr`, `lsmr`, and
-      `nonlinear_solve(adjoint_dLdu=...)`); `bicgstab_shard` clones `v` before
-      matvec buffer reuse on complex inputs; and `DSparseTensor.solve` cleanly
-      refuses unsupported complex `method="minres"` and real-only
+      `nonlinear_solve(adjoint_dLdu=...)`); `bicgstab_shard` and `cg_shard`
+      check convergence every iteration on complex inputs; and
+      `DSparseTensor.solve` cleanly refuses unsupported complex `method="minres"` and real-only
       preconditioners (`jacobi`, `jacobi_l1`, `ssor`, `amg`, `pyamg`, `amgx`,
       `torch_amgx`) at entry with `TypeError`.
     - Single-process `ic0` preconditioner (`pytorch_backend.py`, since 0.1.0):
@@ -169,6 +169,23 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     - `vi_solve` (since 0.4.0): rejects complex unknowns `u0` and complex
       bounds at entry with a clear `TypeError` (complex parameters with a real
       VI continue to work).
+- **Distributed `bicgstab_shard` buffer aliasing on real inputs (since
+  `v0.3.1`).** `shard_matvec` returns a slice view into the cached output
+  buffer `D._y_full_cache`. `bicgstab_shard` held `v = D._shard_matvec(p_hat)`
+  across `M_apply(s)` (which calls `D._shard_matvec` for `"polynomial"` /
+  `"neumann"` preconditioners) and `t = D._shard_matvec(s_hat)`, overwriting `v`
+  in place with `t` before the next iteration's `p = r + beta * (p - omega * v)`
+  update. Every caller of distributed BiCGStab (`DSparseTensor.solve(...,
+  method="bicgstab")`, `solve_distributed_shard`, or `torch_sla.solve(D, b,
+  method="bicgstab")`) on any real matrix (non-symmetric systems being the usual
+  case, as well as real symmetric positive definite matrices) from `v0.3.1`
+  through `v0.5.0` was affected, experiencing 1.5x to 46x extra iterations or
+  silent non-convergence within `maxiter=1000` (returning an inaccurate
+  solution, e.g. 1.45% relative error on 1-D convection-diffusion and 2.05% on
+  a 1-D SPD Laplacian). `bicgstab_shard` now copies `D._shard_matvec(p_hat)`
+  into its preallocated `v` buffer via `v.copy_(D._shard_matvec(p_hat))`,
+  restoring convergence matching single-process BiCGStab without changing
+  `shard_matvec` or any other solver.
 - **Wrong sign in sparse determinant (`scipy_det` / `SparseTensor.det()` and its
   gradient) in v0.2.0 through v0.5.0.** `scipy_det` computed the permutation
   parity from SuperLU's row permutation (`lu.perm_r`) alone and omitted the
