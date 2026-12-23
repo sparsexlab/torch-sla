@@ -150,7 +150,7 @@ Backend Requirements
        <https://github.com/sparsexlab/torch-strumpack/releases>`_
        (see :ref:`prebuilt-native-wheels`)
      - Portable multifrontal sparse **direct** solver (multifrontal LU,
-       real + complex, full autograd). Runs on **CPU / CUDA / ROCm**
+       real, full autograd). Runs on **CPU / CUDA / ROCm**
        (Linux) + macOS arm64 — the direct-solver path on AMD ROCm where
        cuDSS is unavailable. **Not on PyPI.** Windows (CPU) is supported —
        STRUMPACK builds with ``clang-cl`` + ``flang``; a prebuilt Windows

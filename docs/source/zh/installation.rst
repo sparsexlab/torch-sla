@@ -146,7 +146,7 @@
      - 来自 `torch-strumpack Releases
        <https://github.com/sparsexlab/torch-strumpack/releases>`_
        的预编译 wheel（见 :ref:`prebuilt-native-wheels-zh`）
-     - 可移植的多波前稀疏\ **直接**\ 求解器（多波前 LU，实数 + 复数，完整
+     - 可移植的多波前稀疏\ **直接**\ 求解器（多波前 LU，实数，完整
        autograd）。可在 **CPU / CUDA / ROCm**\ （Linux）+ macOS arm64 上运行
        —— 在 cuDSS 不可用的 AMD ROCm 上作为直接求解路径。**不在 PyPI 上。**
        支持 Windows（CPU）—— STRUMPACK 用 ``clang-cl`` + ``flang`` 编译；
