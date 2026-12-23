@@ -166,7 +166,7 @@ Backends
      - **CUDA direct**
    * - ``strumpack``
      - CPU/CUDA/ROCm
-     - STRUMPACK multifrontal sparse direct solver (multifrontal LU; real + complex; full autograd). Portable across CPU/CUDA/ROCm via ``torch-strumpack``.
+     - STRUMPACK multifrontal sparse direct solver (multifrontal LU; real; full autograd). Portable across CPU/CUDA/ROCm via ``torch-strumpack``.
      - **Direct on AMD ROCm / portable direct**
    * - ``pytorch``
      - CPU/CUDA/ROCm

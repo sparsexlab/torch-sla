@@ -22,7 +22,7 @@ from torch.autograd.function import Function
 from typing import Tuple, List, Optional, Union, Literal
 import warnings
 
-from .linear_solve import _adjoint_solve
+from .linear_solve import _adjoint_solve, _first_derivative_only
 from .backends import (
     is_cudss_available,
     BACKEND_METHODS,
@@ -73,7 +73,8 @@ class BatchSparseLinearSolveSameLayout(Function):
                 method: str,
                 atol: float,
                 maxiter: int,
-                config=None):              # frozen cuDSS configuration (cudss_* only)
+                config=None,               # frozen cuDSS configuration (cudss_* only)
+                rtol: float = 1e-6):
         ctx.config = config
 
         batch_size = val_batch.size(0)
@@ -84,13 +85,20 @@ class BatchSparseLinearSolveSameLayout(Function):
         if method == 'cg':
             from .backends.pytorch_backend import batched_cg_same_pattern
             u_batch = batched_cg_same_pattern(
-                val_batch, row, col, (m, n), b_batch, atol=atol, maxiter=maxiter)
+                val_batch, row, col, (m, n), b_batch,
+                atol=atol, rtol=rtol, maxiter=maxiter)
             ctx.save_for_backward(val_batch, row, col, u_batch)
             ctx.A_shape = shape
             ctx.method = method
             ctx.atol = atol
+            ctx.rtol = rtol
             ctx.maxiter = maxiter
             return u_batch
+
+        if method == 'strumpack':
+            from .backends import strumpack_backend as _sp
+            _sp._check_real(val_batch, "val_batch")
+            _sp._check_real(b_batch, "b_batch")
 
         # Other methods: solve each system independently (no batched kernel yet).
         results = []
@@ -101,7 +109,9 @@ class BatchSparseLinearSolveSameLayout(Function):
             if method in _PYTORCH_METHODS:
                 # device-agnostic: CPU / CUDA / ROCm
                 from .backends.pytorch_backend import pytorch_solve
-                x = pytorch_solve(val, row, col, (m, n), b, method=method, atol=atol, maxiter=maxiter)
+                x = pytorch_solve(
+                    val, row, col, (m, n), b,
+                    method=method, atol=atol, rtol=rtol, maxiter=maxiter)
             elif method == 'strumpack':
                 # multifrontal direct, device-agnostic (CPU / CUDA / ROCm)
                 from .backends import strumpack_backend as _sp
@@ -121,6 +131,7 @@ class BatchSparseLinearSolveSameLayout(Function):
         ctx.A_shape = shape
         ctx.method = method
         ctx.atol = atol
+        ctx.rtol = rtol
         ctx.maxiter = maxiter
         
         return u_batch
@@ -131,64 +142,99 @@ class BatchSparseLinearSolveSameLayout(Function):
         m, n = ctx.A_shape
         method = ctx.method
         atol = ctx.atol
+        rtol = ctx.rtol
         maxiter = ctx.maxiter
         
         batch_size = val_batch.size(0)
 
-        # Fast path: batched adjoint. Solve A_i^T gradb_i = gradu_i for all i at
-        # once (transpose = swap row/col), then the COO-value gradient is a single
-        # batched gather: dL/dval_i = -gradb_i[row] * u_i[col].
+        # Second derivatives for the PyTorch iterative methods: differentiate
+        # through a recursive BatchSparseLinearSolveSameLayout.apply on the
+        # adjoint system A_i^H gradb_i = gradu_i (same pattern as
+        # SparseLinearSolvePyTorch). When create_graph=False we stay on the
+        # no-grad path below so first derivatives are bitwise unchanged.
+        if torch.is_grad_enabled() and method in _PYTORCH_METHODS:
+            gradb_batch = _adjoint_solve(
+                lambda rhs: BatchSparseLinearSolveSameLayout.apply(
+                    val_batch.conj(), col, row, (n, m), rhs,
+                    method, atol, maxiter, None, rtol),
+                gradu_batch, dim=1)
+            gradval_batch = -gradb_batch[:, row] * u_batch[:, col].conj()
+            return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
+
+        # Fast path: batched adjoint. Solve A_i^H gradb_i = gradu_i for all i at
+        # once (conjugate transpose = conj + swap row/col; no-op on real), then
+        # the COO-value gradient is a single batched gather:
+        # dL/dval_i = -gradb_i[row] * conj(u_i[col]).
         if method == 'cg':
             from .backends.pytorch_backend import batched_cg_same_pattern
-            gradb_batch = _adjoint_solve(
-                lambda rhs: batched_cg_same_pattern(
-                    val_batch, col, row, (n, m), rhs, atol=atol, maxiter=maxiter),
-                gradu_batch, dim=1)
-            gradval_batch = -gradb_batch[:, row] * u_batch[:, col]
-            return gradval_batch, None, None, None, gradb_batch, None, None, None, None
+            with torch.no_grad():
+                gradb_batch = _adjoint_solve(
+                    lambda rhs: batched_cg_same_pattern(
+                        val_batch.conj(), col, row, (n, m), rhs,
+                        atol=atol, rtol=rtol, maxiter=maxiter),
+                    gradu_batch, dim=1)
+                gradval_batch = -gradb_batch[:, row] * u_batch[:, col].conj()
+            return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
 
         gradval_list = []
         gradb_list = []
 
-        for i in range(batch_size):
-            val = val_batch[i]
-            u = u_batch[i]
-            gradu = gradu_batch[i]
-            
-            # Adjoint solves A^H * gradb = gradu (conjugate transpose). For real
-            # dtypes .conj() is a no-op; for complex it is required for a correct
-            # gradient. The cuDSS methods solve it with the forward values and
-            # adjoint=True: Cholesky reuses its factors (A^H = A), LDL^T solves
-            # conj(A) through the same factors, LU uses the plan of A^H.
-            if method in _PYTORCH_METHODS:
-                # transpose = swap (row, col); device-agnostic (CPU / CUDA / ROCm)
-                from .backends.pytorch_backend import pytorch_solve
-                gradb = _adjoint_solve(
-                    lambda rhs: pytorch_solve(val.conj(), col, row, (n, m), rhs,
-                                              method=method, atol=atol, maxiter=maxiter),
-                    gradu)
-            elif method == 'strumpack':
-                from .backends import strumpack_backend as _sp
-                crow, ccol, cval = _sp._coo_to_csr(val.conj(), row, col, (m, n))
-                fac_h = _sp.factor(crow, ccol, cval, n)
-                gradb = _adjoint_solve(lambda rhs: _sp.solve_transpose(fac_h, rhs), gradu)
-            elif method in _CUDSS_MATRIX_TYPES:
-                mtype = _CUDSS_MATRIX_TYPES[method]
-                gradb = _adjoint_solve(
-                    lambda rhs: _nvmath.nvmath_solve(val, row, col, (m, n), rhs, mtype,
-                                                     adjoint=True, config=ctx.config),
-                    gradu)
-            else:
-                raise ValueError(f"Unknown method: {method}")
+        with torch.no_grad():
+            for i in range(batch_size):
+                val = val_batch[i]
+                u = u_batch[i]
+                gradu = gradu_batch[i]
 
-            gradval = -gradb[row] * u[col].conj()
-            gradval_list.append(gradval)
-            gradb_list.append(gradb)
-        
-        gradval_batch = torch.stack(gradval_list, dim=0)
-        gradb_batch = torch.stack(gradb_list, dim=0)
+                # Adjoint solves A^H * gradb = gradu (conjugate transpose). For real
+                # dtypes .conj() is a no-op; for complex it is required for a correct
+                # gradient. The cuDSS methods solve it with the forward values and
+                # adjoint=True: Cholesky reuses its factors (A^H = A), LDL^T solves
+                # conj(A) through the same factors, LU uses the plan of A^H.
+                if method in _PYTORCH_METHODS:
+                    # transpose = swap (row, col); device-agnostic (CPU / CUDA / ROCm)
+                    from .backends.pytorch_backend import pytorch_solve
+                    gradb = _adjoint_solve(
+                        lambda rhs: pytorch_solve(val.conj(), col, row, (n, m), rhs,
+                                                  method=method, atol=atol, rtol=rtol,
+                                                  maxiter=maxiter),
+                        gradu)
+                elif method == 'strumpack':
+                    # Match single solve (SparseLinearSolveStrumpack.backward): build
+                    # A^T directly in COO by swapping (col, row), factor once, and solve.
+                    from .backends import strumpack_backend as _sp
+                    crow, ccol, cval = _sp._coo_to_csr(val, col, row, (n, m))
+                    fac_t = _sp.factor(crow, ccol, cval, n)
+                    gradb = _adjoint_solve(lambda rhs: _sp.solve(fac_t, rhs), gradu)
+                elif method in _CUDSS_MATRIX_TYPES:
+                    mtype = _CUDSS_MATRIX_TYPES[method]
+                    gradb = _adjoint_solve(
+                        lambda rhs: _nvmath.nvmath_solve(val, row, col, (m, n), rhs, mtype,
+                                                         adjoint=True, config=ctx.config),
+                        gradu)
+                else:
+                    raise ValueError(f"Unknown method: {method}")
 
-        return gradval_batch, None, None, None, gradb_batch, None, None, None, None
+                gradval = -gradb[row] * u[col].conj()
+                gradval_list.append(gradval)
+                gradb_list.append(gradb)
+
+            gradval_batch = torch.stack(gradval_list, dim=0)
+            gradb_batch = torch.stack(gradb_list, dim=0)
+
+        if torch.is_grad_enabled():
+            what = f"A batch solve with spsolve_batch_same_layout (method '{method}')"
+            reason = (
+                "its backward pass solves the adjoint system outside the autograd graph, "
+                "so a second derivative (create_graph=True) would leave the terms through "
+                "that solve out. Use a PyTorch iterative method in spsolve_batch_same_layout "
+                "('cg', 'bicgstab', 'gmres', 'minres', 'lsqr', 'lsmr'), or "
+                "SparseTensor.solve_batch with backend='pytorch', 'pyamg', or 'pardiso'."
+            )
+            gradval_batch = _first_derivative_only(
+                what, gradval_batch, val_batch, gradu_batch, u_batch, reason=reason)
+            gradb_batch = _first_derivative_only(
+                what, gradb_batch, val_batch, gradu_batch, reason=reason)
+        return gradval_batch, None, None, None, gradb_batch, None, None, None, None, None
 
 
 def spsolve_batch_same_layout(
@@ -201,6 +247,7 @@ def spsolve_batch_same_layout(
     atol: float = 1e-10,
     maxiter: int = 10000,
     cudss_options=None,
+    rtol: Optional[float] = None,
 ) -> torch.Tensor:
     """
     Batch solve sparse linear systems with the SAME sparsity pattern.
@@ -231,12 +278,24 @@ def spsolve_batch_same_layout(
     method : str
         Solver method (same options as spsolve)
     atol : float
-        Absolute tolerance for iterative solvers
+        Absolute tolerance for iterative solvers (default ``1e-10``).
+        Combined with ``rtol`` as documented below; ignored by direct methods
+        (``strumpack``, ``cudss_*``).
     maxiter : int
         Maximum iterations for iterative solvers
     cudss_options : CudssOptions, optional
         Named cuDSS settings of the ``cudss_*`` methods (forward and adjoint
         solves); ignored by the other methods.
+    rtol : float, optional
+        Relative tolerance for PyTorch iterative solvers. Defaults to ``1e-6``
+        (preserving the existing default). For ``cg``, ``bicgstab``, and
+        ``gmres`` the loop stops once ``||r||_2 <= max(atol, rtol * ||b||_2)``
+        (``bicgstab`` uses strict ``<``); ``minres`` uses its backward-error
+        criterion and ``lsqr`` / ``lsmr`` use Paige--Saunders criteria. Because
+        the default ``rtol`` is ``1e-6``, passing a tight ``atol`` alone has no
+        effect whenever ``1e-6 * ||b||_2 > atol`` — pass ``rtol=1e-10`` (to
+        match single-solve :func:`~torch_sla.spsolve`) or ``rtol=0.0`` (to stop
+        on ``atol`` alone).
 
     Returns
     -------
@@ -281,8 +340,14 @@ def spsolve_batch_same_layout(
                 raise RuntimeError("cuDSS backend is not available. Install with: pip install nvmath-python[cu12]")
         config = cudss_options.to_config() if cudss_options is not None else None
 
+    if method == "strumpack":
+        from .backends import strumpack_backend as _sp
+        _sp._check_real(val_batch, "val_batch")
+        _sp._check_real(b_batch, "b_batch")
+
+    eff_rtol = 1e-6 if rtol is None else float(rtol)
     return BatchSparseLinearSolveSameLayout.apply(
-        val_batch, row, col, shape, b_batch, method, atol, maxiter, config
+        val_batch, row, col, shape, b_batch, method, atol, maxiter, config, eff_rtol
     )
 
 
@@ -315,7 +380,9 @@ def spsolve_batch_different_layout(
     method : str
         Solver method (same options as spsolve)
     atol : float
-        Absolute tolerance for iterative solvers
+        Absolute tolerance forwarded to :func:`~torch_sla.spsolve` (which
+        dispatches with ``backend="auto"``, selecting SciPy on CPU where
+        Krylov methods use SciPy's own relative tolerance defaults).
     maxiter : int
         Maximum iterations for iterative solvers
     cudss_options : CudssOptions, optional
@@ -490,7 +557,8 @@ class ParallelBatchSolver:
         val_batch: torch.Tensor,
         b_batch: torch.Tensor,
         atol: float = 1e-10,
-        maxiter: int = 10000
+        maxiter: int = 10000,
+        rtol: Optional[float] = None,
     ) -> torch.Tensor:
         """
         Solve batch of linear systems.
@@ -502,9 +570,12 @@ class ParallelBatchSolver:
         b_batch : torch.Tensor
             [batch_size, m] Right-hand side vectors
         atol : float
-            Tolerance for iterative solvers
+            Absolute tolerance for iterative solvers
         maxiter : int
             Maximum iterations
+        rtol : float, optional
+            Relative tolerance for iterative solvers (default ``1e-6``; pass
+            ``rtol=1e-10`` or ``rtol=0.0`` to tighten).
             
         Returns
         -------
@@ -516,7 +587,7 @@ class ParallelBatchSolver:
         
         return spsolve_batch_same_layout(
             val_batch, self.row, self.col, self.shape, b_batch,
-            method=self.method, atol=atol, maxiter=maxiter
+            method=self.method, atol=atol, maxiter=maxiter, rtol=rtol
         )
     
     def __call__(self, val_batch: torch.Tensor, b_batch: torch.Tensor, **kwargs) -> torch.Tensor:

@@ -598,7 +598,9 @@ logdet
 
 ``A.logdet() -> torch.Tensor``
 
-对数行列式 —— 在 ``det`` 会溢出/下溢的场合数值更稳定。可微。
+对数行列式 —— 在 ``det`` 会溢出/下溢的场合数值更稳定。``method="hutchinson"``
+支持自动微分;直接法（``method="lu"`` 与 ``method="cholesky"``）返回脱离计算图的
+标量（无梯度）。
 
 **示例**
 

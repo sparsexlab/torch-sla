@@ -92,6 +92,15 @@ def make_preconditioner(D, kind: Any, *, omega: float = 1.0,
         return block
 
     kind_l = str(kind).lower()
+    if D._local_tensor.values.is_complex() and kind_l in (
+        "jacobi", "jacobi_l1", "ssor", "amg", "pyamg", "amgx", "torch_amgx"
+    ):
+        raise TypeError(
+            f"Distributed preconditioner {kind!r} supports real matrices only, "
+            f"got dtype {D._local_tensor.values.dtype}; use preconditioner='none', "
+            "'block_jacobi', 'polynomial', or a callable preconditioner for "
+            "complex matrices."
+        )
     if kind_l in ("jacobi", "jacobi_l1"):
         # Diagonal / row-l1 preconditioners only need O(no) memory.
         # Materialising the full ``(no, no)`` block (a la _owned_block)
@@ -186,6 +195,11 @@ def make_preconditioner(D, kind: Any, *, omega: float = 1.0,
         solver.setup_csr(crow, ccol, cval, no)
 
         def apply_amgx(r):
+            if r.is_complex():
+                raise TypeError(
+                    f"Distributed preconditioner 'amgx' supports real inputs only, "
+                    f"got dtype={r.dtype}: the imaginary part would be dropped."
+                )
             return solver.solve(r.contiguous())
 
         # Hold a reference so the AmgX C handles stay alive for the
@@ -213,15 +227,16 @@ def make_preconditioner(D, kind: Any, *, omega: float = 1.0,
             )
 
         import scipy.sparse as sp
+        from .._materialize import to_numpy
         st = D._local_tensor
         rows = st.row_indices
         cols = st.col_indices
         vals = st.values
         # Filter to owned-rows × owned-cols block (sparse, no dense alloc).
         mask = (rows < no) & (cols < no)
-        r_owned = rows[mask].cpu().numpy()
-        c_owned = cols[mask].cpu().numpy()
-        v_owned = vals[mask].cpu().numpy()
+        r_owned = to_numpy(rows[mask])
+        c_owned = to_numpy(cols[mask])
+        v_owned = to_numpy(vals[mask])
         A_owned_csr = sp.coo_matrix(
             (v_owned, (r_owned, c_owned)), shape=(no, no)).tocsr()
 
@@ -301,6 +316,14 @@ def invalidate_precond_cache(D) -> None:
 # ====================================================================== #
 # Conjugate Gradient (Saad §9.2)                                         #
 # ====================================================================== #
+def _local_dot(u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Local inner product: Hermitian ``<u, v> = sum(conj(u) * v)`` for
+    complex vectors, ``torch.dot`` for real vectors (bitwise identical)."""
+    if u.is_complex() or v.is_complex():
+        return (u.conj() * v).sum()
+    return torch.dot(u, v)
+
+
 def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
               atol: float, rtol: float, maxiter: int,
               verbose: bool) -> torch.Tensor:
@@ -308,7 +331,7 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
     Saad §9.2 PCG: ``rho_k = <r_k, z_k>`` with ``z_k = M⁻¹ r_k``;
     ``p_k = z_k + beta_{k-1} p_{k-1}``. Identity ``M_apply`` recovers
-    plain CG.
+    plain CG. Supports real SPD and complex HPD matrices.
     """
     no = D._num_owned()
     if b_owned.shape[0] != no:
@@ -325,11 +348,12 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
     # Fuse the initial <r, z> + ||b|| reduces into ONE all_reduce
     # (NCCL latency is dominated by per-call overhead, not payload).
-    init2 = torch.stack([torch.dot(r, z), torch.dot(b_owned, b_owned)])
+    init2 = torch.stack([_local_dot(r, z), _local_dot(b_owned, b_owned)])
     if _DIST_AVAILABLE and dist.is_initialized():
         dist.all_reduce(init2, op=dist.ReduceOp.SUM)
     rs_old = init2[0].clone()
-    b_norm = float(init2[1].sqrt().item())
+    b_norm_sq = init2[1].real if init2.is_complex() else init2[1]
+    b_norm = float(b_norm_sq.sqrt().item())
     tol = max(atol, rtol * b_norm)
 
     # Hot-loop optimisations:
@@ -339,7 +363,7 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
     #   overshoot by <check_every iterations.
     # * In-place axpy via ``addcmul`` / ``mul_().add_()`` -- zero fresh
     #   allocations in the loop body.
-    check_every = 10
+    check_every = 1 if b_owned.is_complex() else 10
     r_norm_sq = None
 
     for k in range(maxiter):
@@ -351,7 +375,7 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
         z = M_apply(r)
         # Fused: <r, r> AND <r, z> in one 2-element all_reduce.
-        loc2 = torch.stack([torch.dot(r, r), torch.dot(r, z)])
+        loc2 = torch.stack([_local_dot(r, r), _local_dot(r, z)])
         if _DIST_AVAILABLE and dist.is_initialized():
             dist.all_reduce(loc2, op=dist.ReduceOp.SUM)  # all_reduce #2 / iter
         r_norm_sq = loc2[0]
@@ -359,7 +383,8 @@ def cg_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
 
         # Convergence check + verbose log: only every ``check_every`` iter.
         if k % check_every == 0:
-            r_norm = float(r_norm_sq.sqrt().item())
+            r_norm_sq_real = r_norm_sq.real if r_norm_sq.is_complex() else r_norm_sq
+            r_norm = float(r_norm_sq_real.sqrt().item())
             if verbose and (k % 100 == 0 or k < 5):
                 print(f"[shard-PCG] iter {k}: ||r||={r_norm:.3e}")
             if r_norm < tol:
@@ -408,7 +433,7 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
     b_norm = float(D._shard_norm(b_owned).item())
     tol = max(atol, rtol * b_norm)
 
-    check_every = 10
+    check_every = 1 if b_owned.is_complex() else 10
     last_r_norm = float("inf")
 
     for k in range(maxiter):
@@ -430,7 +455,8 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         s_norm_sq = D._shard_dot(s, s)                 # all_reduce #3
 
         if k % check_every == 0:
-            s_norm = float(s_norm_sq.sqrt().item())
+            s_norm_sq_real = s_norm_sq.real if s_norm_sq.is_complex() else s_norm_sq
+            s_norm = float(s_norm_sq_real.sqrt().item())
             if s_norm < tol:
                 x = x + alpha * p_hat
                 if verbose:
@@ -441,7 +467,7 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         s_hat = M_apply(s)
         t = D._shard_matvec(s_hat)
         # Fuse <t,t> + <t,s> into a single 2-element all_reduce.
-        loc2 = torch.stack([torch.dot(t, t), torch.dot(t, s)])
+        loc2 = torch.stack([_local_dot(t, t), _local_dot(t, s)])
         if _DIST_AVAILABLE and dist.is_initialized():
             dist.all_reduce(loc2, op=dist.ReduceOp.SUM)  # all_reduce #4
         omega = loc2[1] / loc2[0]                      # NaN if breakdown
@@ -450,7 +476,8 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         r_norm_sq = D._shard_dot(r, r)                 # all_reduce #5
 
         if k % check_every == 0:
-            r_norm = float(r_norm_sq.sqrt().item())
+            r_norm_sq_real = r_norm_sq.real if r_norm_sq.is_complex() else r_norm_sq
+            r_norm = float(r_norm_sq_real.sqrt().item())
             last_r_norm = r_norm
             if verbose and (k % 100 == 0 or k < 5):
                 print(f"[shard-PBiCGStab] iter {k}: ||r||={r_norm:.3e}")
@@ -463,6 +490,41 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
         rho = rho_new
 
     return x
+
+
+def _complex_givens(a: torch.Tensor, b: torch.Tensor, *, dtype: torch.dtype, device: torch.device):
+    """Unitary Givens rotation for complex GMRES.
+
+    Returns ``(c, s, r)`` with real ``c >= 0`` and complex ``s`` such that
+    ``[[c, s], [-conj(s), c]] @ [a, b]^T == [r, 0]^T`` and ``c^2 + |s|^2 == 1``.
+    """
+    a_val = complex(a.item())
+    b_val = complex(b.item())
+    ab = abs(b_val)
+    if ab == 0.0:
+        return (
+            torch.tensor(1.0, dtype=dtype, device=device),
+            torch.tensor(0.0, dtype=dtype, device=device),
+            a.clone(),
+        )
+    aa = abs(a_val)
+    if aa == 0.0:
+        s_val = b_val.conjugate() / ab
+        return (
+            torch.tensor(0.0, dtype=dtype, device=device),
+            torch.tensor(s_val, dtype=dtype, device=device),
+            torch.tensor(ab, dtype=dtype, device=device),
+        )
+    nrm = math.hypot(aa, ab)
+    c_val = aa / nrm
+    alpha = a_val / aa
+    s_val = alpha * b_val.conjugate() / nrm
+    r_val = alpha * nrm
+    return (
+        torch.tensor(c_val, dtype=dtype, device=device),
+        torch.tensor(s_val, dtype=dtype, device=device),
+        torch.tensor(r_val, dtype=dtype, device=device),
+    )
 
 
 # ====================================================================== #
@@ -529,27 +591,45 @@ def gmres_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
             # ``.clone()`` is mandatory: H[i, j] returns a 0-d view;
             # writing to H[i, j] in the first assignment would otherwise
             # leak into the second through the h_ij alias.
-            for i in range(j):
-                h_ij  = H[i, j].clone()
-                h_ipj = H[i + 1, j].clone()
-                H[i,     j] =  cs[i] * h_ij + sn[i] * h_ipj
-                H[i + 1, j] = -sn[i] * h_ij + cs[i] * h_ipj
-            # New Givens rotation eliminating H[j+1, j].
-            denom = (H[j, j] * H[j, j] + H[j + 1, j] * H[j + 1, j]).sqrt()
-            if float(denom.abs().item()) < 1e-30:
-                cs[j] = torch.tensor(1.0, dtype=dtype, device=device)
-                sn[j] = torch.tensor(0.0, dtype=dtype, device=device)
+            if dtype.is_complex:
+                for i in range(j):
+                    h_ij  = H[i, j].clone()
+                    h_ipj = H[i + 1, j].clone()
+                    H[i,     j] =  cs[i] * h_ij + sn[i] * h_ipj
+                    H[i + 1, j] = -sn[i].conj() * h_ij + cs[i] * h_ipj
+                # Unitary Givens rotation eliminating H[j+1, j].
+                c_j, s_j, r_j = _complex_givens(
+                    H[j, j], H[j + 1, j], dtype=dtype, device=device
+                )
+                cs[j] = c_j
+                sn[j] = s_j
+                H[j, j]     = r_j
+                H[j + 1, j] = torch.tensor(0.0, dtype=dtype, device=device)
+                g_j = g[j].clone()
+                g[j]     =  c_j * g_j
+                g[j + 1] = -s_j.conj() * g_j
             else:
-                cs[j] = H[j, j] / denom
-                sn[j] = H[j + 1, j] / denom
-            H[j, j]     = cs[j] * H[j, j] + sn[j] * H[j + 1, j]
-            H[j + 1, j] = torch.tensor(0.0, dtype=dtype, device=device)
-            # ``.clone()`` is essential here too: g[j] is a 0-d view;
-            # the next two writes would otherwise see the partially
-            # updated value through the alias.
-            g_j = g[j].clone()
-            g[j]     =  cs[j] * g_j
-            g[j + 1] = -sn[j] * g_j
+                for i in range(j):
+                    h_ij  = H[i, j].clone()
+                    h_ipj = H[i + 1, j].clone()
+                    H[i,     j] =  cs[i] * h_ij + sn[i] * h_ipj
+                    H[i + 1, j] = -sn[i] * h_ij + cs[i] * h_ipj
+                # New Givens rotation eliminating H[j+1, j].
+                denom = (H[j, j] * H[j, j] + H[j + 1, j] * H[j + 1, j]).sqrt()
+                if float(denom.abs().item()) < 1e-30:
+                    cs[j] = torch.tensor(1.0, dtype=dtype, device=device)
+                    sn[j] = torch.tensor(0.0, dtype=dtype, device=device)
+                else:
+                    cs[j] = H[j, j] / denom
+                    sn[j] = H[j + 1, j] / denom
+                H[j, j]     = cs[j] * H[j, j] + sn[j] * H[j + 1, j]
+                H[j + 1, j] = torch.tensor(0.0, dtype=dtype, device=device)
+                # ``.clone()`` is essential here too: g[j] is a 0-d view;
+                # the next two writes would otherwise see the partially
+                # updated value through the alias.
+                g_j = g[j].clone()
+                g[j]     =  cs[j] * g_j
+                g[j + 1] = -sn[j] * g_j
 
             total_iters += 1
             j_max = j + 1
@@ -601,6 +681,13 @@ def minres_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
     if b_owned.shape[0] != no:
         raise ValueError(
             f"b_owned size {b_owned.shape[0]} != num_owned {no}")
+    if D._local_tensor.values.is_complex() or b_owned.is_complex():
+        dt = b_owned.dtype if b_owned.is_complex() else D._local_tensor.values.dtype
+        raise TypeError(
+            f"Distributed MINRES (method='minres') supports real symmetric "
+            f"matrices only, got dtype {dt}; use method='gmres' or 'bicgstab' "
+            "(or method='cg' for complex Hermitian positive definite matrices)."
+        )
 
     eps_floor = 1e-30
     x = torch.zeros_like(b_owned)
@@ -723,23 +810,40 @@ def gmres_shard_op(D, b_owned: torch.Tensor, matvec: Callable, *,
                 V[j + 1] = w / H[j + 1, j]
             else:
                 V[j + 1] = w
-            for i in range(j):
-                h_ij = H[i, j].clone()
-                h_ipj = H[i + 1, j].clone()
-                H[i, j] = cs[i] * h_ij + sn[i] * h_ipj
-                H[i + 1, j] = -sn[i] * h_ij + cs[i] * h_ipj
-            denom = (H[j, j] * H[j, j] + H[j + 1, j] * H[j + 1, j]).sqrt()
-            if float(denom.abs().item()) < 1e-30:
-                cs[j] = torch.tensor(1.0, dtype=dtype, device=device)
-                sn[j] = torch.tensor(0.0, dtype=dtype, device=device)
+            if dtype.is_complex:
+                for i in range(j):
+                    h_ij = H[i, j].clone()
+                    h_ipj = H[i + 1, j].clone()
+                    H[i, j] = cs[i] * h_ij + sn[i] * h_ipj
+                    H[i + 1, j] = -sn[i].conj() * h_ij + cs[i] * h_ipj
+                c_j, s_j, r_j = _complex_givens(
+                    H[j, j], H[j + 1, j], dtype=dtype, device=device
+                )
+                cs[j] = c_j
+                sn[j] = s_j
+                H[j, j] = r_j
+                H[j + 1, j] = torch.tensor(0.0, dtype=dtype, device=device)
+                g_j = g[j].clone()
+                g[j] = c_j * g_j
+                g[j + 1] = -s_j.conj() * g_j
             else:
-                cs[j] = H[j, j] / denom
-                sn[j] = H[j + 1, j] / denom
-            H[j, j] = cs[j] * H[j, j] + sn[j] * H[j + 1, j]
-            H[j + 1, j] = torch.tensor(0.0, dtype=dtype, device=device)
-            g_j = g[j].clone()
-            g[j] = cs[j] * g_j
-            g[j + 1] = -sn[j] * g_j
+                for i in range(j):
+                    h_ij = H[i, j].clone()
+                    h_ipj = H[i + 1, j].clone()
+                    H[i, j] = cs[i] * h_ij + sn[i] * h_ipj
+                    H[i + 1, j] = -sn[i] * h_ij + cs[i] * h_ipj
+                denom = (H[j, j] * H[j, j] + H[j + 1, j] * H[j + 1, j]).sqrt()
+                if float(denom.abs().item()) < 1e-30:
+                    cs[j] = torch.tensor(1.0, dtype=dtype, device=device)
+                    sn[j] = torch.tensor(0.0, dtype=dtype, device=device)
+                else:
+                    cs[j] = H[j, j] / denom
+                    sn[j] = H[j + 1, j] / denom
+                H[j, j] = cs[j] * H[j, j] + sn[j] * H[j + 1, j]
+                H[j + 1, j] = torch.tensor(0.0, dtype=dtype, device=device)
+                g_j = g[j].clone()
+                g[j] = cs[j] * g_j
+                g[j + 1] = -sn[j] * g_j
             total_iters += 1
             j_max = j + 1
             if float(g[j + 1].abs().item()) < tol:
@@ -860,13 +964,17 @@ def newton_shard(
             # (PETSc's SNESLINESEARCHBISECTION). The scalars come from
             # ``_shard_dot`` (all-reduced), so every rank takes the same branches
             # and the same number of residual evaluations.
+            def _dir_deriv(F_vec, d_vec):
+                dd = D._shard_dot(d_vec, F_vec) if (F_vec.is_complex() or d_vec.is_complex()) else D._shard_dot(F_vec, d_vec)
+                return float((dd.real if dd.is_complex() else dd).item())
+
             def trial(lam, u=u, du=du):
                 u_t = u + lam * du
                 F_t = residual_fn(u_t, D)
-                return float(D._shard_dot(F_t, du).item()), (u_t, F_t)
+                return _dir_deriv(F_t, du), (u_t, F_t)
 
             alpha, state, reason, bisections = bisection_line_search(
-                trial, float(D._shard_dot(F, du).item()),
+                trial, _dir_deriv(F, du),
                 float(D._shard_norm(du).item()), **ls_opts)
             if verbose:
                 print(f"[shard-Newton] line search: lambda={alpha:.6g} "
@@ -931,7 +1039,9 @@ def newton_adjoint_shard(
     if restart is None:
         restart = min(lin_maxiter, int(D.shape[0]))
 
-    def JT(v, _d=d):
+    d_adj = d.conj() if d.is_complex() else d
+
+    def JT(v, _d=d_adj):
         return D._shard_rmatvec(v) + _d * v
 
     lam = gmres_shard_op(D, dLdu_owned, JT, atol=lin_atol, rtol=lin_rtol,

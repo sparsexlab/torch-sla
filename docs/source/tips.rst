@@ -125,7 +125,12 @@ The PyTorch backend's iterative solvers (CG, BiCGStab, and GMRES; GMRES uses
 MINRES uses its own backward-error criterion relative to
 :math:`\lVert A \rVert \lVert x \rVert`, and LSQR / LSMR use Paige--Saunders
 least-squares stopping criteria. The defaults on the PyTorch backend are
-``atol=1e-10`` and ``rtol=1e-10``. For distributed solves,
+``atol=1e-10`` and ``rtol=1e-10``. In :func:`~torch_sla.spsolve_batch_same_layout`
+(and :class:`~torch_sla.ParallelBatchSolver`), the default relative tolerance
+remains ``rtol=1e-6`` (with ``atol=1e-10``; ``cg`` and ``gmres`` use ``<=``),
+so passing a tight ``atol`` alone has no effect whenever
+``1e-6 * ||b||_2 > atol`` -- pass ``rtol=1e-10`` (to match single-solve
+``spsolve``) or ``rtol=0.0`` (to stop on ``atol`` alone). For distributed solves,
 :func:`torch_sla.solve` defaults to ``rtol=1e-6`` (with ``atol=1e-10``),
 whereas :meth:`D.solve() <torch_sla.DSparseTensor.solve>` defaults to
 ``rtol=0.0`` and stops on ``atol=1e-10`` alone unless ``rtol`` is given.

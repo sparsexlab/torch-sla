@@ -159,7 +159,7 @@ LU 分解，用于同一矩阵的高效重复求解。
      - **CUDA 直接**
    * - ``strumpack``
      - CPU/CUDA/ROCm
-     - STRUMPACK 多波前稀疏直接求解器 (LU；支持实数与复数；完整 autograd)，通过 ``torch-strumpack`` 在 CPU/CUDA/ROCm 上可移植运行
+     - STRUMPACK 多波前稀疏直接求解器 (LU；仅支持实数；完整 autograd)，通过 ``torch-strumpack`` 在 CPU/CUDA/ROCm 上可移植运行
      - **AMD ROCm 直接求解 / 可移植直接法**
    * - ``pytorch``
      - CPU/CUDA/ROCm

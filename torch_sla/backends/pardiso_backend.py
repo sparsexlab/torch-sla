@@ -547,6 +547,8 @@ class PardisoCholesky:
     def refactor(self, data):
         """Numerical factorisation of new values of the same pattern (the
         analysis is reused). On failure the factors are released."""
+        if np.iscomplexobj(data) and self.dtype.kind != "c":
+            raise TypeError("complex values need complex factors")
         a = np.ascontiguousarray(data, dtype=self.dtype)
         if a.shape != self._a.shape:
             raise ValueError(f"refactor() needs {self._a.shape[0]} values, got {a.shape}")

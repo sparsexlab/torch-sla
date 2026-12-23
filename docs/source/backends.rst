@@ -49,7 +49,7 @@ The current backend lineup and what each supports:
      - ✔
      - LU (multifrontal)
      - --
-     - ✔
+     - --
      - --
      - --
      - ✔
@@ -96,6 +96,32 @@ The current backend lineup and what each supports:
 
 .. note::
 
+   **Complex-matrix caveats:**
+
+   - ``backend="scipy", method="minres"`` requires SciPy ``>= 1.18`` for
+     complex inputs and raises ``TypeError`` on older SciPy releases; use
+     ``backend="pytorch", method="minres"`` or ``method="gmres"`` / ``"lu"``
+     instead.
+   - ``backend="pyamg"`` and ``preconditioner="amg"`` / ``"pyamg"`` support
+     complex matrices through ``method="smoothed_aggregation"``; PyAMG's
+     Ruge-Stuben coarsening is real-only and raises ``TypeError`` on complex
+     inputs. ``preconditioner="auto"`` automatically selects smoothed
+     aggregation when choosing AMG for a large ill-conditioned complex matrix.
+   - ``backend="amgx"`` (``amgx_solve``, ``amgx_preconditioner``,
+     ``amg(..., backend="amgx")``) only supports real ``float32`` / ``float64``
+     inputs and refuses complex inputs at entry with ``TypeError``; use
+     ``backend="cudss"`` or ``backend="pytorch"`` for complex CUDA matrices.
+     Applying a real :class:`~torch_sla.AMGPreconditioner` (from any
+     :func:`~torch_sla.amg` backend) or real ``PyAMGHierarchy`` to a complex
+     vector — directly or via ``preconditioner=M`` in a complex solve — also
+     raises ``TypeError`` before any backend is invoked.
+   - ``safetensors`` writers (``save_sparse``, ``save_dsparse``,
+     ``save_sparse_sharded``) only support real/integer tensors and refuse
+     complex inputs at entry with ``TypeError``; save real and imaginary parts
+     separately or use Matrix Market format (``save_mtx`` / ``load_mtx``).
+
+.. note::
+
    **All seven backends are verified correct.** Each is checked against a
    reference solution with the relative residual ‖Ax − b‖ / ‖b‖ at or near
    machine precision. The two direct GPU paths land well inside that
@@ -118,9 +144,10 @@ The STRUMPACK backend
 
 ``backend="strumpack"`` is a **portable multifrontal sparse direct
 solver**. Unlike cuDSS (which is NVIDIA CUDA only), STRUMPACK runs on
-**CPU, CUDA, and AMD ROCm** from the same API, supports both real and
-complex matrices, and offers a multifrontal LU factorization. It is fully differentiable: gradients flow through the
-adjoint (A\ :sup:`H`) solve, so it drops into autograd pipelines like the
+**CPU, CUDA, and AMD ROCm** from the same API, supports real matrices
+(``torch-strumpack`` instantiates real double precision only; complex inputs
+raise ``TypeError``), and offers a multifrontal LU factorization. It is fully differentiable: gradients flow through the
+adjoint (A\ :sup:`T`) solve, so it drops into autograd pipelines like the
 other backends.
 
 In practice STRUMPACK is the answer for a GPU **direct** solve on
@@ -815,15 +842,77 @@ the loop's verdict while ``SolveInfo.residual`` is the true residual
 CG with one right-hand side also keeps the residual norms of its iterations in
 ``info.residual_norms``.
 
-The gradients of the PyTorch backend (every method, with or without a
-preconditioner) and of PyAMG can be differentiated again
-(``create_graph=True``, Hessian-vector products): the backward pass solves the
-adjoint system with the same differentiable solve, so the second derivatives
-come from the adjoint method too and the iterations are not differentiated
-through. The SciPy backend solves its adjoint system outside the graph:
-differentiating its gradients raises ``RuntimeError``. The other backends
-(cuDSS, AmgX, STRUMPACK) do not support second derivatives yet: do not
-differentiate their gradients.
+Second derivatives (``create_graph=True``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every differentiable operation in ``torch_sla`` either computes exact second
+derivatives (Hessian-vector products, ``gradgradcheck``) or raises
+``RuntimeError`` through every differentiation route (``.backward()``,
+``torch.autograd.grad``, ``allow_unused=True``, and losses that reach the same
+inputs by another path). First derivatives with ``create_graph=True`` still
+succeed on every path.
+
+.. list-table:: Second-derivative support by backend and operation
+   :header-rows: 1
+   :widths: 34 22 44
+
+   * - Backend / operation
+     - Second derivatives
+     - Mechanism / notes
+   * - ``solve`` / ``spsolve``, ``backend="pytorch"``
+     - Supported
+     - Differentiates the adjoint solve via ``SparseLinearSolvePyTorch`` (all methods, with or without a preconditioner).
+   * - ``solve`` / ``spsolve``, ``backend="pyamg"``
+     - Supported
+     - Differentiates the adjoint solve via ``SparseLinearSolvePyAMG`` (Ruge-Stuben and smoothed aggregation).
+   * - ``solve`` / ``spsolve``, ``backend="pardiso"``
+     - Supported
+     - Routes through :class:`~torch_sla.SparseFactorization` (reuses the Cholesky factors for the adjoint solve).
+   * - :meth:`SparseTensor.factorize` + ``.solve()`` (``scipy``, ``cudss``, ``pardiso``)
+     - Supported
+     - Differentiates the adjoint solve through the kept factors (``_FactorizationSolve``).
+   * - ``solve`` / ``spsolve``, ``backend="scipy"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph; use ``A.factorize(backend="scipy").solve(b)`` or ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
+   * - ``solve`` / ``spsolve``, ``backend="cudss"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph; use ``A.factorize(backend="cudss").solve(b)`` or ``backend="pytorch"`` / ``"pyamg"``.
+   * - ``solve`` / ``spsolve``, ``backend="amgx"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph.
+   * - ``solve`` / ``spsolve``, ``backend="strumpack"``
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph.
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cg``, ``bicgstab``, ``gmres``, ``minres``, ``lsqr``, ``lsmr``, real & complex)
+     - Supported
+     - Differentiates the batched adjoint solve via ``BatchSparseLinearSolveSameLayout`` (exact to arbitrary order).
+   * - :func:`~torch_sla.spsolve_batch_same_layout` (``cudss_*``, ``strumpack``)
+     - Raises ``RuntimeError``
+     - Adjoint solve runs outside the autograd graph; use a supported PyTorch iterative method or :meth:`SparseTensor.solve_batch` with ``backend="pytorch"`` / ``"pyamg"`` / ``"pardiso"``.
+   * - ``SparseTensor @ SparseTensor`` (real & complex)
+     - Supported
+     - Recursive sparse-sparse backward (exact to arbitrary order, ``O(nnz)`` memory).
+   * - :func:`~torch_sla.galerkin_product`
+     - Raises ``RuntimeError``
+     - Sparse-sparse backward runs outside the autograd graph.
+   * - :func:`~torch_sla.vi_solve` (explicit differentiable ``jacobian_fn`` and built-in ``linear_solver``)
+     - Supported
+     - Differentiates the active-set implicit-function adjoint through the Jacobian and linear solve (under strict complementarity); a ``jacobian_fn`` that detaches ``u`` or ``params`` gives wrong higher derivatives for a nonlinear problem. Third and higher derivatives require a twice-differentiable ``linear_solver`` (``pytorch`` / ``pyamg`` / ``pardiso``).
+   * - :func:`~torch_sla.vi_solve` (``jacobian_fn=None`` or callable ``linear_solver``)
+     - Raises ``RuntimeError``
+     - Matrix-free Krylov / custom callable adjoint runs outside the autograd graph.
+   * - :func:`~torch_sla.nonlinear_solve`, ``SparseTensor.nonlinear_solve()``
+     - Raises ``RuntimeError``
+     - Implicit-function adjoint runs outside the autograd graph.
+   * - ``SparseTensor.det()``, ``logdet(method="hutchinson")``, ``eigsh()``, ``svd()``
+     - Raises ``RuntimeError``
+     - First-order adjoint only (``A^{-T}`` / eigenvectors / singular vectors are not differentiated; ``1x1`` ``eigsh()`` has a structurally constant eigenvector and stays exact to arbitrary order).
+   * - ``SparseTensor.eigs()`` (non-Hermitian, ``n <= 1024``)
+     - Supported
+     - Uses native ``torch.linalg.eig`` autograd (symmetric/Hermitian inputs dispatch to ``eigsh()`` above; non-Hermitian ``n > 1024`` with ``requires_grad=True`` raises ``NotImplementedError``).
+   * - ``SparseTensor @ dense``, ``dense @ SparseTensor``, element-wise ops and reductions
+     - Supported
+     - Native PyTorch autograd.
 
 ----
 

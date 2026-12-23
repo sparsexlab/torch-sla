@@ -880,10 +880,11 @@ def test_scipy_adjoint_that_does_not_converge_warns():
 @needs_pyamg
 def test_amg_object_as_callable_preconditioner():
     """``torch_sla.amg(A, backend="pyamg")`` passed as ``preconditioner=`` to
-    ``solve(..., method="cg")`` converges, reports the loop's iteration count
-    (matching ``preconditioner="amg"``), and gives first and second derivatives
-    (``create_graph=True``) matching a dense ``torch.linalg.solve`` reference."""
-    A_sp = _diffusion(m=8)
+    ``solve(..., method="cg")`` exercises a multi-level V-cycle, converges,
+    reports the loop's iteration count (matching ``preconditioner="amg"``),
+    and gives first and second derivatives (``create_graph=True``) matching a
+    dense ``torch.linalg.solve`` reference."""
+    A_sp = _diffusion(m=16)
     val, row, col, shape = _torch_coo(A_sp)
     n = shape[0]
     b = _rhs(n, seed=6)
@@ -892,13 +893,14 @@ def test_amg_object_as_callable_preconditioner():
     db = _rhs(n, seed=9)
 
     M = amg(SparseTensor(val, row, col, shape), backend="pyamg")
+    assert len(M.info()["levels"]) >= 2
 
-    # Forward solve: converges, loop iteration count matches named "amg"
+    # Forward solve: converges in multiple cycles, loop iteration count matches named "amg"
     x, info = solve(SparseTensor(val, row, col, shape), b, method="cg", preconditioner=M,
                     rtol=1e-12, atol=0.0, return_info=True)
     assert info.backend == "pytorch"
     assert info.converged and info.breakdown is None
-    assert info.iter_count > 0
+    assert info.iter_count > 1
     x_named, named_info = solve(SparseTensor(val, row, col, shape), b, backend="pytorch",
                                 method="cg", preconditioner="amg", rtol=1e-12, atol=0.0,
                                 return_info=True)
@@ -929,8 +931,8 @@ def test_amg_object_as_callable_preconditioner():
     x_s, sinfo, gv_s, gb_s, hv_s, hb_s = run_sparse()
     x_d, gv_d, gb_d, hv_d, hb_d = run_dense()
 
-    assert sinfo.converged and sinfo.iter_count > 0
-    assert sinfo.adjoint_converged and sinfo.adjoint_iter_count > 0
+    assert sinfo.converged and sinfo.iter_count > 1
+    assert sinfo.adjoint_converged and sinfo.adjoint_iter_count > 1
     assert sinfo.adjoint_breakdown is None
     assert _rel(x_s, x_d) < 1e-10
     assert _rel(gv_s, gv_d) < 1e-9

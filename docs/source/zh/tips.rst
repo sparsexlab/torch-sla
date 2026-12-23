@@ -118,7 +118,12 @@ PyTorch 后端的迭代求解器（CG、BiCGStab 与 GMRES;其中 GMRES 使用 `
 
 MINRES 按自身相对 :math:`\lVert A \rVert \lVert x \rVert` 的后向误差准则停止,
 LSQR / LSMR 则使用 Paige--Saunders 最小二乘停止准则。PyTorch 后端的默认值是
-``atol=1e-10`` 与 ``rtol=1e-10``。分布式求解中, :func:`torch_sla.solve` 默认
+``atol=1e-10`` 与 ``rtol=1e-10``。在 :func:`~torch_sla.spsolve_batch_same_layout`
+（以及 :class:`~torch_sla.ParallelBatchSolver`）中,默认相对容差仍为 ``rtol=1e-6``\
+（``atol=1e-10``;其中 ``cg`` 与 ``gmres`` 使用 ``<=``）,因此只要
+``1e-6 * ||b||_2 > atol``,单独传入更紧的 ``atol`` 不会生效 —— 传入
+``rtol=1e-10``\ （与单系统 ``spsolve`` 一致）或 ``rtol=0.0``\ （仅按 ``atol``
+停止）即可收紧。分布式求解中, :func:`torch_sla.solve` 默认
 ``rtol=1e-6``\ （``atol=1e-10``）,而 :meth:`D.solve() <torch_sla.DSparseTensor.solve>`
 默认 ``rtol=0.0``\ （未传入 ``rtol`` 时仅按 ``atol=1e-10`` 停止）。SciPy 的
 Krylov 方法（``cg``、``bicgstab``、``gmres``、``lgmres``、``qmr``）使用 SciPy

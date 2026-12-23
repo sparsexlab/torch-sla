@@ -1447,7 +1447,8 @@ class DSparseTensor:
 
             def gather_fn(z, x_solved):
                 # local-nnz grad contribution -- map to global coords.
-                return z[g_row] * x_solved[g_col]
+                # .conj() makes complex HPD Wirtinger gradients right (no-op on real).
+                return z[g_row] * x_solved[g_col].conj()
 
             return HutchLogDetAdjoint.apply(
                 local_st.values, matvec_fn, solve_fn, gather_fn,
@@ -2008,13 +2009,18 @@ class DSparseTensor:
     # ------------------------------------------------------------------ #
     def _shard_dot(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """Global inner product over Shard(0) vectors: local ``torch.dot``
-        then ``dist.all_reduce(SUM)`` across the mesh."""
-        d = torch.dot(u, v)
+        (Hermitian ``<u, v> = sum(conj(u) * v)`` for complex) then
+        ``dist.all_reduce(SUM)`` across the mesh."""
+        if u.is_complex() or v.is_complex():
+            d = (u.conj() * v).sum()
+        else:
+            d = torch.dot(u, v)
         dist.all_reduce(d, op=dist.ReduceOp.SUM)
         return d
 
     def _shard_norm(self, u: torch.Tensor) -> torch.Tensor:
-        return self._shard_dot(u, u).sqrt()
+        d = self._shard_dot(u, u)
+        return d.real.sqrt() if d.is_complex() else d.sqrt()
 
     def _num_owned(self) -> int:
         """Owned-row count for the Shard(0) layout."""

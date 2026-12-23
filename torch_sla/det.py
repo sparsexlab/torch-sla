@@ -151,7 +151,7 @@ def _det_via_components(self, **opts) -> torch.Tensor:
         sub_opts["detect_components"] = False
         d = _det_dispatch(sub, **sub_opts)
         log_abs = log_abs + d.abs().log()
-        sign = sign * d.sign()
+        sign = sign * (d.sgn() if d.is_complex() else d.sign())
     return sign * log_abs.exp()
 
 
@@ -189,7 +189,9 @@ def _logdet_hutchinson(matvec: Callable, n: int, *,
         generator = torch.Generator(device="cpu")
         generator.manual_seed(0)
 
-    estimates = torch.zeros(num_probes, dtype=dtype, device=device)
+    is_complex = dtype.is_complex
+    real_dtype = torch.empty(0, dtype=dtype).real.dtype
+    estimates = torch.zeros(num_probes, dtype=real_dtype, device=device)
     for p in range(num_probes):
         if distribution == "rademacher":
             z_cpu = torch.randint(0, 2, (n,), dtype=torch.long,
@@ -199,15 +201,15 @@ def _logdet_hutchinson(matvec: Callable, n: int, *,
             z = torch.randn(n, dtype=dtype, generator=generator).to(device)
         else:
             raise ValueError(f"unknown distribution {distribution!r}")
-        z_norm_sq = (z * z).sum()
+        z_norm_sq = (z.conj() * z).real.sum() if is_complex else (z * z).sum()
         # Lanczos
         v_prev = torch.zeros_like(z)
         v_curr = z / z_norm_sq.sqrt()
-        alphas = torch.zeros(lanczos_iter, dtype=dtype, device=device)
-        betas = torch.zeros(lanczos_iter - 1, dtype=dtype, device=device)
+        alphas = torch.zeros(lanczos_iter, dtype=real_dtype, device=device)
+        betas = torch.zeros(lanczos_iter - 1, dtype=real_dtype, device=device)
         for j in range(lanczos_iter):
             w = matvec(v_curr)
-            alpha = (v_curr * w).sum()
+            alpha = (v_curr.conj() * w).real.sum() if is_complex else (v_curr * w).sum()
             alphas[j] = alpha
             w = w - alpha * v_curr
             if j > 0:
@@ -228,7 +230,7 @@ def _logdet_hutchinson(matvec: Callable, n: int, *,
             T = T + torch.diag(betas, 1) + torch.diag(betas, -1)
         eigvals, eigvecs = torch.linalg.eigh(T)
         # Numerical guard: skip near-zero eigenvalues
-        eigvals = eigvals.clamp(min=torch.finfo(dtype).eps)
+        eigvals = eigvals.clamp(min=torch.finfo(real_dtype).eps)
         weights = eigvecs[0] ** 2
         estimates[p] = z_norm_sq * (weights * eigvals.log()).sum()
     return estimates.mean()
@@ -313,18 +315,26 @@ class HutchLogDetAdjoint(torch.autograd.Function):
         # forward estimate's noise).
         gen = _make_gen((ctx.seed if ctx.seed is not None else 0) + 991)
 
-        grad_val = torch.zeros_like(val)
-        for _ in range(ctx.num_probes):
-            if ctx.distribution == "rademacher":
-                z_cpu = torch.randint(0, 2, (N,), dtype=torch.long,
-                                       generator=gen) * 2 - 1
-                z = z_cpu.to(device=device, dtype=dtype)
-            else:
-                z = torch.randn(N, dtype=dtype, generator=gen).to(device)
-            x = ctx.solve_fn(z)            # A^{-T} z
-            grad_val = grad_val + ctx.gather_fn(z, x)
+        with torch.no_grad():
+            grad_val = torch.zeros_like(val)
+            for _ in range(ctx.num_probes):
+                if ctx.distribution == "rademacher":
+                    z_cpu = torch.randint(0, 2, (N,), dtype=torch.long,
+                                           generator=gen) * 2 - 1
+                    z = z_cpu.to(device=device, dtype=dtype)
+                else:
+                    z = torch.randn(N, dtype=dtype, generator=gen).to(device)
+                x = ctx.solve_fn(z)            # A^{-T} z
+                grad_val = grad_val + ctx.gather_fn(z, x)
 
-        grad_val = grad_val * (grad_output / ctx.num_probes)
+            grad_val = grad_val * (grad_output / ctx.num_probes)
+
+        if torch.is_grad_enabled():
+            from .linear_solve import _first_derivative_only
+            grad_val = _first_derivative_only(
+                "logdet(method='hutchinson')", grad_val, val, grad_output,
+                reason="its backward pass solves the probe systems outside the autograd "
+                       "graph, so a second derivative (create_graph=True) would be wrong.")
         return (grad_val,) + (None,) * 10
 
 
@@ -443,7 +453,14 @@ def _det_cholesky(self, opts: dict) -> torch.Tensor:
 # ====================================================================== #
 def logdet(self, **explicit) -> torch.Tensor:
     """Return ``log|det(A)|`` (sign is positive for SPD A, raw value
-    otherwise). Defaults to Hutchinson when matrix is SPD + large."""
+    otherwise). Defaults to Hutchinson when matrix is SPD + large.
+
+    Notes
+    -----
+    - ``method='hutchinson'`` is differentiable via :class:`HutchLogDetAdjoint`.
+    - Direct methods ``method='lu'`` and ``method='cholesky'`` return a
+      detached real scalar tensor (no autograd gradient).
+    """
     opts = _resolve(**explicit)
     M, N = self.sparse_shape
     if M != N:
@@ -477,7 +494,9 @@ def logdet(self, **explicit) -> torch.Tensor:
             return A_det.solve(z)
 
         def gather_fn(z, x_solved):
-            return z[row_i64] * x_solved[col_i64]
+            # Conjugate x_solved so E[z_i * conj((A^{-1} z)_j)] = conj((A^{-T})_{ij})
+            # matches PyTorch's Wirtinger convention for complex HPD A (no-op on real).
+            return z[row_i64] * x_solved[col_i64].conj()
 
         return HutchLogDetAdjoint.apply(
             self.values, matvec_fn, solve_fn, gather_fn,
@@ -496,7 +515,8 @@ def logdet(self, **explicit) -> torch.Tensor:
             col = self.col_indices.cpu() if self.is_cuda else self.col_indices
             A = torch_coo_to_scipy_csr(val, row, col, tuple(self.sparse_shape)).tocsc()
             log_det = float(cholmod_cholesky(A).logdet())
-            return torch.tensor(log_det, dtype=self.values.dtype, device=self.device)
+            real_dtype = self.values.real.dtype if self.values.is_complex() else self.values.dtype
+            return torch.tensor(log_det, dtype=real_dtype, device=self.device)
         # fall through to LU
     # method == "lu" (or fallthrough)
     d = _det_lu(self, opts)

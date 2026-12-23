@@ -97,9 +97,10 @@ def compute_rcm_ordering(row: Tensor, col: Tensor, n: int) -> Tensor:
     """
     device = row.device
     
+    from .._materialize import to_numpy
     # Build adjacency list on CPU for graph traversal
-    row_cpu = row.cpu().numpy()
-    col_cpu = col.cpu().numpy()
+    row_cpu = to_numpy(row)
+    col_cpu = to_numpy(col)
     
     # Build adjacency list
     from collections import defaultdict, deque
@@ -545,9 +546,14 @@ def ic0_preconditioner(A: CachedSparseMatrix, num_sweeps: int = 2) -> Callable[[
                                         device=device, dtype=dtype)
         L_csr = L_coo.to_sparse_csr()
         
-        # Upper triangular (transpose)
+        # Upper triangular (conjugate transpose L^H for Hermitian A; no-op on real)
         U_indices = torch.stack([L_col, L_row], dim=0)
-        U_coo = torch.sparse_coo_tensor(U_indices, L_val, (n, n),
+        if L_val.is_complex():
+            from .._materialize import materialize_tensor
+            U_val = materialize_tensor(L_val.conj())
+        else:
+            U_val = L_val
+        U_coo = torch.sparse_coo_tensor(U_indices, U_val, (n, n),
                                         device=device, dtype=dtype)
         U_csr = U_coo.to_sparse_csr()
         has_offdiag = True
@@ -607,10 +613,11 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
     device = A.device
     dtype = A.dtype
 
+    from .._materialize import to_numpy
     # Assemble A on CPU as a CSR matrix (summing duplicate COO entries).
-    row_np = A.row.cpu().numpy()
-    col_np = A.col.cpu().numpy()
-    val_np = A.val.detach().cpu().numpy()
+    row_np = to_numpy(A.row)
+    col_np = to_numpy(A.col)
+    val_np = to_numpy(A.val)
     A_csr = csr_matrix((val_np, (row_np, col_np)), shape=(n, n))
     A_csr.sum_duplicates()
     A_csr.sort_indices()
@@ -732,6 +739,11 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
         U_vals_t = [_to_tensor(vs) if vs else None for vs in U_val_by_row]
 
         def apply(r: Tensor) -> Tensor:
+            if r.is_complex() and not complex_problem:
+                raise TypeError(
+                    f"ilu0_preconditioner (dtype={dtype}) cannot be applied to a "
+                    f"complex input (dtype={r.dtype}): the imaginary part would be dropped."
+                )
             # Forward solve L y = r  (unit lower diagonal).
             y = r.clone()
             for i in range(n):
@@ -756,7 +768,12 @@ def ilu0_preconditioner(A: CachedSparseMatrix) -> Callable[[Tensor], Tensor]:
     complex_problem = dtype.is_complex
 
     def apply(r: Tensor) -> Tensor:
-        r_np = r.detach().cpu().numpy()
+        if r.is_complex() and not complex_problem:
+            raise TypeError(
+                f"ilu0_preconditioner (dtype={dtype}) cannot be applied to a "
+                f"complex input (dtype={r.dtype}): the imaginary part would be dropped."
+            )
+        r_np = to_numpy(r)
         z = lu.solve(r_np)
         if complex_problem:
             return torch.tensor(z, dtype=dtype, device=device)
@@ -972,7 +989,8 @@ def estimate_condition_number(A: CachedSparseMatrix, num_iters: int = 20) -> flo
         w = D_inv * v  # M^{-1} v approximates A^{-1} v
         w = w / torch.norm(w)
         Aw = A.matvec(w)
-        lambda_est = torch.vdot(w, Aw).item()
+        est = torch.vdot(w, Aw)
+        lambda_est = est.real.item() if est.is_complex() else est.item()
         if lambda_est > 0:
             lambda_min = min(lambda_min, lambda_est)
         v = w
@@ -1026,11 +1044,14 @@ def select_preconditioner(A: CachedSparseMatrix, method: str = 'cg') -> str:
         return 'amg'
 
 
-def _amg_object(A: CachedSparseMatrix, config=None) -> Callable[[Tensor], Tensor]:
+def _amg_object(A: CachedSparseMatrix, config=None, *,
+                default_method: Optional[str] = None) -> Callable[[Tensor], Tensor]:
     """The :class:`~torch_sla.AMGPreconditioner` (PyAMG backend) of ``A``, with
     the AMG options of a :class:`~torch_sla.PreconditionerConfig` if given."""
     from ..multigrid import AMGPreconditioner
     options = config.amg_options() if config is not None else {}
+    if default_method is not None and config is None:
+        options["method"] = default_method
     return AMGPreconditioner((A.val, A.row, A.col, A.shape), backend="pyamg", **options)
 
 
@@ -1084,7 +1105,8 @@ def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
         config, name = name, name.kind
 
     # Automatic selection
-    if name == 'auto':
+    auto_selected = (name == 'auto')
+    if auto_selected:
         name = select_preconditioner(A, method=method)
     
     if name == 'jacobi':
@@ -1110,7 +1132,8 @@ def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
         except ImportError:
             available = False
         if available:
-            precond = _amg_object(A, config)
+            default_method = "smoothed_aggregation" if (auto_selected and A.dtype.is_complex) else None
+            precond = _amg_object(A, config, default_method=default_method)
         else:
             if config is not None and config.amg_options() != type(config)(kind="amg").amg_options():
                 warnings.warn("PyAMG is not installed: the two-level AMG fallback ignores the "
@@ -1138,6 +1161,11 @@ def get_preconditioner(A: CachedSparseMatrix, name='jacobi',
 def _wrap_mixed_precision(precond: Callable[[Tensor], Tensor]) -> Callable[[Tensor], Tensor]:
     """Wrap preconditioner to compute in float32."""
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex():
+            raise TypeError(
+                f"mixed-precision preconditioner only supports real inputs, "
+                f"got dtype={r.dtype}: the imaginary part would be dropped."
+            )
         r_f32 = r.float()
         z_f32 = precond(r_f32)
         return z_f32.to(r.dtype)
@@ -1150,6 +1178,11 @@ def polynomial_preconditioner_f32(A: CachedSparseMatrix, degree: int = 5) -> Cal
     
     Same as polynomial_preconditioner but computed in float32 for speed.
     """
+    if A.dtype.is_complex:
+        raise TypeError(
+            f"polynomial_preconditioner_f32 only supports real matrices, "
+            f"got dtype={A.dtype}: the imaginary part would be dropped."
+        )
     n = A.n
     device = A.device
     
@@ -1165,6 +1198,11 @@ def polynomial_preconditioner_f32(A: CachedSparseMatrix, degree: int = 5) -> Cal
     D_inv_f32 = 1.0 / torch.where(torch.abs(diag_f32) < eps, torch.ones_like(diag_f32), diag_f32)
     
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex():
+            raise TypeError(
+                f"polynomial_preconditioner_f32 only supports real inputs, "
+                f"got dtype={r.dtype}: the imaginary part would be dropped."
+            )
         r_f32 = r.float()
         z = D_inv_f32 * r_f32
         
@@ -1186,6 +1224,11 @@ def amg_preconditioner_f32(A: CachedSparseMatrix, num_smooth: int = 1, omega: fl
     """
     AMG preconditioner computed in float32 for speed.
     """
+    if A.dtype.is_complex:
+        raise TypeError(
+            f"amg_preconditioner_f32 only supports real matrices, "
+            f"got dtype={A.dtype}: the imaginary part would be dropped."
+        )
     n = A.n
     device = A.device
     
@@ -1211,6 +1254,11 @@ def amg_preconditioner_f32(A: CachedSparseMatrix, num_smooth: int = 1, omega: fl
                                           torch.ones_like(D_coarse_f32), D_coarse_f32)
     
     def apply(r: Tensor) -> Tensor:
+        if r.is_complex():
+            raise TypeError(
+                f"amg_preconditioner_f32 only supports real inputs, "
+                f"got dtype={r.dtype}: the imaginary part would be dropped."
+            )
         r_f32 = r.float()
         
         # Pre-smooth
@@ -1353,6 +1401,11 @@ class MixedPrecisionMatrix:
     performs matvec in float32, returns float64.
     """
     def __init__(self, val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]):
+        if val.is_complex():
+            raise TypeError(
+                f"MixedPrecisionMatrix only supports real matrices, "
+                f"got dtype={val.dtype}: the imaginary part would be dropped."
+            )
         self.shape = shape
         self.device = val.device
         self.n = shape[0]
@@ -1370,6 +1423,11 @@ class MixedPrecisionMatrix:
     
     def matvec(self, x_f64: Tensor) -> Tensor:
         """Matrix-vector product: float32 matvec, float64 output."""
+        if x_f64.is_complex():
+            raise TypeError(
+                f"MixedPrecisionMatrix.matvec only supports real inputs, "
+                f"got dtype={x_f64.dtype}: the imaginary part would be dropped."
+            )
         x_f32 = x_f64.to(torch.float32)
         y_f32 = torch.mv(self._csr, x_f32)
         return y_f32.to(torch.float64)
@@ -1399,6 +1457,11 @@ def pcg_solve_mixed_precision(
     - High precision solution (float64 accumulation)
     - Same memory as float32 for matrix storage
     """
+    if A.dtype.is_complex or b.is_complex() or (x0 is not None and x0.is_complex()):
+        raise TypeError(
+            "pcg_solve_mixed_precision only supports real inputs: "
+            "the imaginary part would be dropped."
+        )
     device = A.device
     n = A.n
     
@@ -1611,7 +1674,13 @@ def pcg_solve_optimized(
     for i in range(maxiter):
         # Evaluate the preconditioner only when taking iteration i (never after
         # convergence or maxiter is reached): k calls for k iterations.
-        z.copy_(preconditioner(r))
+        z_out = preconditioner(r)
+        if z_out.is_complex() and not complex_:
+            raise TypeError(
+                f"preconditioner returned a complex tensor (dtype={z_out.dtype}) "
+                f"for a real residual (dtype={dtype}): the imaginary part would be dropped."
+            )
+        z.copy_(z_out)
         rz_new = torch.vdot(r, z)
         if i == 0:
             p = z.clone()
@@ -2779,6 +2848,25 @@ def pytorch_solve(
 
     if method == 'cg':
         if b.dim() == 2:
+            if val.is_complex() or b.is_complex():
+                # Complex 2-D RHS: column-loop 1-D PCG so every 1-D
+                # preconditioner spelling (ic0, ssor, ilu, asm, amg, ...) works
+                # and Hermitian inner products are exact; real stays on
+                # batched_pcg_solve unchanged.
+                reports = [{} for _ in range(b.shape[1])]
+                cols = [
+                    pcg_solve_fused(
+                        val, row, col, shape, b[:, k],
+                        x0=None if x0 is None else x0[:, k],
+                        atol=atol, rtol=rtol, maxiter=maxiter,
+                        preconditioner=preconditioner,
+                        report=reports[k], warn=warn,
+                    ).x
+                    for k in range(b.shape[1])
+                ]
+                if report is not None:
+                    report.update(_merge_column_reports(reports))
+                return torch.stack(cols, dim=1)
             # Multiple RHS: use batched PCG solver with SpMM
             A_mat = CachedSparseMatrix(val, row, col, shape)
             M = get_preconditioner(A_mat, preconditioner)
@@ -2794,6 +2882,11 @@ def pytorch_solve(
             M = get_preconditioner(A, preconditioner)
             # Wrap preconditioner for float64
             def M_f64(r):
+                if r.is_complex():
+                    raise TypeError(
+                        f"mixed-precision preconditioner only supports real inputs, "
+                        f"got dtype={r.dtype}: the imaginary part would be dropped."
+                    )
                 return M(r.to(torch.float32)).to(torch.float64)
             result = pcg_solve_mixed_precision(A, b, x0=x0, atol=atol, rtol=rtol,
                                                maxiter=maxiter, preconditioner=M_f64)
@@ -2939,7 +3032,7 @@ def batched_pcg_solve(
     # Preconditioned residual
     Z = preconditioner(R)
     P = Z.clone()
-    RZ_old = (R * Z).sum(dim=0)  # (batch_size,) dot products
+    RZ_old = (R.conj() * Z).sum(dim=0) if dtype.is_complex else (R * Z).sum(dim=0)  # (batch_size,) dot products
     
     # Convergence tracking
     B_norms = torch.norm(B, dim=0)  # (batch_size,)
@@ -2959,10 +3052,10 @@ def batched_pcg_solve(
         AP = sparse_matvec(P)
         
         # Compute alpha for each column: alpha_j = RZ_old_j / (P_j' @ AP_j)
-        PAP = (P * AP).sum(dim=0)  # (batch_size,)
+        PAP = (P.conj() * AP).sum(dim=0) if dtype.is_complex else (P * AP).sum(dim=0)  # (batch_size,)
         
         # Avoid division by zero
-        PAP = torch.where(PAP > 0, PAP, torch.ones_like(PAP))
+        PAP = torch.where(PAP.real > 0 if dtype.is_complex else PAP > 0, PAP, torch.ones_like(PAP))
         alpha = RZ_old / PAP  # (batch_size,)
         
         # Update X and R (vectorized)
@@ -2971,7 +3064,7 @@ def batched_pcg_solve(
         
         # Check convergence periodically
         if (i + 1) % check_interval == 0:
-            residual_sq = (R * R).sum(dim=0)  # (batch_size,)
+            residual_sq = (R.conj() * R).sum(dim=0).real if dtype.is_complex else (R * R).sum(dim=0)  # (batch_size,)
             newly_converged = (residual_sq < tols_sq) & active_mask
             
             if newly_converged.any():
@@ -2984,7 +3077,7 @@ def batched_pcg_solve(
         
         # Preconditioned residual
         Z = preconditioner(R)
-        RZ_new = (R * Z).sum(dim=0)  # (batch_size,)
+        RZ_new = (R.conj() * Z).sum(dim=0) if dtype.is_complex else (R * Z).sum(dim=0)  # (batch_size,)
         
         # Compute beta
         beta = RZ_new / (RZ_old + 1e-30)  # (batch_size,)
@@ -3122,21 +3215,21 @@ def batched_cg_same_pattern(
     R = b_batch.clone()                 # b - A·0
     Z = D_inv * R
     P = Z.clone()
-    rz_old = (R * Z).sum(dim=1)         # [B]
+    rz_old = (R.conj() * Z).sum(dim=1)  # [B]; .conj() is a no-op on real
     bnorm = torch.linalg.vector_norm(b_batch, dim=1).clamp_min(1e-30)
     tol = torch.clamp(rtol * bnorm, min=atol)   # per-batch stopping threshold
 
     tiny = torch.tensor(1e-30, dtype=dtype, device=device)
     for _ in range(maxiter):
         AP = matvec(P)
-        pAp = (P * AP).sum(dim=1)
+        pAp = (P.conj() * AP).sum(dim=1)
         alpha = rz_old / torch.where(pAp.abs() > 0, pAp, tiny)
         X = X + alpha.unsqueeze(1) * P
         R = R - alpha.unsqueeze(1) * AP
         if bool((torch.linalg.vector_norm(R, dim=1) <= tol).all()):
             break
         Z = D_inv * R
-        rz_new = (R * Z).sum(dim=1)
+        rz_new = (R.conj() * Z).sum(dim=1)
         beta = rz_new / torch.where(rz_old.abs() > 0, rz_old, tiny)
         P = Z + beta.unsqueeze(1) * P
         rz_old = rz_new
