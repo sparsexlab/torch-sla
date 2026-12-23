@@ -152,26 +152,36 @@ def compute_rcm_ordering(row: Tensor, col: Tensor, n: int) -> Tensor:
 
 
 _CSR_CHECK_CHUNK = 1 << 20  # 1M entries (~4-8 MiB scratch per chunk)
+_CSR_PREFIX_CHUNK = 1024    # tiny fast-fail prefix for unsorted / transposed inputs
 
 
 def _is_sorted_unique_coo(row: Tensor, col: Tensor, m: int, n: int) -> bool:
     """Exact, chunked check that ``(row, col)`` is in bounds and strictly sorted
     row-major (no duplicate ``(row, col)`` pairs).
 
-    Uses ``O(_CSR_CHECK_CHUNK)`` temporary memory regardless of ``nnz``.
+    Uses a small prefix prefilter so unsorted or transposed patterns reject in
+    ``O(_CSR_PREFIX_CHUNK)`` without touching a full chunk, and ``O(_CSR_CHECK_CHUNK)``
+    temporary memory regardless of ``nnz`` on sorted inputs.
     """
     nnz = row.numel()
     if nnz == 0:
         return True
     if m <= 0 or n <= 0:
         return False
+    if nnz > _CSR_PREFIX_CHUNK:
+        rp = row[:_CSR_PREFIX_CHUNK]
+        cp = col[:_CSR_PREFIX_CHUNK]
+        if not bool(((rp[1:] > rp[:-1]) | ((rp[1:] == rp[:-1]) & (cp[1:] > cp[:-1]))).all()):
+            return False
     for s in range(0, nnz, _CSR_CHECK_CHUNK):
         # Overlap adjacent chunks by 1 entry so boundary pairs
         # (s + _CSR_CHECK_CHUNK - 1, s + _CSR_CHECK_CHUNK) are verified too.
         e = min(s + _CSR_CHECK_CHUNK + 1, nnz)
         r = row[s:e]
         c = col[s:e]
-        ok = (r >= 0).all() & (r < m).all() & (c >= 0).all() & (c < n).all()
+        # Because ``r`` is checked non-decreasing below, ``0 <= r[0]`` and
+        # ``r[-1] < m`` imply ``0 <= r[k] < m`` for every ``k`` in the chunk.
+        ok = (r[0] >= 0) & (r[-1] < m) & (c.amin() >= 0) & (c.amax() < n)
         if e - s > 1:
             r0, r1 = r[:-1], r[1:]
             c0, c1 = c[:-1], c[1:]
@@ -190,11 +200,11 @@ def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -
     ``torch.stack`` or ``coo.coalesce()``. Shares contiguous ``col`` (int64) and
     ``val`` storage with the caller.
 
-    Fallback path (unsorted, duplicate, out-of-bounds, or non-standard inputs):
-    delegates to ``torch.sparse_coo_tensor(...).to_sparse_csr()`` so duplicate
-    summation and error behaviour match PyTorch exactly, then clones
-    ``col_indices`` if it views the ``[2, nnz]`` coalesced COO index buffer so
-    the dead row-index row can be released immediately.
+    Fallback path (unsorted, duplicate, out-of-bounds, grad-tracked, or
+    non-standard inputs): delegates directly to
+    ``torch.sparse_coo_tensor(...).to_sparse_csr()`` so duplicate summation,
+    autograd graph nodes, and error behaviour match PyTorch exactly with no
+    extra copy.
     """
     grad_tracked = torch.is_grad_enabled() and val.requires_grad
     if len(shape) == 2:
@@ -260,19 +270,7 @@ def _coo_to_csr(val: Tensor, row: Tensor, col: Tensor, shape: Tuple[int, int]) -
 
     indices = torch.stack([row, col], dim=0)
     coo = torch.sparse_coo_tensor(indices, val, shape, device=val.device, dtype=val.dtype)
-    csr = coo.to_sparse_csr()
-    del indices, coo
-    if not grad_tracked:
-        col_ind = csr.col_indices()
-        if col_ind.untyped_storage().nbytes() > col_ind.numel() * col_ind.element_size():
-            crow = csr.crow_indices()
-            col_copy = col_ind.clone()
-            val_csr = csr.values()
-            del csr, col_ind
-            csr = torch.sparse_csr_tensor(
-                crow, col_copy, val_csr, size=shape, check_invariants=False
-            )
-    return csr
+    return coo.to_sparse_csr()
 
 
 class CachedSparseMatrix:

@@ -138,7 +138,7 @@ class TestCachedSparseMatrixFastPath:
         ref_d = _ref_csr(val, row_d, col_d, shape)
         _assert_csr_bitwise_equal(got_d, ref_d, torch.ones(8, dtype=torch.float64))
 
-    def test_unsorted_and_duplicates_fallback_releases_2xnnz_storage(self):
+    def test_unsorted_and_duplicates_fallback_matches_reference(self):
         # Duplicate entries + unsorted order
         row = torch.tensor([2, 0, 1, 0, 2, 1], dtype=torch.int64)
         col = torch.tensor([2, 0, 1, 0, 1, 2], dtype=torch.int64)
@@ -149,9 +149,48 @@ class TestCachedSparseMatrixFastPath:
         ref = _ref_csr(val, row, col, shape)
         x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
         _assert_csr_bitwise_equal(got, ref, x)
-        # Fallback releases the [2, nnz] coalesced COO index storage
-        col_ind = got.col_indices()
-        assert col_ind.untyped_storage().nbytes() == col_ind.numel() * col_ind.element_size()
+
+    def test_prefix_fast_fail_and_middle_row_bounds(self, monkeypatch):
+        # Prefix fast-fail catches inversions in the first _CSR_PREFIX_CHUNK
+        # entries without needing to read later chunks, while inversions right
+        # at the prefix boundary or later are still caught by the main loop.
+        monkeypatch.setattr(pb, "_CSR_PREFIX_CHUNK", 4)
+        _, row, col, shape = _spd_tridiag(8, torch.float64)
+        assert _is_sorted_unique_coo(row, col, *shape)
+        # Transposed pattern has an inversion inside the first 4 entries and must
+        # reject in the prefix prefilter without entering the main chunk loop.
+        orig_amin = torch.Tensor.amin
+
+        def fail_amin(self, *args, **kwargs):
+            raise AssertionError("prefix prefilter should reject before main chunk loop")
+
+        monkeypatch.setattr(torch.Tensor, "amin", fail_amin)
+        assert not _is_sorted_unique_coo(col, row, *shape)
+        monkeypatch.setattr(torch.Tensor, "amin", orig_amin)
+        # Inversion right across prefix boundary (index 3 and 4)
+        r_b, c_b = row.clone(), col.clone()
+        r_b[3], r_b[4] = r_b[4].item(), r_b[3].item()
+        c_b[3], c_b[4] = c_b[4].item(), c_b[3].item()
+        assert not _is_sorted_unique_coo(r_b, c_b, *shape)
+        # Out-of-bounds row in the middle (r[0] >= 0 and r[-1] < m still hold,
+        # but monotonicity rejects it)
+        assert not _is_sorted_unique_coo(
+            torch.tensor([0, -1, 1], dtype=torch.int64),
+            torch.tensor([0, 0, 0], dtype=torch.int64),
+            3, 3,
+        )
+        assert not _is_sorted_unique_coo(
+            torch.tensor([0, 5, 1], dtype=torch.int64),
+            torch.tensor([0, 0, 0], dtype=torch.int64),
+            3, 3,
+        )
+        # Verify deterministic algorithms allow amin/amax bounds check
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        try:
+            torch.use_deterministic_algorithms(True)
+            assert _is_sorted_unique_coo(row, col, *shape)
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
 
     @pytest.mark.parametrize(
         "r,c",
@@ -330,12 +369,10 @@ class TestCachedSparseMatrixFastPath:
         _assert_csr_bitwise_equal(got, ref, x)
         if index_dtype == torch.int64:
             assert got.col_indices().data_ptr() == col.data_ptr()
-        # Unsorted fallback on CUDA releases [2, nnz]
+        # Unsorted fallback on CUDA matches reference bit-for-bit
         perm = torch.randperm(val.numel(), device="cuda")
         got_u = _coo_to_csr(val[perm], row[perm], col[perm], shape)
         _assert_csr_bitwise_equal(got_u, ref, x)
-        col_ind = got_u.col_indices()
-        assert col_ind.untyped_storage().nbytes() == col_ind.numel() * col_ind.element_size()
 
 
 class TestPCGNoWastedPreconditionerCall:

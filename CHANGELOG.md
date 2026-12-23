@@ -12,9 +12,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   bounds/sortedness verification and `torch.searchsorted` when the input COO
   pattern is already sorted row-major with unique entries, avoiding the
   per-solve `torch.stack` + `sparse_coo_tensor` + `coalesce` copy (~64 B/nnz
-  peak, ~24 B/nnz retained) while keeping outputs bitwise identical; on the
-  unsorted/duplicate fallback path it clones `col_indices` so the `[2, nnz]`
-  coalesced COO index buffer is released immediately. Because the direct CSR
+  peak, ~24 B/nnz retained) while keeping outputs bitwise identical; unsorted
+  or duplicate inputs reject in a small prefix check and fall back directly to
+  PyTorch's `sparse_coo_tensor(...).to_sparse_csr()`. Because the direct CSR
   path shares storage with sorted unique COO inputs, callers (including
   callable preconditioners) must not modify `A` in place while a solve is
   running. `pcg_solve_optimized`
