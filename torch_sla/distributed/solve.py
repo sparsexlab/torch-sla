@@ -419,7 +419,11 @@ def bicgstab_shard(D, b_owned: torch.Tensor, *, M_apply: Callable,
             beta = (rho_new / rho) * (alpha / omega)
             p = r + beta * (p - omega * v)
         p_hat = M_apply(p)
-        v = D._shard_matvec(p_hat)
+        # shard_matvec returns a view into D._y_full_cache, which M_apply(s)
+        # (for polynomial/neumann) and t = D._shard_matvec(s_hat) overwrite in
+        # place; copy into the preallocated v buffer so v stays intact for the
+        # next iteration's p update.
+        v.copy_(D._shard_matvec(p_hat))
         denom = D._shard_dot(r_hat, v)                 # all_reduce #2
         alpha = rho_new / denom                        # NaN if breakdown
         s = r - alpha * v
