@@ -1000,7 +1000,8 @@ class DSparseTensor:
         return int(self._local_tensor.values.numel())
 
     def global_nnz(self) -> int:
-        """Sum of ``nnz`` across all ranks. Collective; cached."""
+        """Sum of ``nnz`` across all ranks. Collective; cached on ``D`` until
+        :func:`~torch_sla.distributed.invalidate_precond_cache` is called."""
         cached = getattr(self, "_global_nnz_cache", None)
         if cached is not None:
             return cached
@@ -1334,7 +1335,8 @@ class DSparseTensor:
     def conj(self) -> "DSparseTensor":
         return self._wrap_local(self._local_tensor.conj())
 
-    # Topology / structural queries -- collective via cached full_tensor.
+    # Topology / structural queries -- collective via cached full_tensor
+    # (cleared by invalidate_precond_cache).
 
     def _global_view(self) -> "SparseTensor":
         cached = getattr(self, "_full_tensor_cache", None)

@@ -27,6 +27,7 @@ from .core import (
     _hilbert_curve_indices,
 )
 from .collectives import gather_owned_to_global
+from .solve import invalidate_precond_cache
 
 __all__ = [
     "DSparseTensor",
@@ -41,4 +42,5 @@ __all__ = [
     "partition_coordinates",
     "partition_simple",
     "gather_owned_to_global",
+    "invalidate_precond_cache",
 ]

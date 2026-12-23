@@ -274,13 +274,38 @@ def make_preconditioner(D, kind: Any, *, omega: float = 1.0,
 
 
 def invalidate_precond_cache(D) -> None:
-    """Drop cached preconditioner factors. Call after the matrix's
-    local values change (the cache is keyed implicitly on the
-    DSparseTensor instance, not on a hash of the values)."""
+    """Drop every per-instance cache on a :class:`~torch_sla.DSparseTensor`.
+
+    Call collectively on all ranks after mutating ``D._local_tensor`` (its
+    values or sparsity pattern) in place. Clears:
+
+    * Preconditioner caches (``_owned_block_cache``, ``_amg_hierarchy_cache``,
+      ``_amgx_solver_cache``, ``_amgx_solver_handle``).
+    * Local CSR / transposed-CSR matvec caches (``_local_csr_cache``,
+      ``_local_csrT_cache``) and matvec / halo scratch buffers
+      (``_x_padded_cache``, ``_y_full_cache``, ``_halo_send_buffers``,
+      ``_halo_recv_buffers``).
+    * Collective global-view caches (``_full_tensor_cache``,
+      ``_global_nnz_cache``).
+    * Any cached dense positive-definiteness verdict on ``D._local_tensor``.
+    """
     D._owned_block_cache = None
     D._amg_hierarchy_cache = None
     D._amgx_solver_cache = None
     D._amgx_solver_handle = None
+    D._local_csr_cache = None
+    D._local_csrT_cache = None
+    D._full_tensor_cache = None
+    D._global_nnz_cache = None
+    D._x_padded_cache = None
+    D._y_full_cache = None
+    if hasattr(D, "_halo_send_buffers") and isinstance(D._halo_send_buffers, dict):
+        D._halo_send_buffers.clear()
+    if hasattr(D, "_halo_recv_buffers") and isinstance(D._halo_recv_buffers, dict):
+        D._halo_recv_buffers.clear()
+    local = getattr(D, "_local_tensor", None)
+    if local is not None and hasattr(local, "_is_positive_definite_cache"):
+        local._is_positive_definite_cache = None
 
 
 # ====================================================================== #

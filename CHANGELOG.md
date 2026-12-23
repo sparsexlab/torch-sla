@@ -169,6 +169,60 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     - `vi_solve` (since 0.4.0): rejects complex unknowns `u0` and complex
       bounds at entry with a clear `TypeError` (complex parameters with a real
       VI continue to work).
+- **Wrong sign in sparse determinant (`scipy_det` / `SparseTensor.det()` and its
+  gradient) in v0.2.0 through v0.5.0.** `scipy_det` computed the permutation
+  parity from SuperLU's row permutation (`lu.perm_r`) alone and omitted the
+  column permutation (`lu.perm_c`) from SuperLU's factorization
+  `P_r A P_c = L U`. Every call routed through `scipy_det` returned `-det(A)`
+  (and gradients backpropagated through `det` via `DetAdjoint` carried the same
+  wrong sign `-det(A) * A^{-T}`) whenever `sign(lu.perm_c) == -1` (~50% of
+  sparse matrices of size `n >= 4` and ~26–39% at `n = 3`, across SPD,
+  symmetric indefinite, non-symmetric, and complex matrices in `float32`,
+  `float64`, `complex64`, and `complex128`). Affected public calls in released
+  versions **v0.2.0, v0.2.1, v0.3.1, v0.3.2, v0.3.3, v0.4.0, v0.4.1, v0.4.2,
+  and v0.5.0**: `SparseTensor.det()` (single, batched, and
+  disconnected-component paths on CPU, and on CUDA under the default
+  `DetConfig(cpu_fallback=True)`, whenever Cholesky via `scikit-sparse` is not
+  used), `SparseTensorList.det()`, `DSparseTensor.det()`, and direct
+  `scipy_det()` calls, together with their gradients through `DetAdjoint` (CPU
+  SuperLU, CUDA cuDSS, and CUDA dense-inverse fallback). Unaffected: `logdet()`
+  (which takes `abs(det)` or uses Cholesky/Hutchinson), block-sparse
+  `SparseTensor.det()`, CUDA `SparseTensor.det()` with
+  `DetConfig(cpu_fallback=False)`, and SPD `det()` when `scikit-sparse` CHOLMOD
+  succeeds. `scipy_det` now multiplies by both `_permutation_sign(lu.perm_r)`
+  and `_permutation_sign(lu.perm_c)`, keeping every magnitude and every
+  previously right-signed result bitwise identical.
+- **Exact cache verification and invalidation across `SparseTensor`,
+  `SparseFactorization`, `CUDSS_CACHE`, `SOLVER_CACHE`, and `DSparseTensor`**:
+  - `SparseTensor.is_symmetric`, `is_hermitian`, and the default O(nnz)
+    `"gershgorin"` mode of `is_positive_definite` no longer cache stale
+    per-instance verdicts across in-place value edits or differing tolerance /
+    method arguments (zero extra memory on `SparseTensor`, zero clone overhead
+    on fresh `SparseTensor` solves; passing `matrix_type=` or a named `method=`
+    still skips inspection entirely). The O(N^3) dense `"cholesky"` and
+    `"eigenvalue"` modes of `is_positive_definite` remain cached per method,
+    confirmed on every hit via exact `torch.equal` against detached contiguous
+    clones (`24 B/nnz` for `float64` + `int64`, allocated only when those dense
+    modes are called).
+  - Pattern caches (`structural._PAIRING_CACHE`, `SparseFactorization._same_pattern`,
+    and `CUDSS_CACHE`) now confirm `(row, col)` element-wise via `torch.equal`
+    against stored index clones on every lookup instead of accepting on object
+    identity / `_version` alone, detecting edits through `.data` and shared
+    NumPy buffers (`SparseFactorization` and `CUDSS_CACHE` reuse their existing
+    index copies with zero extra memory; `_PAIRING_CACHE` keeps index clones
+    under an updated `512 MiB` default byte budget and frees them with the
+    index tensors via weakref).
+  - `SolverCache.get_or_build` now checks each non-inference tensor's
+    `_version` individually after `build()`, closing an ABA-edit gap when
+    normal and inference tensors are mixed in one matrix key.
+  - `torch_sla.distributed.invalidate_precond_cache(D)` (now also re-exported
+    from `torch_sla.distributed`) now clears **every** per-instance cache on
+    `DSparseTensor`: local CSR / transposed-CSR matvec caches
+    (`_local_csr_cache`, `_local_csrT_cache`), scratch / halo buffers,
+    preconditioner caches (`_owned_block_cache`, `_amg_hierarchy_cache`,
+    `_amgx_solver_cache`), collective global-view caches (`_full_tensor_cache`,
+    `_global_nnz_cache`), and any cached dense positive-definiteness verdict on
+    `D._local_tensor`.
 - **Multi-process distributed tests: macOS Gloo rendezvous hang, concurrent port
   clashes, orphaned children, and intermittent Linux `SIGABRT` (-6) on exit.**
   Single-machine Gloo tests previously relied on hardcoded `MASTER_PORT` values

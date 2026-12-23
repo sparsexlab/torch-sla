@@ -168,3 +168,29 @@ SpMV。这使每个 rank 的内存和计算都正比于它在矩阵中所占的�
 :meth:`~torch_sla.DSparseTensor.save` / :meth:`~torch_sla.DSparseTensor.load`
 以及函数式的 :func:`~torch_sla.save_distributed` /
 :func:`~torch_sla.load_partition` 处理。
+
+实例级缓存与原地修改
+--------------------
+
+为了避免分布式 Krylov 迭代中出现主机同步或重复的 CSR 转换,
+:class:`~torch_sla.DSparseTensor` 会在实例上缓存本地 CSR / 转置 CSR 的 matvec
+表示、各 rank 预处理子因子(block-Jacobi / SSOR 的本区块、PyAMG 层级结构、
+AmgX 求解器)以及集合全局视图(``full_tensor``、``global_nnz``)。
+
+在多次求解之间应将 ``DSparseTensor`` 视为不可变对象;如果确需原地修改
+``D._local_tensor`` 或 ``D.values``\ (``D.values`` 与
+``D._local_tensor.values`` 共享底层张量),必须在下一次矩阵—向量乘、求解或
+结构性查询之前,在\ **所有 rank 上集体调用**
+:func:`~torch_sla.distributed.invalidate_precond_cache`:
+
+.. code-block:: python
+
+   from torch_sla.distributed import invalidate_precond_cache
+
+   D.values.mul_(2.0)            # 与 D._local_tensor.values 别名同一张量
+   invalidate_precond_cache(D)   # 清空 CSR、预处理子及全局视图缓存
+
+由于 ``D._spec.placement.partition`` 不会被重建,原地修改稀疏模式仅在保持原有
+分区与 halo 拓扑不变的前提下有效。所有 rank 必须一同调用
+``invalidate_precond_cache(D)``,以确保跨 mesh 的集合缓存(如 ``full_tensor``
+和 ``global_nnz``)保持一致。

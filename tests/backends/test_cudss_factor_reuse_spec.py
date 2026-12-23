@@ -1862,9 +1862,8 @@ def test_backward_after_the_forward_entry_was_evicted(fake):
 def test_det_adjoint_backward_runs_through_factor_solve_many(fake):
     """10 A: ``DetAdjoint``'s CUDA backward (``is_cuda=True``) goes through
     ``nvmath_factor_solve_many``; driven on the CPU by the stand-in, without the dense
-    fallback warning. ``d det / dA = det A^-T``: the factor ``A^-T`` (what the cuDSS path
-    computes) is compared, so that the test does not depend on the sign of the determinant
-    value, which comes from ``scipy_det`` (outside this design)."""
+    fallback warning. Both the determinant value and ``d det / dA = det A^-T`` match
+    dense ``torch.linalg.det`` directly."""
     from torch_sla.sparse_tensor import DetAdjoint
     lay = standin.SystemLayout(6)
     theta = lay.theta0("general")[0].clone().requires_grad_(True)
@@ -1876,7 +1875,8 @@ def test_det_adjoint_backward_runs_through_factor_solve_many(fake):
     theta_ref = theta.detach().clone().requires_grad_(True)
     det_ref = torch.linalg.det(standin.dense(theta_ref, lay.row, lay.col, 6))
     det_ref.backward()
-    assert standin.rel_err(theta.grad / det.detach(), theta_ref.grad / det_ref.detach()) < 1e-10
+    assert standin.rel_err(det.detach(), det_ref.detach()) < 1e-10
+    assert standin.rel_err(theta.grad, theta_ref.grad) < 1e-10
     assert fake.count("ANALYSIS") == 1 and fake.count("SOLVE") >= 1
 
 

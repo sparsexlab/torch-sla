@@ -54,22 +54,57 @@ def _check_limit(name, value):
     return int(value)
 
 
+def _clone_index(t):
+    """Private detached, resolved, contiguous copy of an index tensor."""
+    with _nvb._plain_tensors():
+        return t.detach().resolve_conj().resolve_neg().clone(
+            memory_format=torch.contiguous_format
+        )
+
+
+def _same_tensor(a, b):
+    if a.dtype != b.dtype or a.device != b.device or a.shape != b.shape:
+        return False
+    with torch.no_grad():
+        return bool(torch.equal(a, b))
+
+
+def _tensor_version(t):
+    """``t._version`` for ordinary tensors, or None for inference tensors."""
+    if not isinstance(t, torch.Tensor) or _nvb._is_inference(t):
+        return None
+    try:
+        return t._version
+    except RuntimeError:
+        return None
+
+
+def _weakref_or_none(t):
+    try:
+        return weakref.ref(t)
+    except TypeError:
+        return None
+
+
 class _Entry:
     """One cached plan: the engine and the pattern it stands for."""
 
     __slots__ = ("id", "key", "engine", "device", "row_clone", "col_clone", "row_ref", "col_ref",
-                 "row_version", "col_version", "nbytes", "leased", "removed", "twin_counted")
+                 "nbytes", "leased", "removed", "twin_counted")
 
-    def __init__(self, ident, key, engine, row, col):
+    def __init__(self, ident, key, engine, row, col, row_clone=None, col_clone=None):
         self.id = ident
         self.key = key
         self.engine = engine
         self.device = engine.device
-        with _nvb._plain_tensors():
-            self.row_clone = row.detach().clone()
-            self.col_clone = col.detach().clone()
+        self.row_clone = _clone_index(row) if row_clone is None else row_clone
+        if col_clone is not None:
+            self.col_clone = col_clone
+        elif col is row:
+            self.col_clone = self.row_clone
+        else:
+            self.col_clone = _clone_index(col)
         self.row_ref = self.col_ref = None
-        self.row_version = self.col_version = None
         self.remember(row, col)
         self.nbytes = 0
         self.leased = False
@@ -77,39 +112,33 @@ class _Entry:
         self.twin_counted = False
 
     def remember(self, row, col):
-        """Record the objects ``row`` / ``col`` and their versions for the identity
-        shortcut (not for inference tensors, which have no version counter)."""
-        if _nvb._is_inference(row) or _nvb._is_inference(col):
-            self.row_ref = self.col_ref = None
-            self.row_version = self.col_version = None
-            return
-        self.row_ref = weakref.ref(row)
-        self.col_ref = weakref.ref(col)
-        self.row_version = row._version
-        self.col_version = col._version
+        """Record weak references to ``row`` / ``col`` solely to prioritise
+        candidate ordering on lookup (never to accept a hit without
+        ``same_content``)."""
+        self.row_ref = _weakref_or_none(row)
+        self.col_ref = _weakref_or_none(col)
 
-    def same_objects(self, row, col):
-        if self.row_ref is None or _nvb._is_inference(row) or _nvb._is_inference(col):
-            return False
-        return (self.row_ref() is row and self.col_ref() is col
-                and row._version == self.row_version and col._version == self.col_version)
+    def matches_objects(self, row, col):
+        rr, cr = self.row_ref, self.col_ref
+        return rr is not None and cr is not None and rr() is row and cr() is col
 
     def same_content(self, row, col):
-        return torch.equal(row, self.row_clone) and torch.equal(col, self.col_clone)
+        return (_same_tensor(row, self.row_clone)
+                and (col is row and self.col_clone is self.row_clone
+                     or _same_tensor(col, self.col_clone)))
 
     def clone_bytes(self):
-        return _index_bytes(self.row_clone, self.col_clone)
+        n = self.row_clone.numel() * self.row_clone.element_size()
+        if self.col_clone is not self.row_clone:
+            n += self.col_clone.numel() * self.col_clone.element_size()
+        return n
 
 
 def _index_bytes(row, col):
-    return row.numel() * row.element_size() + col.numel() * col.element_size()
-
-
-def _versions(row, col):
-    """``(row._version, col._version)``, or None for inference tensors (no version counter)."""
-    if _nvb._is_inference(row) or _nvb._is_inference(col):
-        return None
-    return (row._version, col._version)
+    n = row.numel() * row.element_size()
+    if col is not row:
+        n += col.numel() * col.element_size()
+    return n
 
 
 def _config_key(frozen):
@@ -126,14 +155,12 @@ class CudssCache:
     not meant to be instantiated by users.
 
     A pattern is identified by the content of ``(row, col, shape)``, compared
-    exactly against private copies of the index tensors -- never by a hash or a
-    sample. The same (unmodified) ``row`` / ``col`` objects are recognised
-    without comparing them; equal copies are recognised by ``torch.equal``.
-    In-place writes move a tensor's version counter and are seen, also inside
-    ``torch.inference_mode()``; tensors changed through ``.data`` or raw
-    pointers are not seen to change (neither autograd nor the cache can see
-    that). Index tensors made under ``torch.inference_mode()`` have no version
-    counter and are always compared by content.
+    exactly against private copies of the index tensors via ``torch.equal`` on
+    every lookup -- never by a hash, a sample, or an unverified identity /
+    version-counter shortcut. Weak references to the last matched ``row`` /
+    ``col`` objects are used only to pick which candidate to compare first, so
+    in-place edits, ``.data`` writes, shared NumPy / external buffer edits, and
+    inference-mode tensors are all detected reliably.
 
     The key of a plan also contains the device, ``n``, the number of COO
     entries, the value and index dtypes, the matrix type and the cuDSS
@@ -392,9 +419,14 @@ class CudssCache:
                 raise
             return entry, engine, False
 
-        # The versions of the index tensors before the engine reads them: if they
-        # move while it is built, the clones would not describe its pattern.
-        versions = _versions(row, col)
+        # Snapshot versions and detached index clones BEFORE the engine reads
+        # them: if row/col change (including via .data or a shared buffer)
+        # while the plan is built, the plan is not cached.
+        pre_versions = (_tensor_version(row), _tensor_version(col))
+        row_clone = col_clone = None
+        if enabled and self._max_plans > 0 and _index_bytes(row, col) <= self._budget(val.device):
+            row_clone = _clone_index(row)
+            col_clone = row_clone if col is row else _clone_index(col)
         engine = CudssEngine.from_coo(val, row, col, (n, n), mtype, config=frozen)
         if enabled and not counted:
             with _LOCK:
@@ -404,17 +436,25 @@ class CudssCache:
         try:
             self._factorize(engine)
             with _LOCK:
-                keep = enabled and self._enabled and self._max_plans > 0
+                keep = enabled and self._enabled and self._max_plans > 0 and row_clone is not None
                 if keep:
-                    # decide before the index tensors are copied
-                    nbytes = engine.info()["device_memory_bytes"] + _index_bytes(row, col)
+                    nbytes = engine.info()["device_memory_bytes"] + _index_bytes(row_clone, col_clone)
+                    unchanged = (
+                        not any(
+                            v0 is not None and _tensor_version(t) != v0
+                            for t, v0 in zip((row, col), pre_versions)
+                        )
+                        and _same_tensor(row, row_clone)
+                        and (col is row or _same_tensor(col, col_clone))
+                    )
                     keep = (nbytes <= self._budget(engine.device)
-                            and _versions(row, col) == versions
-                            and not self._has_equal(key, row, col))
+                            and unchanged
+                            and not self._has_equal(key, row_clone, col_clone))
                 if not keep:
                     self._counters["temporary"] += 1
                     return None, engine, True
-                entry = _Entry(next(self._ids), key, engine, row, col)
+                entry = _Entry(next(self._ids), key, engine, row, col,
+                               row_clone=row_clone, col_clone=col_clone)
                 entry.nbytes = nbytes
                 entry.leased = True
                 self._entries[entry.id] = entry
@@ -459,16 +499,21 @@ class CudssCache:
     # internals (lock held)
     # ------------------------------------------------------------------ #
     def _lookup(self, key, row, col):
-        """Most recently used unleased entry for this key and pattern: first by
-        identity over all candidates, then by content."""
+        """Most recently used unleased entry for this key and pattern: check
+        object-matched candidates first, always confirming exact content."""
         candidates = [e for e in reversed(self._entries.values())
                       if not e.leased and not e.removed and e.key == key]
         if not candidates:
             return None
+        checked = set()
         for entry in candidates:
-            if entry.same_objects(row, col):
-                return entry
+            if entry.matches_objects(row, col):
+                checked.add(entry.id)
+                if entry.same_content(row, col):
+                    return entry
         for entry in candidates:
+            if entry.id in checked:
+                continue
             if entry.same_content(row, col):
                 entry.remember(row, col)
                 return entry
@@ -477,8 +522,7 @@ class CudssCache:
     def _has_equal(self, key, row, col):
         """Whether a plan of this pattern exists (leased or not)."""
         candidates = [e for e in self._entries.values() if not e.removed and e.key == key]
-        return (any(e.same_objects(row, col) for e in candidates)
-                or any(e.same_content(row, col) for e in candidates))
+        return any(e.same_content(row, col) for e in candidates)
 
     def _drop(self, entry):
         self._entries.pop(entry.id, None)
