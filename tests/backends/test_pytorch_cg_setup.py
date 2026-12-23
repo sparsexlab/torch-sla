@@ -231,6 +231,7 @@ class TestCachedSparseMatrixFastPath:
             assert not _is_sorted_unique_coo(r_dup, c_dup, *shape)
             _assert_csr_bitwise_equal(_coo_to_csr(val, r_dup, c_dup, shape), _ref_csr(val, r_dup, c_dup, shape))
 
+    @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
     @pytest.mark.parametrize(
         "r,c",
         [
@@ -238,29 +239,36 @@ class TestCachedSparseMatrixFastPath:
             ([0, 3], [0, 1]),
             ([0, 1], [-1, 1]),
             ([0, 1], [0, 3]),
+            ([0, 1, 2], [1, -1, 1]),
+            ([0, 1, 2], [1, 5, 1]),
         ],
     )
-    def test_out_of_range_and_negative_indices_match_reference(self, r, c):
-        row = torch.tensor(r, dtype=torch.int64)
-        col = torch.tensor(c, dtype=torch.int64)
-        val = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    def test_out_of_range_and_negative_indices_match_reference(self, index_dtype, r, c):
+        row = torch.tensor(r, dtype=index_dtype)
+        col = torch.tensor(c, dtype=index_dtype)
+        val = torch.arange(1, len(r) + 1, dtype=torch.float64)
         shape = (3, 3)
         assert not _is_sorted_unique_coo(row, col, *shape)
         # With invariant checks enabled, both must raise the same exception type
+        # (or return bitwise-identical CSR tensors if PyTorch does not raise).
         prev = torch.sparse.check_sparse_tensor_invariants.is_enabled()
         try:
             torch.sparse.check_sparse_tensor_invariants.enable()
             ref_err = None
+            ref_res = None
             try:
-                _ref_csr(val, row, col, shape)
+                ref_res = _ref_csr(val, row, col, shape)
             except (RuntimeError, ValueError, IndexError) as exc:
                 ref_err = type(exc)
             got_err = None
+            got_res = None
             try:
-                _coo_to_csr(val, row, col, shape)
+                got_res = _coo_to_csr(val, row, col, shape)
             except (RuntimeError, ValueError, IndexError) as exc:
                 got_err = type(exc)
             assert got_err is ref_err
+            if ref_err is None:
+                _assert_csr_bitwise_equal(got_res, ref_res)
         finally:
             if not prev:
                 torch.sparse.check_sparse_tensor_invariants.disable()
