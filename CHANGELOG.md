@@ -29,12 +29,12 @@ bitwise identical numerical outputs. The observable differences are:
   `maxiter <= 0`, or non-finite initial residual `r_0`; `b == 0` already made
   `0` calls in 0.5.1). On `r^H z` and `p^H A p` breakdowns after `k`
   completed iterations (`0 <= k < maxiter`), it calls the preconditioner
-  `k + 1` times: unchanged on `definite=True` `r^H z <= 0` breakdowns (which
+  `k + 1` times: unchanged on `definite=True` `r^H z` breakdowns (which
   0.5.1 already detected right after that preconditioner call), and down from
   `k + 2` on `p^H A p` breakdowns (`definite=True` or `False`) and on
-  `definite=False` `r^H z == 0` breakdowns. Across all exit paths, 0.5.2
+  `definite=False` `r^H z` breakdowns. Across all normal return paths, 0.5.2
   makes one fewer call than 0.5.1 except on `b == 0` and `definite=True`
-  `r^H z <= 0` breakdowns (both unchanged). These differences are visible to
+  `r^H z` breakdowns (both unchanged). These differences are visible to
   callable preconditioners that count invocations, maintain state, modify the
   residual in place, or fail only on the final converged residual `r_k` (which
   raised on the extra `(k + 1)`-th call in 0.5.1 and succeeds in 0.5.2).
@@ -110,9 +110,9 @@ bitwise identical numerical outputs. The observable differences are:
   (`torch_sla/backends/pytorch_backend.py`).** Reordered the CG loop so
   `maxiter <= 0` and `||r_0||^2` are checked before the first
   `preconditioner(r)` evaluation and `preconditioner(r)` runs only when
-  starting an iteration — one fewer call than 0.5.1 on every exit path except
-  `b == 0` (`0` calls in both) and `definite=True` `r^H z <= 0` breakdowns
-  (`k + 1` calls in both): `k` calls on `k`-iteration converged,
+  starting an iteration — one fewer call than 0.5.1 on every normal return
+  path except `b == 0` (`0` calls in both) and `definite=True` `r^H z`
+  breakdowns (`k + 1` calls in both): `k` calls on `k`-iteration converged,
   `maxiter`-exhausted, or post-step non-finite-residual exits; `0` calls on
   pre-loop zero-iteration exits; and `k + 1` calls on `r^H z` or `p^H A p`
   breakdowns after `k` completed iterations — preserving the single host
