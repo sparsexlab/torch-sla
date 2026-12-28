@@ -21,27 +21,32 @@ Most callers see lower memory use and faster solves on sorted COO inputs with
 bitwise identical numerical outputs. The observable differences are:
 
 - **CG preconditioner call count (`pcg_solve_optimized`, used by
-  `backend="pytorch", method="cg"`).** On converged and `maxiter`-exhausted
-  solves, a `k`-iteration CG solve now calls the preconditioner `k` times
-  instead of `k + 1` (and `0` times instead of `1` when `x0` already meets the
-  stopping tolerance, `maxiter <= 0`, or the initial residual is non-finite;
-  `b == 0` already made `0` calls in 0.5.1). A solve that breaks down after
-  `k` completed iterations calls the preconditioner `k + 1` times: unchanged
-  on `definite=True` `r^H z <= 0` breakdowns, and down from `k + 2` on
-  `p^H A p` breakdowns and on `definite=False` `r^H z == 0` breakdowns. These
-  differences are visible to callable preconditioners that count invocations,
-  maintain state, modify the residual in place, or fail only on the final
-  converged residual `r_k` (which raised on the extra `(k + 1)`-th call in
-  0.5.1 and succeeds in 0.5.2).
+  `backend="pytorch", method="cg"`).** On converged solves,
+  `maxiter`-exhausted solves, and post-step non-finite-residual breakdowns
+  after `k >= 1` iterations, `pcg_solve_optimized` now calls the
+  preconditioner `k` times instead of `k + 1` (and `0` times instead of `1` on
+  pre-loop zero-iteration exits: `x0` already meets the stopping tolerance,
+  `maxiter <= 0`, or non-finite initial residual `r_0`; `b == 0` already made
+  `0` calls in 0.5.1). On `r^H z` and `p^H A p` breakdowns after `k`
+  completed iterations (`0 <= k < maxiter`), it calls the preconditioner
+  `k + 1` times: unchanged on `definite=True` `r^H z <= 0` breakdowns (which
+  0.5.1 already detected right after that preconditioner call), and down from
+  `k + 2` on `p^H A p` breakdowns (`definite=True` or `False`) and on
+  `definite=False` `r^H z == 0` breakdowns. Across all exit paths, 0.5.2
+  makes one fewer call than 0.5.1 except on `b == 0` and `definite=True`
+  `r^H z <= 0` breakdowns (both unchanged). These differences are visible to
+  callable preconditioners that count invocations, maintain state, modify the
+  residual in place, or fail only on the final converged residual `r_k` (which
+  raised on the extra `(k + 1)`-th call in 0.5.1 and succeeds in 0.5.2).
 - **Shared storage on sorted, duplicate-free COO inputs.** When `(row, col)`
   has 1-D `int32` or `int64` indices on `val.device`, is in bounds, and is
   strictly sorted in row-major order with no duplicate entries (outside
   grad-tracked direct `CachedSparseMatrix` calls), `CachedSparseMatrix` builds
   its CSR tensor directly and shares storage independently per tensor: `val`
-  is shared whenever `val` is contiguous, and `col` is shared whenever `col`
-  is non-empty contiguous `int64`. Callers — including callable preconditioners — must
-  not modify `A` (its values or indices) in place while a solve is running; in
-  0.5.1, `coo.coalesce()` copied `val` and `col`, so an in-place edit inside a
+  is shared when contiguous (except lazy `conj`/`neg` views, which PyTorch
+  materializes), and `col` is shared when non-empty contiguous `int64`.
+  Callers — including callable preconditioners — must not modify `A` (its
+  values or indices) in place while a solve is running; in 0.5.1, `coo.coalesce()` copied `val` and `col`, so an in-place edit inside a
   callable preconditioner did not affect `A @ p` during the same solve.
   Unsorted, duplicate, out-of-bounds, non-`int32`/`int64`, or grad-tracked
   direct inputs still fall back to PyTorch's
@@ -105,9 +110,12 @@ bitwise identical numerical outputs. The observable differences are:
   (`torch_sla/backends/pytorch_backend.py`).** Reordered the CG loop so
   `maxiter <= 0` and `||r_0||^2` are checked before the first
   `preconditioner(r)` evaluation and `preconditioner(r)` runs only when
-  starting an iteration (`k` calls for `k`-iteration converged or
-  `maxiter`-exhausted solves; `k + 1` calls on breakdown after `k` completed
-  iterations; `0` calls on zero-iteration exits), preserving the single host
+  starting an iteration — one fewer call than 0.5.1 on every exit path except
+  `b == 0` (`0` calls in both) and `definite=True` `r^H z <= 0` breakdowns
+  (`k + 1` calls in both): `k` calls on `k`-iteration converged,
+  `maxiter`-exhausted, or post-step non-finite-residual exits; `0` calls on
+  pre-loop zero-iteration exits; and `k + 1` calls on `r^H z` or `p^H A p`
+  breakdowns after `k` completed iterations — preserving the single host
   synchronization per iteration (`k + 2` total host syncs on non-zero,
   non-breakdown `k`-iteration solves without residual stagnation; `1` sync
   when `b == 0`) and bitwise identical solutions, residual histories, and
@@ -132,14 +140,17 @@ bitwise identical numerical outputs. The observable differences are:
   - `105^3` (`8,037,225` non-zeros), Jacobi preconditioner: peak GPU memory
     above baseline `492.60 -> 88.80 MiB` (`-82.0%`, `64.3 -> 11.6 B/nnz`),
     median wall time `20.087 -> 10.889 ms` (`-45.79%`).
-  - Unsorted COO inputs and `backward()` on non-diagonal sorted matrices
-    (which passes transposed column-major indices; purely diagonal sorted
-    matrices still take the direct path) take the fallback CSR path and keep
-    the same peak GPU memory above baseline (`70.99 MiB` at `55^3`,
-    `492.60 MiB` forward and `510.26 MiB` backward at `105^3`; `55^3`
-    `backward()` measured `73.53 -> 74.12 MiB`, `+0.59 MiB` outside
-    `CachedSparseMatrix.__init__`, consistent with persistent CUDA/cuSPARSE
-    SpMV workspace caching).
+  - Unsorted COO inputs take the fallback CSR path; `backward()` passes the
+    transposed pattern `(col, row)` and applies the same sorted-and-unique
+    check as the forward solve (taking the direct path when `(col, row)` is
+    row-major sorted and duplicate-free, and the fallback path otherwise). In
+    the measured 3-D 7-point Laplacian benchmarks above, the unsorted forward
+    inputs and `backward()` (whose transposed pattern in the order passed is
+    not row-major sorted) took the fallback path and kept the same peak GPU
+    memory above baseline (`70.99 MiB` at `55^3`, `492.60 MiB` forward and
+    `510.26 MiB` backward at `105^3`; `55^3` `backward()` measured
+    `73.53 -> 74.12 MiB`, `+0.59 MiB` outside `CachedSparseMatrix.__init__`,
+    consistent with persistent CUDA/cuSPARSE SpMV workspace caching).
 - **Documentation.** Documented the no-in-place-mutation-during-solve
   requirement for callable preconditioners in `spsolve`
   (`torch_sla/linear_solve.py`) and in the backend guides
