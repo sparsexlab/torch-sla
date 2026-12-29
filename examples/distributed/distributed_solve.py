@@ -147,7 +147,9 @@ def main():
         if dist.is_initialized():
             if ok:
                 dist.barrier()
-            dist.destroy_process_group()
+                dist.destroy_process_group()
+            elif backend == "gloo":
+                dist.destroy_process_group()
         gc.collect()
         if backend == "gloo":
             # Give surviving Gloo runLoop threads a brief GIL-free window to park

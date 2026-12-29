@@ -3,9 +3,11 @@
 
 Each rank writes its own shard (``partition_<rank>.safetensors``) to
 ``OUT_DIR`` (defaults to ``./distributed_save/``) and then reads it back.
-The reloaded tensor reproduces the original matvec. Rank 0 also writes a
-``metadata.json`` sidecar that single inspector processes can read via
-``torch_sla.load_metadata`` / ``torch_sla.load_sparse_shard``.
+The reloaded shard tensors match bit-for-bit and reproduce the original
+matvec to machine precision (CUDA SpMV reductions can vary by ~1e-15).
+Rank 0 also writes a ``metadata.json`` sidecar that single inspector
+processes can read via ``torch_sla.load_metadata`` /
+``torch_sla.load_sparse_shard``.
 
 Directory handling: rank 0 creates ``OUT_DIR`` with ``exist_ok=True`` and
 removes only pre-existing ``metadata.json`` and ``partition_*.safetensors``
@@ -112,7 +114,11 @@ def _run(
     # Each rank reads its own shard back onto the active device.
     D2 = DSparseTensor.load(out_dir, mesh=mesh, device=device)
 
-    # Verify zero matvec drift -- collective work; every rank runs this.
+    # Verify bit-for-bit shard reload and machine-precision matvec agreement
+    # (collective work; every rank runs this).
+    assert torch.equal(D.values, D2.values), "reloaded values differ"
+    assert torch.equal(D.row_indices, D2.row_indices), "reloaded row_indices differ"
+    assert torch.equal(D.col_indices, D2.col_indices), "reloaded col_indices differ"
     torch.manual_seed(0)
     x_global = torch.randn(n, dtype=torch.float64, device=device)
     y_ref = (D @ D.scatter(x_global)).full_tensor()
@@ -134,7 +140,8 @@ def _run(
         )
         print(f"out_dir : {out_dir}")
         print(f"round-trip max |y - y'| = {err:.2e}")
-        assert err == 0.0, f"persistence drift ({err:.2e})"
+        # CUDA SpMV atomic reductions can vary by ~1e-15 across calls.
+        assert err < 1e-12, f"persistence matvec drift ({err:.2e})"
         print("\nLoad round-trip verified.")
 
 
@@ -148,7 +155,9 @@ def main():
         if dist.is_initialized():
             if ok:
                 dist.barrier()
-            dist.destroy_process_group()
+                dist.destroy_process_group()
+            elif backend == "gloo":
+                dist.destroy_process_group()
         gc.collect()
         if backend == "gloo":
             # Give surviving Gloo runLoop threads a brief GIL-free window to park

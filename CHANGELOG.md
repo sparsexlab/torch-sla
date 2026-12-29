@@ -28,7 +28,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Gloo + CPU and preserving single-node loopback teardown. Updated
   `distributed_persistence.py` with an `OUT_DIR` override that creates the
   directory with `exist_ok=True` and removes only pre-existing `metadata.json`
-  and `partition_*.safetensors` files (preserving unrelated files); updated
+  and `partition_*.safetensors` files (preserving unrelated files), asserts
+  bit-for-bit equality of reloaded shard tensors, and checks matvec agreement
+  within `1e-12` (accommodating ~`1e-15` CUDA SpMV reduction variance); updated
   `distributed_solve.py` to compute the relative residual norm from the local
   owned slices via `dist.all_reduce` as an example workaround for an existing
   `torch-sla` library limitation (tracked separately: `full_tensor()` on the
