@@ -100,9 +100,15 @@ def _run(
     ):
         x_dt = solve(D, b_dt)
 
-    # Residual ||b - A x|| / ||b||, computed without leaving Shard(0).
-    r_dt = b_dt - D @ x_dt
-    rel_resid = (r_dt.full_tensor().norm() / b_dt.full_tensor().norm()).item()
+    # Relative residual ||b - A x|| / ||b||, computed in Shard(0) space via
+    # all_reduce (avoids gathering uneven shards through plain DTensor.__sub__).
+    r_local = b_dt.to_local() - (D @ x_dt).to_local()
+    b_local = b_dt.to_local()
+    r_sq = (r_local * r_local).sum()
+    b_sq = (b_local * b_local).sum()
+    dist.all_reduce(r_sq, op=dist.ReduceOp.SUM)
+    dist.all_reduce(b_sq, op=dist.ReduceOp.SUM)
+    rel_resid = float((r_sq.sqrt() / b_sq.sqrt()).item())
 
     # Gather full solution collectively on all ranks before rank-0 scipy check.
     x_full = x_dt.full_tensor().cpu()

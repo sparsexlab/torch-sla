@@ -6,9 +6,9 @@
 #   ./launch.sh matvec 2        # one example, 2 procs
 #   ./launch.sh all 2           # everything, 2 procs
 #
-# Multiple nodes (standard torchrun c10d template; set RDZV_ENDPOINT to
-# HEAD_NODE_IP:PORT on EVERY node and run the SAME command on each;
-# NNODES and RDZV_ID are honored when set, default RDZV_ID=sla):
+# Multiple nodes (untested standard torchrun c10d template; set both
+# RDZV_ENDPOINT=HEAD_NODE_IP:PORT and NNODES=<n> on EVERY node and run
+# the SAME command on each; optional RDZV_ID defaults to "sla"):
 #   RDZV_ENDPOINT=HEAD_NODE_IP:29500 NNODES=2 ./launch.sh all 4
 #
 # The example scripts auto-select NCCL+CUDA when CUDA is available (one
@@ -22,8 +22,13 @@ NPROC=${2:-4}
 PYTHON=${PYTHON:-$(command -v python || command -v python3)}
 
 RDZV_ENDPOINT=${RDZV_ENDPOINT:-}
-NNODES=${NNODES:-1}
+NNODES=${NNODES:-}
 RDZV_ID=${RDZV_ID:-sla}
+
+if [[ -n "$RDZV_ENDPOINT" && -z "$NNODES" ]]; then
+    echo "Error: NNODES must be set when RDZV_ENDPOINT is set (e.g. RDZV_ENDPOINT=HEAD_IP:29500 NNODES=2 $0 ...)." >&2
+    exit 1
+fi
 
 # Single-node Gloo runs should bind to the host loopback interface when the
 # user has not pinned GLOO_SOCKET_IFNAME explicitly; otherwise Gloo binds the
@@ -90,7 +95,7 @@ case "$EXAMPLE" in
         ;;
     *)
         echo "Usage: $0 {matvec|solve|eigsh|persistence|connected_components|nonlinear_solve|all} [nproc]"
-        echo "Multi-node (template): set RDZV_ENDPOINT=HEAD_IP:PORT NNODES=<n> (run on every node)."
+        echo "Multi-node (untested template): set RDZV_ENDPOINT=HEAD_IP:PORT NNODES=<n> (run on every node)."
         exit 1
         ;;
 esac

@@ -31,8 +31,8 @@ CPU. If `LOCAL_WORLD_SIZE` exceeds the visible GPU count, the script raises a
 The commands below follow the standard `torchrun` `c10d` rendezvous pattern
 (see also `docs/source/distributed_scaling.rst` for NCCL cluster settings);
 they are provided as an untested template — multi-node execution has not been
-verified in CI. Run the **same** command on **every** node with a reachable
-`HEAD_NODE_IP:29500`:
+run or verified on a multi-node cluster. Run the **same** command on **every**
+node with a reachable `HEAD_NODE_IP:29500`:
 
 ```bash
 # Example NCCL settings for a multi-node cluster:
@@ -48,18 +48,23 @@ torchrun \
     distributed_matvec.py
 ```
 
-`launch.sh` exposes the same template when `RDZV_ENDPOINT` is set (giving each
-example a distinct `--rdzv-id` and omitting the single-node loopback
-`GLOO_SOCKET_IFNAME` export):
+`launch.sh` exposes the same untested template when `RDZV_ENDPOINT` and
+`NNODES` are set (giving each example a distinct `--rdzv-id` and omitting the
+single-node loopback `GLOO_SOCKET_IFNAME` export):
 
 ```bash
 # on each node (for persistence, set OUT_DIR to a shared filesystem path):
 RDZV_ENDPOINT=HEAD_NODE_IP:29500 NNODES=2 ./launch.sh all 4
 ```
 
-For `distributed_persistence.py`, rank 0 creates the output directory and
-writes `metadata.json` that every rank reads on load; set `OUT_DIR` to a
-directory on shared storage (e.g. NFS / Lustre) when running across nodes.
+For `distributed_persistence.py`, each rank writes
+`partition_<rank>.safetensors` and rank 0 writes `metadata.json` into `OUT_DIR`
+(default `./distributed_save/`). Before writing, rank 0 creates `OUT_DIR`
+(`exist_ok=True`) and removes only pre-existing `metadata.json` and
+`partition_*.safetensors` files so stale shards from a run with a different
+world size cannot linger; unrelated files and subdirectories in `OUT_DIR` are
+left untouched. When running across nodes, set `OUT_DIR` to a directory on
+shared storage (e.g. NFS / Lustre) visible to all nodes.
 
 > **Single-node Gloo note (macOS / Linux):**
 >
@@ -121,6 +126,8 @@ D = DSparseTensor.partition(A, mesh, partition_method="simple")  # or hilbert/me
 y_dt   = D @ D.scatter(x_global)            # matvec, returns DTensor[Shard(0)]
 x_dt   = solve(D, D.scatter(b))             # unified Krylov dispatch
 λ, V   = D.eigsh(k=5, which="SM")           # distributed LOBPCG
+labels_owned, n_comp = D.connected_components()
+u_dt   = D.nonlinear_solve(residual_fn, D.scatter(u0), jac_diag_fn=jac_diag_fn)
 
 # Tensor-mirror props:
 D.shape, D.ndim, D.dtype, D.device, D.is_square, D.is_cuda
@@ -133,7 +140,7 @@ D.sum(); D.mean(); D.max(); D.min(); D.norm("fro")
 
 # Persistence:
 D.save("path/")                              # per-rank shard + metadata.json
-D2 = DSparseTensor.load("path/", mesh)
+D2 = DSparseTensor.load("path/", mesh, device=D.device)
 ```
 
 ## Architecture

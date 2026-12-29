@@ -113,23 +113,34 @@ def _run(
     from torch_sla import DSparseTensor
     from torch_sla.distributed import gather_owned_to_global
 
-    # Known graph: 6 disjoint paths of 20 nodes -> 6 components.
-    num_blocks, block_size = 6, 20
+    # Known graph: 5 disjoint paths of 24 nodes -> 5 components (n = 120).
+    # With simple contiguous partitioning, components cross rank boundaries
+    # for all common world sizes in {2, 3, 4, 6, 8} so halo label exchange
+    # is genuinely exercised.
+    num_blocks, block_size = 5, 24
     n = num_blocks * block_size
     A = build_block_path_graph(num_blocks, block_size, device)
 
     mesh = init_device_mesh(mesh_device, (world_size,))
     D = DSparseTensor.partition(A, mesh, partition_method="simple")
 
+    part = D.spec.placement.partition
+    owned = part.owned_nodes.to(device=device, dtype=torch.int64)
+    local_halo = int(part.halo_nodes.numel())
+    local_neighbors = len(part.neighbor_partitions)
+    total_halo_t = torch.tensor([local_halo], dtype=torch.int64, device=device)
+    dist.all_reduce(total_halo_t, op=dist.ReduceOp.SUM)
+    total_halo = int(total_halo_t.item())
+
     # Distributed connected components -- collective; every rank runs it.
     labels_owned, num_components = D.connected_components()
 
     # Assemble the global label vector on every rank for the cross-check.
-    owned = D.spec.placement.partition.owned_nodes.to(device=device, dtype=torch.int64)
     labels_global = gather_owned_to_global(owned, labels_owned, n).cpu()
 
     print(
         f"[rank {rank}] device={device} owned={owned.numel()} "
+        f"halo_nodes={local_halo} neighbors={local_neighbors} "
         f"local_labels(min..max)="
         f"{int(labels_owned.min())}..{int(labels_owned.max())} "
         f"num_components={num_components}"
@@ -164,10 +175,15 @@ def _run(
 
         same_partition = bool(np.array_equal(canonical(ours), canonical(ref_labels)))
 
-        print(f"\n     distributed num_components = {num_components}")
+        print(f"\n     cross-rank halo endpoints  = {total_halo}")
+        print(f"     distributed num_components = {num_components}")
         print(f"     scipy       num_components = {ref_n}  (expected {num_blocks})")
         print(f"     induced partition matches scipy = {same_partition}")
 
+        if world_size > 1:
+            assert total_halo > 0, (
+                f"expected cross-rank halo edges for world_size={world_size}, got 0"
+            )
         assert num_components == ref_n == num_blocks, (
             f"component count mismatch: dist={num_components} "
             f"scipy={ref_n} expected={num_blocks}"

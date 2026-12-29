@@ -1,11 +1,17 @@
 #!/usr/bin/env python
 """Distributed ``DSparseTensor`` save / load round-trip.
 
-Each rank writes its own shard to ``OUT_DIR`` (defaults to
-``./distributed_save/``) and then reads it back. The reloaded tensor
-reproduces the original matvec. Rank 0 also writes a ``metadata.json``
-sidecar that single inspector processes can read via
+Each rank writes its own shard (``partition_<rank>.safetensors``) to
+``OUT_DIR`` (defaults to ``./distributed_save/``) and then reads it back.
+The reloaded tensor reproduces the original matvec. Rank 0 also writes a
+``metadata.json`` sidecar that single inspector processes can read via
 ``torch_sla.load_metadata`` / ``torch_sla.load_sparse_shard``.
+
+Directory handling: rank 0 creates ``OUT_DIR`` with ``exist_ok=True`` and
+removes only pre-existing ``metadata.json`` and ``partition_*.safetensors``
+files in ``OUT_DIR`` before writing so stale shards from an earlier run
+with a different world size are not left behind; unrelated files and
+subdirectories in ``OUT_DIR`` are preserved.
 
 Shared-filesystem requirement: rank 0 creates ``OUT_DIR`` and writes
 ``metadata.json``, which every rank reads during ``DSparseTensor.load``.
@@ -32,7 +38,6 @@ Run::
 
 import gc
 import os
-import shutil
 import time
 import torch
 import torch.distributed as dist
@@ -90,9 +95,14 @@ def _run(
         os.path.dirname(os.path.abspath(__file__)), "distributed_save"
     )
     if rank == 0:
-        if os.path.exists(out_dir):
-            shutil.rmtree(out_dir)
-        os.makedirs(out_dir)
+        os.makedirs(out_dir, exist_ok=True)
+        for name in os.listdir(out_dir):
+            if name == "metadata.json" or (
+                name.startswith("partition_") and name.endswith(".safetensors")
+            ):
+                path = os.path.join(out_dir, name)
+                if os.path.isfile(path):
+                    os.remove(path)
     dist.barrier()
 
     # Each rank persists its own shard.

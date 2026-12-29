@@ -8,10 +8,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **Runnable distributed examples for `connected_components` and `nonlinear_solve`:**
-  added `examples/distributed/distributed_connected_components.py` and
+  added `examples/distributed/distributed_connected_components.py` (with a
+  5×24 block-path layout that exercises cross-rank halo edges across common
+  world sizes and asserts positive halo endpoints for `world_size > 1`) and
   `examples/distributed/distributed_nonlinear_solve.py`, wired into
-  `examples/distributed/launch.sh` and documented in
-  `examples/distributed/README.md` and `docs/source/{,zh/}dsparse_tensor.rst`.
+  `examples/distributed/launch.sh`, documented in
+  `examples/distributed/README.md` (table and API-at-a-glance snippet) and
+  `docs/source/{,zh/}dsparse_tensor.rst`, and added
+  `examples/distributed/distributed_save/` to `.gitignore`.
 
 ### Changed
 
@@ -20,13 +24,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to auto-select NCCL + CUDA (pinning one GPU per `LOCAL_RANK` before
   `init_process_group`, failing early if `LOCAL_WORLD_SIZE` exceeds visible GPUs,
   and passing `device=device` to `DSparseTensor.load`) while falling back to
-  Gloo + CPU and preserving single-node loopback teardown. Added `OUT_DIR`
-  override to `distributed_persistence.py`, optional `RDZV_ENDPOINT` / `NNODES` /
-  `RDZV_ID` multi-node template flags to `examples/distributed/launch.sh` (with
-  per-example rendezvous IDs and loopback `GLOO_SOCKET_IFNAME` scoped to
-  single-node runs), fixed the `which="SM"` table entry in
-  `examples/distributed/README.md`, and aligned the distributed launch command in
-  the top-level `README.md`.
+  Gloo + CPU and preserving single-node loopback teardown. Updated
+  `distributed_persistence.py` with an `OUT_DIR` override that creates the
+  directory with `exist_ok=True` and removes only pre-existing `metadata.json`
+  and `partition_*.safetensors` files (preserving unrelated files); updated
+  `distributed_solve.py` to compute the relative residual norm in Shard(0)
+  space via `dist.all_reduce` (so non-divisible world sizes such as 3 and 6 do
+  not fail gathering uneven shards); added
+  optional `RDZV_ENDPOINT` / `NNODES` / `RDZV_ID` multi-node template
+  environment variables to `examples/distributed/launch.sh` (requiring `NNODES`
+  when `RDZV_ENDPOINT` is set, assigning per-example rendezvous IDs, and scoping
+  loopback `GLOO_SOCKET_IFNAME` to single-node runs); fixed `which="SM"` in
+  `examples/distributed/README.md` (table and API-at-a-glance snippet); and
+  aligned the distributed launch command in the top-level `README.md`.
 
 ## [0.5.2] - 2026-12-28
 
