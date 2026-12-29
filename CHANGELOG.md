@@ -31,17 +31,39 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `partition_*.safetensors` files (preserving unrelated files), asserts
   bit-for-bit equality of reloaded shard tensors, and checks matvec agreement
   within `1e-12` (accommodating ~`1e-15` CUDA SpMV reduction variance); updated
-  `distributed_solve.py` to compute the relative residual norm from the local
-  owned slices via `dist.all_reduce` as an example workaround for an existing
-  `torch-sla` library limitation (tracked separately: `full_tensor()` on the
-  result of DTensor arithmetic such as `b_dt - D @ x_dt` is not reliable yet
-  and fails on uneven shards; `torch_sla/` is unchanged in this PR); added
+  `distributed_solve.py` to compute the relative residual directly via
+  `(b_dt - D @ x_dt).full_tensor()`; added
   optional `RDZV_ENDPOINT` / `NNODES` / `RDZV_ID` multi-node template
   environment variables to `examples/distributed/launch.sh` (requiring `NNODES`
   when `RDZV_ENDPOINT` is set, assigning per-example rendezvous IDs, and scoping
   loopback `GLOO_SOCKET_IFNAME` to single-node runs); fixed `which="SM"` in
   `examples/distributed/README.md` (table and API-at-a-glance snippet); and
   aligned the distributed launch command in the top-level `README.md`.
+
+### Fixed
+
+- **Owned-shard `DTensor` arithmetic, `.shape`, and `.full_tensor()` on uneven
+  shards and non-monotone partitions (affects `0.5.2` and earlier):**
+  In `0.5.2` and earlier releases, `_OwnedShardDTensor` omitted the global
+  `shape` when wrapping local owned slices via `DTensor.from_local` (producing
+  wrong, rank-inconsistent `.shape` values whenever `n % world_size != 0`) and
+  did not override `__torch_dispatch__`, so any `DTensor` arithmetic (such as
+  `b_dt - D @ x_dt`, `b_dt + y_dt`, `2.0 * b_dt`, or `-x_dt`) stripped the
+  subclass to a plain `DTensor`. Calling `.full_tensor()` on that result either
+  aborted the process on uneven shards (`SIGABRT` in Gloo `op.nread ==
+  op.preamble.nbytes` or a collective size mismatch in NCCL) or silently
+  returned a rank-order permuted vector on non-monotone partitions (`rcb`,
+  `hilbert`, `metis`) even with equal shard sizes. `_OwnedShardDTensor` now
+  passes the true global `shape=(n_global,)` / `stride=(1,)` on every rank,
+  preserves its subclass and `owned_nodes` metadata across allowlisted
+  elementwise unary, binary, ternary, and in-place operations (validating
+  partition compatibility across operands as well as in `D @ x`, `solve`, and
+  `nonlinear_solve`), computes exact full-vector scalar reductions (`sum`,
+  `mean`, `norm`, `dot`, `vdot`, `min`, `max`, `prod`, `any`, `all`, `equal`,
+  `allclose`) across arbitrary uneven and empty shards, supports synchronous
+  `redistribute(placements=[Replicate()])`, and raises explicit errors
+  (`NotImplementedError`, `ValueError`, or `RuntimeError`) for layout-breaking
+  operations or mismatched partitions.
 
 ## [0.5.2] - 2026-12-28
 

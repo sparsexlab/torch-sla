@@ -174,7 +174,11 @@ def matmul_row_shard(D, x: Any) -> Any:
     """Row-sharded ``D @ x``. Pad owned -> local, halo exchange, local
     SpMV, slice back to owned-row range. Returns ``DTensor[Shard(0)]``
     if ``x`` is a DTensor, else a plain owned-row tensor."""
-    from .core import _is_dtensor, _wrap_owned_shard
+    from .core import (
+        _check_owned_shard_matches_partition,
+        _is_dtensor,
+        _wrap_owned_shard,
+    )
 
     partition = D._spec.placement.partition
     if partition is None:
@@ -182,7 +186,13 @@ def matmul_row_shard(D, x: Any) -> Any:
     num_owned = int(partition.owned_nodes.numel())
     num_local = int(partition.local_to_global.numel())
 
-    x_local = x.to_local() if _is_dtensor(x) else x
+    if _is_dtensor(x):
+        _check_owned_shard_matches_partition(
+            x, partition, D._spec.mesh, int(D._spec.global_shape[0]),
+            context="multiply DSparseTensor by owned-shard DTensor")
+        x_local = x.to_local()
+    else:
+        x_local = x
 
     if x_local.shape[0] == num_owned:
         x_padded = torch.zeros(num_local, dtype=x_local.dtype, device=x_local.device)

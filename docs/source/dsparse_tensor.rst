@@ -43,8 +43,21 @@ Scatter / gather move a global vector in and out of the sharded layout:
 
 .. code-block:: python
 
-   d = D.scatter(global_vec)     # global torch.Tensor -> DTensor[Shard(0)]
+   d = D.scatter(global_vec)     # global torch.Tensor -> owned-shard DTensor[Shard(0)]
    y = (D @ d).full_tensor()     # gather a sharded result back to global
+   r = (d - D @ d).full_tensor() # elementwise ops preserve owned-node order
+
+The owned-shard ``DTensor`` returned by ``scatter``, ``D @ x``, ``solve``, and
+``nonlinear_solve`` carries the partition's global ``owned_nodes`` map and the
+true global ``.shape`` on every rank. Elementwise arithmetic (binary ops with
+vectors from the same partition or scalars, unary ops, and in-place variants)
+preserves the owned-node layout so ``.full_tensor()`` reconstructs the vector
+in global node order for both uneven shard sizes and non-monotone partitions
+(``rcb`` / ``hilbert`` / ``metis``). Exact full-vector scalar reductions
+(``sum``, ``mean``, ``norm``, ``dot``, ``vdot``, ``min``, ``max``, ``prod``,
+``any``, ``all``) are also supported; operations that break the 1-D owned-node
+layout (reshapes, indexing, slicing, non-scalar reductions, or mixing vectors
+from different partitions) raise an explicit error.
 
 Distributed solves and the sugar API
 -------------------------------------

@@ -40,8 +40,18 @@ Scatter / gather 在全局向量与分片布局之间来回搬运:
 
 .. code-block:: python
 
-   d = D.scatter(global_vec)     # global torch.Tensor -> DTensor[Shard(0)]
+   d = D.scatter(global_vec)     # global torch.Tensor -> owned-shard DTensor[Shard(0)]
    y = (D @ d).full_tensor()     # gather a sharded result back to global
+   r = (d - D @ d).full_tensor() # elementwise ops preserve owned-node order
+
+``scatter``、``D @ x``、``solve`` 和 ``nonlinear_solve`` 返回的 owned-shard
+``DTensor`` 在每个 rank 上都携带分区的全局 ``owned_nodes`` 映射以及真实的全局
+``.shape``。逐元素运算（同一分区向量之间或与标量的二元运算、一元运算及原地运算）
+都会保留 owned-node 布局，因此即使在不均匀分片或非单调分区（``rcb`` /
+``hilbert`` / ``metis``）下，``.full_tensor()`` 也能按全局节点顺序还原向量。
+同时支持精确的全向量标量归约（``sum``、``mean``、``norm``、``dot``、``vdot``、
+``min``、``max``、``prod``、``any``、``all``）；任何破坏 1-D owned-node 布局的
+操作（reshape、索引、切片、非标量归约或混用不同分区的向量）都会明确报错。
 
 分布式求解与语法糖 API
 ----------------------

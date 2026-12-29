@@ -29,6 +29,7 @@ def gather_owned_to_global(
     owned: torch.Tensor,
     val: torch.Tensor,
     N_global: int,
+    group=None,
 ) -> torch.Tensor:
     """Gather per-rank ``(owned_index, value)`` pairs into a global vector.
 
@@ -64,12 +65,16 @@ def gather_owned_to_global(
         out[owned] = val
         return out
 
-    world = dist.get_world_size()
+    world = dist.get_world_size(group=group)
+    if world == 1:
+        out = torch.zeros(N_global, dtype=dtype, device=device)
+        out[owned] = val
+        return out
 
     # Gather sizes first so we know how much padding to drop later.
     size_local = torch.tensor([owned.numel()], dtype=torch.long, device=device)
     all_sizes_list = [torch.zeros_like(size_local) for _ in range(world)]
-    dist.all_gather(all_sizes_list, size_local)
+    dist.all_gather(all_sizes_list, size_local, group=group)
     all_sizes = torch.cat(all_sizes_list)  # (world,)
 
     max_n = int(all_sizes.max().item())
@@ -82,13 +87,30 @@ def gather_owned_to_global(
     val_pad[: val.numel()] = val
 
     all_idx_list = [torch.zeros_like(idx_pad) for _ in range(world)]
-    all_val_list = [torch.zeros_like(val_pad) for _ in range(world)]
-    dist.all_gather(all_idx_list, idx_pad)
-    dist.all_gather(all_val_list, val_pad)
+    dist.all_gather(all_idx_list, idx_pad, group=group)
+
+    # Complex and bool tensors have uneven support across NCCL/Gloo builds;
+    # gather them via real / uint8 views so every backend works identically.
+    if dtype.is_complex:
+        val_wire = torch.view_as_real(val_pad.resolve_conj().contiguous())
+        all_val_wire = [torch.zeros_like(val_wire) for _ in range(world)]
+        dist.all_gather(all_val_wire, val_wire, group=group)
+        big_val = torch.view_as_complex(
+            torch.stack(all_val_wire, dim=0).reshape(-1, 2)
+        )
+    elif dtype == torch.bool:
+        val_wire = val_pad.to(torch.uint8)
+        all_val_wire = [torch.zeros_like(val_wire) for _ in range(world)]
+        dist.all_gather(all_val_wire, val_wire, group=group)
+        big_val = torch.stack(all_val_wire, dim=0).reshape(-1).to(torch.bool)
+    else:
+        all_val_list = [torch.zeros_like(val_pad) for _ in range(world)]
+        dist.all_gather(all_val_list, val_pad, group=group)
+        big_val = torch.stack(all_val_list, dim=0).reshape(-1)
+
     # Stack -> (world, max_n), flatten to a contiguous (world*max_n,)
     # buffer suitable for the masked index_put_ below.
     big_idx = torch.stack(all_idx_list, dim=0).reshape(-1)
-    big_val = torch.stack(all_val_list, dim=0).reshape(-1)
 
     # Vectorised valid-position mask: position p on rank r is real iff
     # p < all_sizes[r]. Lay out as (world*max_n,) and compare elementwise.
