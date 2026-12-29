@@ -5,6 +5,44 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Runnable distributed examples for `connected_components` and `nonlinear_solve`:**
+  added `examples/distributed/distributed_connected_components.py` (using 5
+  disjoint path blocks of unequal sizes `(19, 23, 25, 26, 27)`, `n = 120`, so
+  components cross rank boundaries for every world size from `2` to `119`,
+  asserting positive halo endpoints for `world_size > 1`) and
+  `examples/distributed/distributed_nonlinear_solve.py`, wired into
+  `examples/distributed/launch.sh`, documented in
+  `examples/distributed/README.md` (table and API-at-a-glance snippet) and
+  `docs/source/{,zh/}dsparse_tensor.rst`, and added
+  `examples/distributed/distributed_save/` to `.gitignore`.
+
+### Changed
+
+- **Device-aware distributed examples and optional multi-node launch template:**
+  updated `examples/distributed/distributed_{matvec,solve,eigsh,persistence}.py`
+  to auto-select NCCL + CUDA (pinning one GPU per `LOCAL_RANK` before
+  `init_process_group`, failing early if `LOCAL_WORLD_SIZE` exceeds visible GPUs,
+  and passing `device=device` to `DSparseTensor.load`) while falling back to
+  Gloo + CPU and preserving single-node loopback teardown. Updated
+  `distributed_persistence.py` with an `OUT_DIR` override that creates the
+  directory with `exist_ok=True` and removes only pre-existing `metadata.json`
+  and `partition_*.safetensors` files (preserving unrelated files), asserts
+  bit-for-bit equality of reloaded shard tensors, and checks matvec agreement
+  within `1e-12` (accommodating ~`1e-15` CUDA SpMV reduction variance); updated
+  `distributed_solve.py` to compute the relative residual norm from the local
+  owned slices via `dist.all_reduce` as an example workaround for an existing
+  `torch-sla` library limitation (tracked separately: `full_tensor()` on the
+  result of DTensor arithmetic such as `b_dt - D @ x_dt` is not reliable yet
+  and fails on uneven shards; `torch_sla/` is unchanged in this PR); added
+  optional `RDZV_ENDPOINT` / `NNODES` / `RDZV_ID` multi-node template
+  environment variables to `examples/distributed/launch.sh` (requiring `NNODES`
+  when `RDZV_ENDPOINT` is set, assigning per-example rendezvous IDs, and scoping
+  loopback `GLOO_SOCKET_IFNAME` to single-node runs); fixed `which="SM"` in
+  `examples/distributed/README.md` (table and API-at-a-glance snippet); and
+  aligned the distributed launch command in the top-level `README.md`.
+
 ## [0.5.2] - 2026-12-28
 
 Patch release optimizing the PyTorch iterative backend: avoids rebuilding a

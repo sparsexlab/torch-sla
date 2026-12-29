@@ -62,6 +62,7 @@ results/
 
 # Example generated figures (regenerate by running examples)
 examples/figures/
+examples/distributed/distributed_save/
 figures/
 
 # Downloaded SuiteSparse matrices
