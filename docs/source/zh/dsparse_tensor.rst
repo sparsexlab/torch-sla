@@ -98,9 +98,13 @@ Scatter / gather 在全局向量与分片布局之间来回搬运:
 
 .. seealso::
 
-   :doc:`distributed_scaling` —— 如何用 ``torchrun`` 对分布式求解做弱 / 强 /
-   吞吐量扩展性基准、各指标的含义,以及如何扩展它。脚本:
-   ``benchmarks/distributed/scaling/distributed_solve_scaling.py``。
+   * :doc:`distributed_scaling` —— 如何用 ``torchrun`` 对分布式求解做弱 / 强 /
+     吞吐量扩展性基准、各指标的含义,以及如何扩展它。脚本:
+     ``benchmarks/distributed/scaling/distributed_solve_scaling.py``。
+   * **可运行示例**\ （``examples/distributed/``）—— 设备感知脚本（在 GPU 上自动选择
+     NCCL + CUDA，在 CPU 上回退至 Gloo），覆盖 ``matvec``、``solve``、``eigsh``、
+     ``persistence``、``connected_components`` 与 ``nonlinear_solve``，可通过
+     ``examples/distributed/launch.sh`` 启动。
 
 Halo 交换 SpMV
 --------------

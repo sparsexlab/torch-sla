@@ -105,10 +105,15 @@ eigenvalue or component labelling regardless of world size or partition method.
 
 .. seealso::
 
-   :doc:`distributed_scaling` -- how to benchmark weak / strong /
-   throughput scaling of the distributed solve with ``torchrun``, what
-   the metrics mean, and how to extend it. Script:
-   ``benchmarks/distributed/scaling/distributed_solve_scaling.py``.
+   * :doc:`distributed_scaling` -- how to benchmark weak / strong /
+     throughput scaling of the distributed solve with ``torchrun``, what
+     the metrics mean, and how to extend it. Script:
+     ``benchmarks/distributed/scaling/distributed_solve_scaling.py``.
+   * **Runnable examples** (``examples/distributed/``) -- device-aware
+     scripts (auto-selecting NCCL+CUDA on GPUs or Gloo on CPU) for
+     ``matvec``, ``solve``, ``eigsh``, ``persistence``,
+     ``connected_components``, and ``nonlinear_solve``, launched via
+     ``examples/distributed/launch.sh``.
 
 Halo-exchange SpMV
 ------------------

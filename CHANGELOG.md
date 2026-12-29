@@ -5,6 +5,29 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Runnable distributed examples for `connected_components` and `nonlinear_solve`:**
+  added `examples/distributed/distributed_connected_components.py` and
+  `examples/distributed/distributed_nonlinear_solve.py`, wired into
+  `examples/distributed/launch.sh` and documented in
+  `examples/distributed/README.md` and `docs/source/{,zh/}dsparse_tensor.rst`.
+
+### Changed
+
+- **Device-aware distributed examples and optional multi-node launch template:**
+  updated `examples/distributed/distributed_{matvec,solve,eigsh,persistence}.py`
+  to auto-select NCCL + CUDA (pinning one GPU per `LOCAL_RANK` before
+  `init_process_group`, failing early if `LOCAL_WORLD_SIZE` exceeds visible GPUs,
+  and passing `device=device` to `DSparseTensor.load`) while falling back to
+  Gloo + CPU and preserving single-node loopback teardown. Added `OUT_DIR`
+  override to `distributed_persistence.py`, optional `RDZV_ENDPOINT` / `NNODES` /
+  `RDZV_ID` multi-node template flags to `examples/distributed/launch.sh` (with
+  per-example rendezvous IDs and loopback `GLOO_SOCKET_IFNAME` scoped to
+  single-node runs), fixed the `which="SM"` table entry in
+  `examples/distributed/README.md`, and aligned the distributed launch command in
+  the top-level `README.md`.
+
 ## [0.5.2] - 2026-12-28
 
 Patch release optimizing the PyTorch iterative backend: avoids rebuilding a

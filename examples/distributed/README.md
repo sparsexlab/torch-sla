@@ -1,23 +1,65 @@
 # Distributed sparse tensor examples
 
 Multi-process distributed sparse linear algebra via `DSparseTensor` —
-row-sharded matvec, Krylov solves, LOBPCG eigsh, and persistence.
+row-sharded matvec, Krylov solves, LOBPCG eigsh, persistence, connected
+components, and nonlinear Newton solves.
 
-## Quick start
+## Quick start (single node)
 
 ```bash
 chmod +x launch.sh
 ./launch.sh all 4          # run every example with 4 procs (picks a free local port)
 
-# or one at a time (macOS: GLOO_SOCKET_IFNAME=lo0; Linux: GLOO_SOCKET_IFNAME=lo)
+# or one at a time (on CPU, also set GLOO_SOCKET_IFNAME=lo0 on macOS or lo on Linux)
 GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_matvec.py
 GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_solve.py
 GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_eigsh.py
 GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_persistence.py
+GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_connected_components.py
+GLOO_SOCKET_IFNAME=lo0 torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 distributed_nonlinear_solve.py
 ```
 
-The examples use `gloo` so they work on CPU-only machines. Swap to
-`nccl` (`dist.init_process_group(backend="nccl")`) for multi-GPU.
+Every script is **device-aware**: when CUDA is available, it pins one GPU per
+`LOCAL_RANK` (`torch.cuda.set_device`) before `init_process_group(backend="nccl")`
+and builds the `DeviceMesh` on `"cuda"`; otherwise it falls back to `gloo` on
+CPU. If `LOCAL_WORLD_SIZE` exceeds the visible GPU count, the script raises a
+`RuntimeError` immediately — pass `--nproc_per_node <= <ngpu>`, or set
+`CUDA_VISIBLE_DEVICES=""` to force CPU execution on a GPU host.
+
+## Multi-node template (untested)
+
+The commands below follow the standard `torchrun` `c10d` rendezvous pattern
+(see also `docs/source/distributed_scaling.rst` for NCCL cluster settings);
+they are provided as an untested template — multi-node execution has not been
+verified in CI. Run the **same** command on **every** node with a reachable
+`HEAD_NODE_IP:29500`:
+
+```bash
+# Example NCCL settings for a multi-node cluster:
+export NCCL_DEBUG=INFO          # print the transport NCCL selected
+export NCCL_SOCKET_IFNAME=eth0  # pin the NIC if auto-detect picks wrong
+export NCCL_IB_DISABLE=0        # keep InfiniBand on (1 forces TCP)
+
+# on EVERY node (e.g. 2 nodes × 4 GPUs = world size 8):
+torchrun \
+    --nnodes=2 --nproc_per_node=4 \
+    --rdzv-id=sla-matvec --rdzv-backend=c10d \
+    --rdzv-endpoint=HEAD_NODE_IP:29500 \
+    distributed_matvec.py
+```
+
+`launch.sh` exposes the same template when `RDZV_ENDPOINT` is set (giving each
+example a distinct `--rdzv-id` and omitting the single-node loopback
+`GLOO_SOCKET_IFNAME` export):
+
+```bash
+# on each node (for persistence, set OUT_DIR to a shared filesystem path):
+RDZV_ENDPOINT=HEAD_NODE_IP:29500 NNODES=2 ./launch.sh all 4
+```
+
+For `distributed_persistence.py`, rank 0 creates the output directory and
+writes `metadata.json` that every rank reads on load; set `OUT_DIR` to a
+directory on shared storage (e.g. NFS / Lustre) when running across nodes.
 
 > **Single-node Gloo note (macOS / Linux):**
 >
@@ -48,12 +90,14 @@ The examples use `gloo` so they work on CPU-only machines. Swap to
 
 ## Examples
 
-| File                          | Operation                       | Key API                                                  |
-|-------------------------------|---------------------------------|----------------------------------------------------------|
-| `distributed_matvec.py`       | `y = A @ x`                     | `DSparseTensor.partition` → `D.scatter` → `D @ x_dt`     |
-| `distributed_solve.py`        | `A x = b` (CG + Jacobi)         | `solve(D, b_dt)` under `SolverConfig`                    |
-| `distributed_eigsh.py`        | `A v = λ v` (LOBPCG)            | `D.eigsh(k, which="LM")`                                 |
-| `distributed_persistence.py`  | save → load → re-matvec         | `D.save(dir)` / `DSparseTensor.load(dir, mesh)`          |
+| File                                  | Operation                              | Key API                                                   |
+|---------------------------------------|----------------------------------------|-----------------------------------------------------------|
+| `distributed_matvec.py`               | `y = A @ x`                            | `DSparseTensor.partition` → `D.scatter` → `D @ x_dt`      |
+| `distributed_solve.py`                | `A x = b` (CG + Jacobi)                | `solve(D, b_dt)` under `SolverConfig`                     |
+| `distributed_eigsh.py`                | `A v = λ v` (LOBPCG)                   | `D.eigsh(k, which="SM")`                                  |
+| `distributed_persistence.py`          | save → load → re-matvec                | `D.save(dir)` / `DSparseTensor.load(dir, mesh, device=…)` |
+| `distributed_connected_components.py` | graph components                       | `D.connected_components()` → `(labels_owned, n_comp)`     |
+| `distributed_nonlinear_solve.py`      | `A u − λ exp(u) = 0` (Newton)          | `D.nonlinear_solve(residual_fn, u0, jac_diag_fn=...)`     |
 
 ## API at a glance
 
@@ -76,7 +120,7 @@ D = DSparseTensor.partition(A, mesh, partition_method="simple")  # or hilbert/me
 # Distributed ops:
 y_dt   = D @ D.scatter(x_global)            # matvec, returns DTensor[Shard(0)]
 x_dt   = solve(D, D.scatter(b))             # unified Krylov dispatch
-λ, V   = D.eigsh(k=5, which="LM")           # distributed LOBPCG
+λ, V   = D.eigsh(k=5, which="SM")           # distributed LOBPCG
 
 # Tensor-mirror props:
 D.shape, D.ndim, D.dtype, D.device, D.is_square, D.is_cuda

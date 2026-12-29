@@ -531,8 +531,10 @@ x = A.solve(b, backend="cudss", check_residual=1e-10, on_failure="fallback")
 - 500M DOF requires >140GB/GPU, exceeds H200 capacity
 
 ```bash
-# Run distributed solve with 4 GPUs
-torchrun --standalone --nproc_per_node=4 examples/distributed/distributed_solve.py
+# Run distributed solve on a single node (auto-selects NCCL+CUDA on GPUs, Gloo on CPU)
+./examples/distributed/launch.sh solve 4
+# or directly with explicit loopback rendezvous:
+torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=4 examples/distributed/distributed_solve.py
 ```
 
 ## API Reference
