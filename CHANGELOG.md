@@ -8,9 +8,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **Runnable distributed examples for `connected_components` and `nonlinear_solve`:**
-  added `examples/distributed/distributed_connected_components.py` (with a
-  5×24 block-path layout that exercises cross-rank halo edges across common
-  world sizes and asserts positive halo endpoints for `world_size > 1`) and
+  added `examples/distributed/distributed_connected_components.py` (using 5
+  disjoint path blocks of unequal sizes `(19, 23, 25, 26, 27)`, `n = 120`, so
+  components cross rank boundaries for every world size from `2` to `119`,
+  asserting positive halo endpoints for `world_size > 1`) and
   `examples/distributed/distributed_nonlinear_solve.py`, wired into
   `examples/distributed/launch.sh`, documented in
   `examples/distributed/README.md` (table and API-at-a-glance snippet) and
@@ -28,9 +29,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `distributed_persistence.py` with an `OUT_DIR` override that creates the
   directory with `exist_ok=True` and removes only pre-existing `metadata.json`
   and `partition_*.safetensors` files (preserving unrelated files); updated
-  `distributed_solve.py` to compute the relative residual norm in Shard(0)
-  space via `dist.all_reduce` (so non-divisible world sizes such as 3 and 6 do
-  not fail gathering uneven shards); added
+  `distributed_solve.py` to compute the relative residual norm from the local
+  owned slices via `dist.all_reduce` as an example workaround for an existing
+  `torch-sla` library limitation (tracked separately: `full_tensor()` on the
+  result of DTensor arithmetic such as `b_dt - D @ x_dt` is not reliable yet
+  and fails on uneven shards; `torch_sla/` is unchanged in this PR); added
   optional `RDZV_ENDPOINT` / `NNODES` / `RDZV_ID` multi-node template
   environment variables to `examples/distributed/launch.sh` (requiring `NNODES`
   when `RDZV_ENDPOINT` is set, assigning per-example rendezvous IDs, and scoping

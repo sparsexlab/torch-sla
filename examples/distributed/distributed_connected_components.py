@@ -65,30 +65,31 @@ def _init_distributed():
     return dist.get_rank(), dist.get_world_size(), device, mesh_device, backend
 
 
-def build_block_path_graph(num_blocks: int, block_size: int, device: torch.device):
-    """Symmetric adjacency of ``num_blocks`` disjoint path graphs.
+def build_block_path_graph(block_sizes, device: torch.device):
+    """Symmetric adjacency of disjoint path graphs with sizes ``block_sizes``.
 
-    Node ``b * block_size + i`` is connected to ``b * block_size + i + 1``
-    inside its block only. Each node also carries a self-loop so every
-    row is present (self-loops are ignored by connectivity but keep the
-    partition map well-defined). Returns a :class:`SparseTensor`.
+    Each block is a contiguous path graph with no edges to other blocks.
+    Each node also carries a self-loop so every row is present (self-loops
+    are ignored by connectivity but keep the partition map well-defined).
+    Returns a :class:`SparseTensor`.
     """
     from torch_sla import SparseTensor
 
     rows, cols = [], []
-    n = num_blocks * block_size
-    for b in range(num_blocks):
-        base = b * block_size
-        for i in range(block_size):
+    base = 0
+    for size in block_sizes:
+        for i in range(size):
             node = base + i
             rows.append(node)  # self-loop (diagonal)
             cols.append(node)
-            if i + 1 < block_size:
+            if i + 1 < size:
                 nxt = base + i + 1
                 rows.append(node)  # forward edge
                 cols.append(nxt)
                 rows.append(nxt)  # backward edge (undirected)
                 cols.append(node)
+        base += size
+    n = base
     row = torch.tensor(rows, dtype=torch.int64, device=device)
     col = torch.tensor(cols, dtype=torch.int64, device=device)
     val = torch.ones(row.numel(), dtype=torch.float64, device=device)
@@ -113,13 +114,13 @@ def _run(
     from torch_sla import DSparseTensor
     from torch_sla.distributed import gather_owned_to_global
 
-    # Known graph: 5 disjoint paths of 24 nodes -> 5 components (n = 120).
-    # With simple contiguous partitioning, components cross rank boundaries
-    # for all common world sizes in {2, 3, 4, 6, 8} so halo label exchange
-    # is genuinely exercised.
-    num_blocks, block_size = 5, 24
-    n = num_blocks * block_size
-    A = build_block_path_graph(num_blocks, block_size, device)
+    # Known graph: 5 disjoint path blocks of unequal sizes (n = 120).
+    # Unequal block sizes avoid aligning with contiguous simple partitions, so
+    # components cross rank boundaries for every world size from 2 to 119.
+    block_sizes = (19, 23, 25, 26, 27)
+    num_blocks = len(block_sizes)
+    n = sum(block_sizes)
+    A = build_block_path_graph(block_sizes, device)
 
     mesh = init_device_mesh(mesh_device, (world_size,))
     D = DSparseTensor.partition(A, mesh, partition_method="simple")

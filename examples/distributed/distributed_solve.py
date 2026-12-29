@@ -100,8 +100,11 @@ def _run(
     ):
         x_dt = solve(D, b_dt)
 
-    # Relative residual ||b - A x|| / ||b||, computed in Shard(0) space via
-    # all_reduce (avoids gathering uneven shards through plain DTensor.__sub__).
+    # Relative residual ||b - A x|| / ||b||, computed from the local owned
+    # slices via dist.all_reduce. This is an example workaround for an existing
+    # torch-sla library limitation (tracked separately): full_tensor() on the
+    # result of DTensor arithmetic such as (b_dt - D @ x_dt) is not reliable yet
+    # and fails on uneven shards.
     r_local = b_dt.to_local() - (D @ x_dt).to_local()
     b_local = b_dt.to_local()
     r_sq = (r_local * r_local).sum()
