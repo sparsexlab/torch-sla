@@ -18,8 +18,12 @@ shards laid out in rank order. That assumption breaks in two ways for
 
 :class:`_OwnedShardDTensor` carries ``_owned_nodes`` and ``_n_global``,
 sets the true global ``shape=(n_global,)`` / ``stride=(1,)`` on every
-rank, overrides ``full_tensor()`` and ``redistribute()``, and uses a
-strict allowlist in ``__torch_dispatch__``:
+rank, overrides ``full_tensor()`` and ``redistribute()``, and enforces a
+strict allowlist via ``__torch_function__`` (with ``__torch_dispatch__``
+as defense-in-depth). Overriding ``__torch_function__`` is essential
+because PyTorch 2.10's C++ DTensor fast path intercepts ``DTensor``
+subclasses before ``__torch_dispatch__`` is reached, whereas
+``__torch_function__`` runs consistently across PyTorch 2.0--2.16+:
 
 * **Elementwise unary / binary / ternary / in-place ops** execute on the
   rank-local owned slices and preserve the ``_OwnedShardDTensor``
@@ -35,7 +39,7 @@ strict allowlist in ``__torch_dispatch__``:
   concatenation, order-dependent ops, non-scalar reductions with
   ``keepdim=True``, cross-device moves, mixing with incompatible
   partitions or non-scalar plain tensors) fails loudly with a clear
-  ``NotImplementedError``, ``ValueError``, or ``TypeError``.
+  ``NotImplementedError``, ``ValueError``, or ``RuntimeError``.
 """
 
 from __future__ import annotations
@@ -148,13 +152,385 @@ def _collect_aten_ops(specs: Sequence[Tuple[str, str]]) -> frozenset:
     return frozenset(ops)
 
 
+def _collect_torch_funcs(
+    torch_names: Sequence[str] = (),
+    tensor_names: Sequence[str] = (),
+    extra: Sequence[Any] = (),
+) -> frozenset:
+    """Resolve Python-level ``torch.<name>`` and ``torch.Tensor.<name>``
+    callables, silently skipping any absent in the installed PyTorch build."""
+    funcs = []
+    for name in torch_names:
+        fn = getattr(torch, name, None)
+        if fn is not None:
+            funcs.append(fn)
+    for name in tensor_names:
+        fn = getattr(torch.Tensor, name, None)
+        if fn is not None:
+            funcs.append(fn)
+    for fn in extra:
+        if fn is not None:
+            funcs.append(fn)
+    return frozenset(funcs)
+
+
+def _collect_tensor_getters(prop_names: Sequence[str]) -> frozenset:
+    """Collect ``__get__`` method wrappers of read-only metadata descriptors
+    on ``torch.Tensor``."""
+    getters = []
+    for name in prop_names:
+        desc = getattr(torch.Tensor, name, None)
+        if desc is not None and hasattr(desc, "__get__"):
+            getters.append(desc.__get__)
+    return frozenset(getters)
+
+
 # ---------------------------------------------------------------------------
-# Strict allowlist of aten ops provably invariant to arbitrary vertex
-# permutations and arbitrary uneven shard sizes.
+# Strict allowlist of Python-level (__torch_function__) ops provably invariant
+# to arbitrary vertex permutations and arbitrary uneven shard sizes.
+# ---------------------------------------------------------------------------
+
+_TF_META_PASSTHROUGH = _collect_torch_funcs(
+    tensor_names=(
+        "size",
+        "numel",
+        "dim",
+        "ndimension",
+        "stride",
+        "is_contiguous",
+        "is_complex",
+        "is_floating_point",
+        "is_signed",
+        "element_size",
+        "get_device",
+        "is_pinned",
+        "is_shared",
+        "is_inference",
+        "is_set_to",
+        "__len__",
+        "__bool__",
+        "__format__",
+        "__hash__",
+    ),
+) | _collect_tensor_getters(
+    (
+        "shape",
+        "ndim",
+        "dtype",
+        "device",
+        "layout",
+        "requires_grad",
+        "grad",
+        "grad_fn",
+        "is_leaf",
+        "is_cuda",
+        "is_cpu",
+        "is_meta",
+        "is_mps",
+        "is_xpu",
+        "is_nested",
+        "is_sparse",
+        "is_sparse_csr",
+        "is_quantized",
+        "is_conj",
+        "is_neg",
+        "output_nr",
+        "retains_grad",
+        "names",
+    )
+)
+
+_ELEMENTWISE_COMMON_NAMES: Tuple[str, ...] = (
+    # Binary arithmetic
+    "add",
+    "sub",
+    "subtract",
+    "rsub",
+    "mul",
+    "multiply",
+    "div",
+    "divide",
+    "true_divide",
+    "floor_divide",
+    "remainder",
+    "fmod",
+    "pow",
+    "float_power",
+    "atan2",
+    "arctan2",
+    "hypot",
+    "copysign",
+    "xlogy",
+    "maximum",
+    "minimum",
+    "fmax",
+    "fmin",
+    # Ternary elementwise
+    "lerp",
+    "addcmul",
+    "addcdiv",
+    # Comparisons & predicates
+    "eq",
+    "ne",
+    "not_equal",
+    "lt",
+    "less",
+    "le",
+    "less_equal",
+    "gt",
+    "greater",
+    "ge",
+    "greater_equal",
+    "isclose",
+    "isnan",
+    "isinf",
+    "isposinf",
+    "isneginf",
+    "isfinite",
+    # Logical & bitwise
+    "logical_and",
+    "logical_or",
+    "logical_xor",
+    "logical_not",
+    "bitwise_and",
+    "bitwise_or",
+    "bitwise_xor",
+    "bitwise_not",
+    # Unary math & activations & clamping
+    "neg",
+    "negative",
+    "positive",
+    "abs",
+    "absolute",
+    "reciprocal",
+    "square",
+    "sqrt",
+    "rsqrt",
+    "sign",
+    "sgn",
+    "signbit",
+    "floor",
+    "ceil",
+    "trunc",
+    "fix",
+    "round",
+    "frac",
+    "exp",
+    "exp2",
+    "expm1",
+    "log",
+    "log2",
+    "log10",
+    "log1p",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "arcsin",
+    "acos",
+    "arccos",
+    "atan",
+    "arctan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "arcsinh",
+    "acosh",
+    "arccosh",
+    "atanh",
+    "arctanh",
+    "erf",
+    "erfc",
+    "erfinv",
+    "lgamma",
+    "sigmoid",
+    "relu",
+    "clamp",
+    "clip",
+    "clamp_min",
+    "clamp_max",
+    "nan_to_num",
+    # Complex unary
+    "conj",
+    "conj_physical",
+    "resolve_conj",
+    "angle",
+    # Copy / detach / contiguous
+    "clone",
+    "detach",
+)
+
+_TF_ELEMENTWISE_DUNDERS: Tuple[str, ...] = (
+    "__add__",
+    "__radd__",
+    "__sub__",
+    "__rsub__",
+    "__mul__",
+    "__rmul__",
+    "__truediv__",
+    "__rtruediv__",
+    "__div__",
+    "__rdiv__",
+    "__floordiv__",
+    "__rfloordiv__",
+    "__mod__",
+    "__rmod__",
+    "__pow__",
+    "__rpow__",
+    "__neg__",
+    "__pos__",
+    "__abs__",
+    "__invert__",
+    "__and__",
+    "__rand__",
+    "__or__",
+    "__ror__",
+    "__xor__",
+    "__rxor__",
+    "__eq__",
+    "__ne__",
+    "__lt__",
+    "__le__",
+    "__gt__",
+    "__ge__",
+)
+
+_TF_DTYPE_CAST_TENSOR_METHODS: Tuple[str, ...] = (
+    "float",
+    "double",
+    "half",
+    "bfloat16",
+    "cfloat",
+    "cdouble",
+    "chalf",
+    "int",
+    "long",
+    "short",
+    "char",
+    "byte",
+    "bool",
+    "contiguous",
+)
+
+_TF_DEVICE_GUARDED_FUNCS = _collect_torch_funcs(
+    torch_names=("zeros_like", "ones_like", "empty_like", "full_like"),
+    tensor_names=("to", "cpu", "cuda"),
+)
+
+_TF_ELEMENTWISE_FUNCS = _collect_torch_funcs(
+    torch_names=_ELEMENTWISE_COMMON_NAMES + ("zeros_like", "ones_like", "empty_like", "full_like"),
+    tensor_names=_ELEMENTWISE_COMMON_NAMES
+    + _TF_ELEMENTWISE_DUNDERS
+    + _TF_DTYPE_CAST_TENSOR_METHODS
+    + ("to", "cpu", "cuda"),
+    extra=(
+        getattr(torch.nn.functional, "relu", None),
+        getattr(torch.nn.functional, "gelu", None),
+        getattr(torch.nn.functional, "silu", None),
+        getattr(torch.nn.functional, "softplus", None),
+        getattr(torch.nn.functional, "sigmoid", None),
+    ),
+)
+
+_TF_INPLACE_FUNCS = _collect_torch_funcs(
+    tensor_names=(
+        "__iadd__",
+        "__isub__",
+        "__imul__",
+        "__itruediv__",
+        "__ifloordiv__",
+        "__imod__",
+        "__ipow__",
+        "__iand__",
+        "__ior__",
+        "__ixor__",
+        "add_",
+        "sub_",
+        "subtract_",
+        "mul_",
+        "multiply_",
+        "div_",
+        "divide_",
+        "true_divide_",
+        "floor_divide_",
+        "remainder_",
+        "fmod_",
+        "pow_",
+        "neg_",
+        "negative_",
+        "abs_",
+        "absolute_",
+        "reciprocal_",
+        "sqrt_",
+        "rsqrt_",
+        "exp_",
+        "exp2_",
+        "expm1_",
+        "log_",
+        "log2_",
+        "log10_",
+        "log1p_",
+        "sin_",
+        "cos_",
+        "tan_",
+        "asin_",
+        "acos_",
+        "atan_",
+        "sinh_",
+        "cosh_",
+        "tanh_",
+        "asinh_",
+        "acosh_",
+        "atanh_",
+        "erf_",
+        "erfc_",
+        "sigmoid_",
+        "relu_",
+        "clamp_",
+        "clip_",
+        "clamp_min_",
+        "clamp_max_",
+        "zero_",
+        "fill_",
+        "copy_",
+        "lerp_",
+        "addcmul_",
+        "addcdiv_",
+        "nan_to_num_",
+        "conj_physical_",
+        "detach_",
+    ),
+)
+
+_TF_SUM_FUNCS = _collect_torch_funcs(("sum",), ("sum",))
+_TF_MEAN_FUNCS = _collect_torch_funcs(("mean",), ("mean",))
+_TF_NORM_FUNCS = _collect_torch_funcs(
+    ("norm",),
+    ("norm",),
+    extra=(
+        getattr(torch.linalg, "norm", None),
+        getattr(torch.linalg, "vector_norm", None),
+    ),
+)
+_TF_DOT_FUNCS = _collect_torch_funcs(("dot",), ("dot",))
+_TF_VDOT_FUNCS = _collect_torch_funcs(("vdot",), ("vdot",))
+_TF_MATMUL_FUNCS = _collect_torch_funcs(("matmul",), ("matmul", "__matmul__"))
+_TF_MIN_FUNCS = _collect_torch_funcs(("min",), ("min",))
+_TF_MAX_FUNCS = _collect_torch_funcs(("max",), ("max",))
+_TF_AMIN_FUNCS = _collect_torch_funcs(("amin",), ("amin",))
+_TF_AMAX_FUNCS = _collect_torch_funcs(("amax",), ("amax",))
+_TF_PROD_FUNCS = _collect_torch_funcs(("prod",), ("prod",))
+_TF_ANY_FUNCS = _collect_torch_funcs(("any",), ("any",))
+_TF_ALL_FUNCS = _collect_torch_funcs(("all",), ("all",))
+_TF_EQUAL_FUNCS = _collect_torch_funcs(("equal",), ("equal",))
+_TF_ALLCLOSE_FUNCS = _collect_torch_funcs(("allclose",), ("allclose",))
+
+# ---------------------------------------------------------------------------
+# Matching aten-level allowlist (__torch_dispatch__ defense-in-depth).
 # ---------------------------------------------------------------------------
 
 _ELEMENTWISE_OP_SPECS: Tuple[Tuple[str, str], ...] = (
-    # Binary arithmetic
     ("add", "Tensor"),
     ("add", "Scalar"),
     ("sub", "Tensor"),
@@ -189,13 +565,11 @@ _ELEMENTWISE_OP_SPECS: Tuple[Tuple[str, str], ...] = (
     ("minimum", "default"),
     ("fmax", "default"),
     ("fmin", "default"),
-    # Ternary elementwise
     ("lerp", "Tensor"),
     ("lerp", "Scalar"),
     ("addcmul", "default"),
     ("addcdiv", "default"),
     ("where", "self"),
-    # Comparisons & predicates (elementwise -> bool _OwnedShardDTensor)
     ("eq", "Tensor"),
     ("eq", "Scalar"),
     ("ne", "Tensor"),
@@ -214,7 +588,6 @@ _ELEMENTWISE_OP_SPECS: Tuple[Tuple[str, str], ...] = (
     ("isposinf", "default"),
     ("isneginf", "default"),
     ("isfinite", "default"),
-    # Logical & bitwise
     ("logical_and", "default"),
     ("logical_or", "default"),
     ("logical_xor", "default"),
@@ -226,7 +599,6 @@ _ELEMENTWISE_OP_SPECS: Tuple[Tuple[str, str], ...] = (
     ("bitwise_xor", "Tensor"),
     ("bitwise_xor", "Scalar"),
     ("bitwise_not", "default"),
-    # Unary arithmetic / math / activation / clamping
     ("neg", "default"),
     ("positive", "default"),
     ("abs", "default"),
@@ -278,14 +650,12 @@ _ELEMENTWISE_OP_SPECS: Tuple[Tuple[str, str], ...] = (
     ("clamp_max", "default"),
     ("clamp_max", "Tensor"),
     ("nan_to_num", "default"),
-    # Complex unary
     ("_conj", "default"),
     ("conj_physical", "default"),
     ("resolve_conj", "default"),
     ("angle", "default"),
     ("real", "default"),
     ("imag", "default"),
-    # Copy / detach / alias / dtype cast / like-constructors
     ("clone", "default"),
     ("detach", "default"),
     ("alias", "default"),
@@ -400,9 +770,7 @@ def _check_reduction_dim_and_keepdim(func: Any, dim: Any, keepdim: bool) -> None
             )
 
 
-def _check_device_kwarg(func: Any, cur_device: torch.device, kwargs: dict) -> None:
-    """Reject cross-device moves on an owned-shard DTensor."""
-    target = kwargs.get("device")
+def _check_target_device(func: Any, cur_device: torch.device, target: Any) -> None:
     if target is None:
         return
     target_dev = torch.device(target)
@@ -417,6 +785,32 @@ def _check_device_kwarg(func: Any, cur_device: torch.device, kwargs: dict) -> No
             f"Call .full_tensor().to({target_dev!r}) or "
             f".to_local().to({target_dev!r}) instead."
         )
+
+
+def _check_device_for_tf(func: Any, cur_device: torch.device, args: tuple, kwargs: dict) -> None:
+    """Guard cross-device moves for ``to``, ``cpu``, ``cuda``, ``*_like``."""
+    if func is torch.Tensor.cpu:
+        _check_target_device(func, cur_device, "cpu")
+        return
+    if func is torch.Tensor.cuda:
+        dev_arg = args[1] if len(args) > 1 else kwargs.get("device", None)
+        if dev_arg is None:
+            _check_target_device(func, cur_device, "cuda")
+        elif isinstance(dev_arg, int):
+            _check_target_device(func, cur_device, torch.device("cuda", dev_arg))
+        else:
+            _check_target_device(func, cur_device, dev_arg)
+        return
+    if "device" in kwargs:
+        _check_target_device(func, cur_device, kwargs["device"])
+    if func is torch.Tensor.to:
+        for arg in args[1:]:
+            if isinstance(arg, (torch.device, str)):
+                _check_target_device(func, cur_device, arg)
+            elif isinstance(arg, int) and not isinstance(arg, bool):
+                _check_target_device(func, cur_device, torch.device("cuda", arg))
+            elif isinstance(arg, torch.Tensor):
+                _check_target_device(func, cur_device, arg.device)
 
 
 def _real_dtype_for_norm(dtype: torch.dtype) -> torch.dtype:
@@ -525,6 +919,173 @@ if DTENSOR_AVAILABLE and DTensor is not None:
             vec._local_tensor.device,
             context=context,
         )
+
+    def _compute_sum(
+        local: torch.Tensor,
+        mesh: Any,
+        dim: Any,
+        keepdim: bool,
+        dtype: Any,
+        func: Any,
+    ) -> DTensor:
+        _check_reduction_dim_and_keepdim(func, dim, keepdim)
+        local_sum = local.sum(dtype=dtype) if dtype is not None else local.sum()
+        return _wrap_replicated_scalar(_all_reduce_sum(local_sum, mesh), mesh)
+
+    def _compute_mean(
+        local: torch.Tensor,
+        mesh: Any,
+        n_global: int,
+        dim: Any,
+        keepdim: bool,
+        dtype: Any,
+        func: Any,
+    ) -> DTensor:
+        _check_reduction_dim_and_keepdim(func, dim, keepdim)
+        eff_dtype = dtype if dtype is not None else local.dtype
+        if not (eff_dtype.is_floating_point or eff_dtype.is_complex):
+            raise RuntimeError(
+                f"mean(): could not infer output dtype. Input dtype "
+                f"must be either a floating point or complex dtype. "
+                f"Got: {eff_dtype}"
+            )
+        if n_global == 0:
+            val = torch.tensor(float("nan"), dtype=eff_dtype, device=local.device)
+            return _wrap_replicated_scalar(val, mesh)
+        local_sum = local.sum(dtype=eff_dtype)
+        global_sum = _all_reduce_sum(local_sum, mesh)
+        return _wrap_replicated_scalar(global_sum / float(n_global), mesh)
+
+    def _compute_norm(
+        local: torch.Tensor,
+        mesh: Any,
+        n_global: int,
+        ord_val: Any,
+        dim: Any,
+        keepdim: bool,
+        dtype: Any,
+        func: Any,
+    ) -> DTensor:
+        _check_reduction_dim_and_keepdim(func, dim, keepdim)
+        if ord_val is None or ord_val == "fro":
+            p = 2.0
+        else:
+            p = float(ord_val)
+        if dtype is not None:
+            work = local.to(dtype)
+            out_dtype = _real_dtype_for_norm(dtype)
+        else:
+            work = local
+            out_dtype = _real_dtype_for_norm(local.dtype)
+        dev = work.device
+        if n_global == 0:
+            init_v = float("inf") if (p < 0 or p == float("-inf")) else 0.0
+            res = torch.tensor(init_v, dtype=out_dtype, device=dev)
+            return _wrap_replicated_scalar(res, mesh)
+        if p == 2.0:
+            if work.is_complex():
+                local_sq = (work.real * work.real + work.imag * work.imag).sum()
+            else:
+                local_sq = (work * work).sum()
+            res = _all_reduce_sum(local_sq, mesh).sqrt()
+        elif p == 1.0:
+            res = _all_reduce_sum(work.abs().sum(), mesh)
+        elif p == 0.0:
+            res = _all_reduce_sum((work != 0).sum().to(out_dtype), mesh)
+        elif math.isinf(p) and p > 0:
+            local_m = (
+                work.abs().max()
+                if work.numel() > 0
+                else torch.tensor(0.0, dtype=out_dtype, device=dev)
+            )
+            res = _all_reduce_op(local_m, dist.ReduceOp.MAX, mesh)
+        elif math.isinf(p) and p < 0:
+            local_m = (
+                work.abs().min()
+                if work.numel() > 0
+                else torch.tensor(float("inf"), dtype=out_dtype, device=dev)
+            )
+            res = _all_reduce_op(local_m, dist.ReduceOp.MIN, mesh)
+        else:
+            local_p = (
+                work.abs().pow(p).sum()
+                if work.numel() > 0
+                else torch.tensor(0.0, dtype=out_dtype, device=dev)
+            )
+            res = _all_reduce_sum(local_p, mesh).pow(1.0 / p)
+        return _wrap_replicated_scalar(res.to(out_dtype), mesh)
+
+    def _compute_minmax(
+        local: torch.Tensor,
+        mesh: Any,
+        n_global: int,
+        is_min: bool,
+        dim: Any,
+        keepdim: bool,
+        func: Any,
+    ) -> DTensor:
+        _check_reduction_dim_and_keepdim(func, dim, keepdim)
+        if local.is_complex():
+            raise RuntimeError(f"{func} is not implemented for complex tensors.")
+        if n_global == 0:
+            raise RuntimeError(
+                f"{func}: Expected reduction dim to be specified for " f"input.numel() == 0."
+            )
+        op = dist.ReduceOp.MIN if is_min else dist.ReduceOp.MAX
+        if local.dtype == torch.bool:
+            if local.numel() > 0:
+                val_i = int((local.min() if is_min else local.max()).item())
+            else:
+                val_i = 1 if is_min else 0
+            t = torch.tensor(val_i, dtype=torch.int64, device=local.device)
+            return _wrap_replicated_scalar(_all_reduce_op(t, op, mesh).to(torch.bool), mesh)
+        if local.numel() > 0:
+            local_ext = local.min() if is_min else local.max()
+        elif local.is_floating_point():
+            ident = float("inf") if is_min else float("-inf")
+            local_ext = torch.tensor(ident, dtype=local.dtype, device=local.device)
+        else:
+            info = torch.iinfo(local.dtype)
+            ident = info.max if is_min else info.min
+            local_ext = torch.tensor(ident, dtype=local.dtype, device=local.device)
+        return _wrap_replicated_scalar(_all_reduce_op(local_ext, op, mesh), mesh)
+
+    def _compute_prod(
+        local: torch.Tensor,
+        mesh: Any,
+        dim: Any,
+        keepdim: bool,
+        dtype: Any,
+        func: Any,
+    ) -> DTensor:
+        _check_reduction_dim_and_keepdim(func, dim, keepdim)
+        eff_dtype = dtype if dtype is not None else local.dtype
+        if eff_dtype.is_complex:
+            raise NotImplementedError(
+                "prod() on complex owned-shard DTensor is not supported; "
+                "call .full_tensor().prod() instead."
+            )
+        local_prod = local.prod(dtype=dtype) if dtype is not None else local.prod()
+        return _wrap_replicated_scalar(
+            _all_reduce_op(local_prod, dist.ReduceOp.PRODUCT, mesh), mesh
+        )
+
+    def _compute_any_all(
+        local: torch.Tensor,
+        mesh: Any,
+        is_any: bool,
+        dim: Any,
+        keepdim: bool,
+        func: Any,
+    ) -> DTensor:
+        _check_reduction_dim_and_keepdim(func, dim, keepdim)
+        if local.numel() > 0:
+            flag_val = int((local.any() if is_any else local.all()).item())
+        else:
+            flag_val = 0 if is_any else 1
+        t = torch.tensor(flag_val, dtype=torch.int64, device=local.device)
+        op = dist.ReduceOp.MAX if is_any else dist.ReduceOp.MIN
+        return _wrap_replicated_scalar(_all_reduce_op(t, op, mesh).to(torch.bool), mesh)
 
     class _OwnedShardDTensor(DTensor):
         """``DTensor[Shard(0)]`` carrying irregular ``owned_nodes`` metadata.
@@ -672,298 +1233,339 @@ if DTENSOR_AVAILABLE and DTensor is not None:
             return arg
 
         @classmethod
-        def _dispatch_reduction(
+        def _run_elementwise(
             cls,
             func: Any,
             ref: "_OwnedShardDTensor",
             args: tuple,
             kwargs: dict,
-        ) -> Any:
-            mesh = ref._spec.mesh
-            local = ref._local_tensor
-            n_global = ref._n_global
-
-            # --- sum ---
-            if func in _SUM_OPS:
-                dim = args[1] if len(args) > 1 else kwargs.get("dim", None)
-                keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-                dtype = kwargs.get("dtype", None)
-                _check_reduction_dim_and_keepdim(func, dim, keepdim)
-                local_sum = local.sum(dtype=dtype) if dtype is not None else local.sum()
-                global_sum = _all_reduce_sum(local_sum, mesh)
-                return _wrap_replicated_scalar(global_sum, mesh)
-
-            # --- mean ---
-            if func in _MEAN_OPS:
-                dim = args[1] if len(args) > 1 else kwargs.get("dim", None)
-                keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-                dtype = kwargs.get("dtype", None)
-                _check_reduction_dim_and_keepdim(func, dim, keepdim)
-                eff_dtype = dtype if dtype is not None else local.dtype
-                if not (eff_dtype.is_floating_point or eff_dtype.is_complex):
-                    raise RuntimeError(
-                        f"mean(): could not infer output dtype. Input dtype "
-                        f"must be either a floating point or complex dtype. "
-                        f"Got: {eff_dtype}"
-                    )
-                if n_global == 0:
-                    val = torch.tensor(float("nan"), dtype=eff_dtype, device=local.device)
-                    return _wrap_replicated_scalar(val, mesh)
-                local_sum = local.sum(dtype=eff_dtype)
-                global_sum = _all_reduce_sum(local_sum, mesh)
-                global_mean = global_sum / float(n_global)
-                return _wrap_replicated_scalar(global_mean, mesh)
-
-            # --- linalg_vector_norm / norm ---
-            if func in _NORM_OPS:
-                if func is getattr(torch.ops.aten.linalg_vector_norm, "default", None):
-                    ord_val = args[1] if len(args) > 1 else kwargs.get("ord", 2.0)
-                    dim = args[2] if len(args) > 2 else kwargs.get("dim", None)
-                    keepdim = bool(args[3]) if len(args) > 3 else bool(kwargs.get("keepdim", False))
-                    dtype = kwargs.get("dtype", None)
-                else:
-                    ord_val = args[1] if len(args) > 1 else kwargs.get("p", 2.0)
-                    if ord_val is None:
-                        ord_val = 2.0
-                    dim = args[2] if len(args) > 2 else kwargs.get("dim", None)
-                    keepdim = bool(args[3]) if len(args) > 3 else bool(kwargs.get("keepdim", False))
-                    dtype = kwargs.get("dtype", None)
-                _check_reduction_dim_and_keepdim(func, dim, keepdim)
-                p = float(ord_val)
-                if dtype is not None:
-                    work = local.to(dtype)
-                    out_dtype = _real_dtype_for_norm(dtype)
-                else:
-                    work = local
-                    out_dtype = _real_dtype_for_norm(local.dtype)
-                dev = work.device
-                if n_global == 0:
-                    init_v = float("inf") if (p < 0 or p == float("-inf")) else 0.0
-                    res = torch.tensor(init_v, dtype=out_dtype, device=dev)
-                    return _wrap_replicated_scalar(res, mesh)
-                if p == 2.0:
-                    if work.is_complex():
-                        local_sq = (work.real * work.real + work.imag * work.imag).sum()
-                    else:
-                        local_sq = (work * work).sum()
-                    res = _all_reduce_sum(local_sq, mesh).sqrt()
-                elif p == 1.0:
-                    local_s = work.abs().sum()
-                    res = _all_reduce_sum(local_s, mesh)
-                elif p == 0.0:
-                    local_c = (work != 0).sum().to(out_dtype)
-                    res = _all_reduce_sum(local_c, mesh)
-                elif math.isinf(p) and p > 0:
-                    local_m = (
-                        work.abs().max()
-                        if work.numel() > 0
-                        else torch.tensor(0.0, dtype=out_dtype, device=dev)
-                    )
-                    res = _all_reduce_op(local_m, dist.ReduceOp.MAX, mesh)
-                elif math.isinf(p) and p < 0:
-                    local_m = (
-                        work.abs().min()
-                        if work.numel() > 0
-                        else torch.tensor(float("inf"), dtype=out_dtype, device=dev)
-                    )
-                    res = _all_reduce_op(local_m, dist.ReduceOp.MIN, mesh)
-                else:
-                    local_p = (
-                        work.abs().pow(p).sum()
-                        if work.numel() > 0
-                        else torch.tensor(0.0, dtype=out_dtype, device=dev)
-                    )
-                    res = _all_reduce_sum(local_p, mesh).pow(1.0 / p)
-                return _wrap_replicated_scalar(res.to(out_dtype), mesh)
-
-            # --- dot / vdot ---
-            if func in _DOT_OPS:
-                a_arg, b_arg = args[0], args[1]
-                if not (
-                    isinstance(a_arg, _OwnedShardDTensor) and isinstance(b_arg, _OwnedShardDTensor)
-                ):
-                    raise RuntimeError(
-                        f"Operation {func} requires both operands to be "
-                        f"owned-shard DTensors with matching partitions."
-                    )
-                _check_compatible_owned_shards(a_arg, b_arg)
-                local_dot = func(a_arg._local_tensor, b_arg._local_tensor)
-                global_dot = _all_reduce_sum(local_dot, mesh)
-                return _wrap_replicated_scalar(global_dot, mesh)
-
-            # --- min / amin / max / amax ---
-            if func in _MIN_OPS or func in _MAX_OPS:
-                is_min = func in _MIN_OPS
-                dim = args[1] if len(args) > 1 else kwargs.get("dim", None)
-                keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-                _check_reduction_dim_and_keepdim(func, dim, keepdim)
-                if local.is_complex():
-                    raise RuntimeError(f"{func} is not implemented for complex tensors.")
-                if n_global == 0:
-                    raise RuntimeError(
-                        f"{func}: Expected reduction dim to be specified for "
-                        f"input.numel() == 0."
-                    )
-                op = dist.ReduceOp.MIN if is_min else dist.ReduceOp.MAX
-                if local.dtype == torch.bool:
-                    if local.numel() > 0:
-                        val_i = int((local.min() if is_min else local.max()).item())
-                    else:
-                        val_i = 1 if is_min else 0
-                    t = torch.tensor(val_i, dtype=torch.int64, device=local.device)
-                    res = _all_reduce_op(t, op, mesh).to(torch.bool)
-                    return _wrap_replicated_scalar(res, mesh)
-                if local.numel() > 0:
-                    local_ext = local.min() if is_min else local.max()
-                elif local.is_floating_point():
-                    ident = float("inf") if is_min else float("-inf")
-                    local_ext = torch.tensor(ident, dtype=local.dtype, device=local.device)
-                else:
-                    info = torch.iinfo(local.dtype)
-                    ident = info.max if is_min else info.min
-                    local_ext = torch.tensor(ident, dtype=local.dtype, device=local.device)
-                res = _all_reduce_op(local_ext, op, mesh)
-                return _wrap_replicated_scalar(res, mesh)
-
-            # --- prod ---
-            if func in _PROD_OPS:
-                dim = args[1] if len(args) > 1 else kwargs.get("dim", None)
-                keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-                dtype = kwargs.get("dtype", None)
-                _check_reduction_dim_and_keepdim(func, dim, keepdim)
-                eff_dtype = dtype if dtype is not None else local.dtype
-                if eff_dtype.is_complex:
-                    raise NotImplementedError(
-                        "prod() on complex owned-shard DTensor is not "
-                        "supported; call .full_tensor().prod() instead."
-                    )
-                local_prod = local.prod(dtype=dtype) if dtype is not None else local.prod()
-                res = _all_reduce_op(local_prod, dist.ReduceOp.PRODUCT, mesh)
-                return _wrap_replicated_scalar(res, mesh)
-
-            # --- any / all ---
-            if func in _ANY_OPS or func in _ALL_OPS:
-                is_any = func in _ANY_OPS
-                dim = args[1] if len(args) > 1 else kwargs.get("dim", None)
-                keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-                _check_reduction_dim_and_keepdim(func, dim, keepdim)
-                if local.numel() > 0:
-                    flag_val = int((local.any() if is_any else local.all()).item())
-                else:
-                    flag_val = 0 if is_any else 1
-                t = torch.tensor(flag_val, dtype=torch.int64, device=local.device)
-                op = dist.ReduceOp.MAX if is_any else dist.ReduceOp.MIN
-                res = _all_reduce_op(t, op, mesh).to(torch.bool)
-                return _wrap_replicated_scalar(res, mesh)
-
-            # --- equal / allclose (returns Python bool) ---
-            if func in _BOOL_COMPARE_OPS:
-                a_arg, b_arg = args[0], args[1]
-                if not (
-                    isinstance(a_arg, _OwnedShardDTensor) and isinstance(b_arg, _OwnedShardDTensor)
-                ):
-                    raise RuntimeError(
-                        f"Operation {func} requires both operands to be "
-                        f"owned-shard DTensors with matching partitions."
-                    )
-                _check_compatible_owned_shards(a_arg, b_arg)
-                local_ok = bool(
-                    func(
-                        a_arg._local_tensor,
-                        b_arg._local_tensor,
-                        *args[2:],
-                        **kwargs,
-                    )
+        ) -> "_OwnedShardDTensor":
+            if "out" in kwargs and kwargs["out"] is not None:
+                raise NotImplementedError(
+                    f"Operation {func} with out= is not supported on " f"owned-shard DTensor."
                 )
-                if not _is_distributed_mesh(mesh):
-                    return local_ok
-                flag = torch.tensor(
-                    1 if local_ok else 0,
-                    dtype=torch.int64,
-                    device=local.device,
+            unwrapped_args = tree_map(lambda x: cls._unwrap_arg(x, ref, func), args)
+            unwrapped_kwargs = tree_map(lambda x: cls._unwrap_arg(x, ref, func), kwargs)
+            out_local = func(*unwrapped_args, **unwrapped_kwargs)
+            if (
+                not isinstance(out_local, torch.Tensor)
+                or out_local.ndim != 1
+                or out_local.shape != ref._local_tensor.shape
+            ):
+                got_desc = (
+                    tuple(out_local.shape)
+                    if isinstance(out_local, torch.Tensor)
+                    else type(out_local).__name__
                 )
-                res = _all_reduce_op(flag, dist.ReduceOp.MIN, mesh)
-                return bool(res.item() == 1)
-
-            return None
+                raise NotImplementedError(
+                    f"Operation {func} produced local shape {got_desc}, "
+                    f"expected {tuple(ref._local_tensor.shape)} for "
+                    f"owned-shard DTensor."
+                )
+            return cls._wrap(
+                out_local,
+                ref._spec.mesh,
+                ref._owned_nodes,
+                ref._n_global,
+            )
 
         @classmethod
-        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):  # type: ignore[override]
-            kwargs = {} if kwargs is None else dict(kwargs)
+        def _run_inplace(cls, func: Any, args: tuple, kwargs: dict) -> "_OwnedShardDTensor":
+            target = args[0]
+            if not isinstance(target, _OwnedShardDTensor):
+                raise RuntimeError(
+                    f"In-place operation {func} requires an owned-shard "
+                    f"DTensor target, got {type(target).__name__}."
+                )
+            if "out" in kwargs and kwargs["out"] is not None:
+                raise NotImplementedError(
+                    f"Operation {func} with out= is not supported on " f"owned-shard DTensor."
+                )
+            unwrapped_args = tree_map(lambda x: cls._unwrap_arg(x, target, func), args)
+            unwrapped_kwargs = tree_map(lambda x: cls._unwrap_arg(x, target, func), kwargs)
+            func(*unwrapped_args, **unwrapped_kwargs)
+            return target
 
-            # Locate the reference _OwnedShardDTensor anywhere in args/kwargs.
-            flat_inputs, _ = tree_flatten((args, kwargs))
+        @classmethod
+        def _run_dot(
+            cls,
+            func: Any,
+            local_fn: Any,
+            mesh: Any,
+            args: tuple,
+            kwargs: dict,
+        ) -> DTensor:
+            if "out" in kwargs and kwargs["out"] is not None:
+                raise NotImplementedError(
+                    f"Operation {func} with out= is not supported on " f"owned-shard DTensor."
+                )
+            if len(args) != 2:
+                raise NotImplementedError(
+                    f"Operation {func} is only supported for two 1-D " f"owned-shard DTensors."
+                )
+            a_arg, b_arg = args[0], args[1]
+            if not (
+                isinstance(a_arg, _OwnedShardDTensor) and isinstance(b_arg, _OwnedShardDTensor)
+            ):
+                raise RuntimeError(
+                    f"Operation {func} requires both operands to be "
+                    f"owned-shard DTensors with matching partitions."
+                )
+            _check_compatible_owned_shards(a_arg, b_arg)
+            local_dot = local_fn(a_arg._local_tensor, b_arg._local_tensor)
+            return _wrap_replicated_scalar(_all_reduce_sum(local_dot, mesh), mesh)
+
+        @classmethod
+        def _run_bool_compare(
+            cls,
+            func: Any,
+            local_fn: Any,
+            mesh: Any,
+            args: tuple,
+            kwargs: dict,
+        ) -> bool:
+            a_arg, b_arg = args[0], args[1]
+            if not (
+                isinstance(a_arg, _OwnedShardDTensor) and isinstance(b_arg, _OwnedShardDTensor)
+            ):
+                raise RuntimeError(
+                    f"Operation {func} requires both operands to be "
+                    f"owned-shard DTensors with matching partitions."
+                )
+            _check_compatible_owned_shards(a_arg, b_arg)
+            local_ok = bool(
+                local_fn(
+                    a_arg._local_tensor,
+                    b_arg._local_tensor,
+                    *args[2:],
+                    **kwargs,
+                )
+            )
+            if not _is_distributed_mesh(mesh):
+                return local_ok
+            flag = torch.tensor(
+                1 if local_ok else 0,
+                dtype=torch.int64,
+                device=a_arg._local_tensor.device,
+            )
+            return bool(_all_reduce_op(flag, dist.ReduceOp.MIN, mesh).item() == 1)
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):  # type: ignore[override]
+            kw = {} if kwargs is None else dict(kwargs)
+
+            # Fast passthrough for read-only metadata / descriptors.
+            if func in _TF_META_PASSTHROUGH:
+                return torch._C._disabled_torch_function_impl(func, types, args, kw)
+
+            flat_inputs, _ = tree_flatten((args, kw))
             ref: Optional[_OwnedShardDTensor] = None
             for item in flat_inputs:
                 if isinstance(item, _OwnedShardDTensor):
                     ref = item
                     break
             if ref is None:
-                return super().__torch_dispatch__(func, types, args, kwargs)
+                return torch._C._disabled_torch_function_impl(func, types, args, kw)
+
+            mesh = ref._spec.mesh
+            local = ref._local_tensor
+            n_global = ref._n_global
 
             # 1. Exact full-vector scalar reductions.
-            if (
-                func in _SUM_OPS
-                or func in _MEAN_OPS
-                or func in _NORM_OPS
-                or func in _DOT_OPS
-                or func in _MIN_OPS
-                or func in _MAX_OPS
-                or func in _PROD_OPS
-                or func in _ANY_OPS
-                or func in _ALL_OPS
-                or func in _BOOL_COMPARE_OPS
-            ):
-                return cls._dispatch_reduction(func, ref, args, kwargs)
+            if func in _TF_SUM_FUNCS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_sum(local, mesh, dim, keepdim, kw.get("dtype", None), func)
 
-            # 2. In-place elementwise ops (mutate args[0]._local_tensor in place).
-            if func in _INPLACE_OPS:
-                target = args[0]
-                if not isinstance(target, _OwnedShardDTensor):
-                    raise RuntimeError(
-                        f"In-place operation {func} requires an owned-shard "
-                        f"DTensor target, got {type(target).__name__}."
-                    )
-                if "out" in kwargs:
-                    raise NotImplementedError(
-                        f"Operation {func} with out= is not supported on " f"owned-shard DTensor."
-                    )
-                unwrapped_args = tree_map(lambda x: cls._unwrap_arg(x, target, func), args)
-                unwrapped_kwargs = tree_map(lambda x: cls._unwrap_arg(x, target, func), kwargs)
-                func(*unwrapped_args, **unwrapped_kwargs)
-                return target
-
-            # 3. Out-of-place elementwise unary / binary / ternary ops.
-            if func in _ELEMENTWISE_OPS:
-                if "out" in kwargs:
-                    raise NotImplementedError(
-                        f"Operation {func} with out= is not supported on " f"owned-shard DTensor."
-                    )
-                if func in _DEVICE_GUARDED_OPS:
-                    _check_device_kwarg(func, ref._local_tensor.device, kwargs)
-                unwrapped_args = tree_map(lambda x: cls._unwrap_arg(x, ref, func), args)
-                unwrapped_kwargs = tree_map(lambda x: cls._unwrap_arg(x, ref, func), kwargs)
-                out_local = func(*unwrapped_args, **unwrapped_kwargs)
-                if (
-                    not isinstance(out_local, torch.Tensor)
-                    or out_local.ndim != 1
-                    or out_local.shape != ref._local_tensor.shape
-                ):
-                    raise NotImplementedError(
-                        f"Operation {func} produced local shape "
-                        f"{tuple(out_local.shape) if isinstance(out_local, torch.Tensor) else type(out_local).__name__}, "
-                        f"expected {tuple(ref._local_tensor.shape)} for "
-                        f"owned-shard DTensor."
-                    )
-                return cls._wrap(
-                    out_local,
-                    ref._spec.mesh,
-                    ref._owned_nodes,
-                    ref._n_global,
+            if func in _TF_MEAN_FUNCS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_mean(
+                    local,
+                    mesh,
+                    n_global,
+                    dim,
+                    keepdim,
+                    kw.get("dtype", None),
+                    func,
                 )
 
-            # 4. Everything else fails loudly instead of silently stripping the
-            #    subclass or running uniform-chunk DTensor collectives.
+            if func in _TF_NORM_FUNCS:
+                if func in (
+                    getattr(torch.linalg, "norm", None),
+                    getattr(torch.linalg, "vector_norm", None),
+                ):
+                    ord_val = args[1] if len(args) > 1 else kw.get("ord", None)
+                    dim = args[2] if len(args) > 2 else kw.get("dim", None)
+                    keepdim = bool(args[3]) if len(args) > 3 else bool(kw.get("keepdim", False))
+                else:
+                    ord_val = args[1] if len(args) > 1 else kw.get("p", None)
+                    dim = args[2] if len(args) > 2 else kw.get("dim", None)
+                    keepdim = bool(args[3]) if len(args) > 3 else bool(kw.get("keepdim", False))
+                return _compute_norm(
+                    local,
+                    mesh,
+                    n_global,
+                    ord_val,
+                    dim,
+                    keepdim,
+                    kw.get("dtype", None),
+                    func,
+                )
+
+            if func in _TF_DOT_FUNCS or func in _TF_MATMUL_FUNCS:
+                return cls._run_dot(func, torch.dot, mesh, args, kw)
+
+            if func in _TF_VDOT_FUNCS:
+                return cls._run_dot(func, torch.vdot, mesh, args, kw)
+
+            if func in _TF_MIN_FUNCS or func in _TF_MAX_FUNCS:
+                is_min = func in _TF_MIN_FUNCS
+                if len(args) == 2 and isinstance(args[1], torch.Tensor):
+                    elem_fn = torch.minimum if is_min else torch.maximum
+                    return cls._run_elementwise(elem_fn, ref, args, kw)
+                if len(args) > 1 or "dim" in kw or "keepdim" in kw:
+                    raise NotImplementedError(
+                        f"Operation {func} with dim=... returns positional "
+                        f"indices and is not supported on owned-shard DTensor; "
+                        f"use amin()/amax() for values or call .full_tensor() "
+                        f"first."
+                    )
+                return _compute_minmax(local, mesh, n_global, is_min, None, False, func)
+
+            if func in _TF_AMIN_FUNCS or func in _TF_AMAX_FUNCS:
+                is_min = func in _TF_AMIN_FUNCS
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_minmax(local, mesh, n_global, is_min, dim, keepdim, func)
+
+            if func in _TF_PROD_FUNCS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_prod(local, mesh, dim, keepdim, kw.get("dtype", None), func)
+
+            if func in _TF_ANY_FUNCS or func in _TF_ALL_FUNCS:
+                is_any = func in _TF_ANY_FUNCS
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_any_all(local, mesh, is_any, dim, keepdim, func)
+
+            if func in _TF_EQUAL_FUNCS:
+                return cls._run_bool_compare(func, torch.equal, mesh, args, kw)
+
+            if func in _TF_ALLCLOSE_FUNCS:
+                return cls._run_bool_compare(func, torch.allclose, mesh, args, kw)
+
+            # 2. 3-argument torch.where(cond, x, y) (1-arg returns indices -> reject).
+            if func is torch.where or func is torch.Tensor.where:
+                if func is torch.where and len(args) == 1 and not kw:
+                    raise NotImplementedError(
+                        "1-argument torch.where(condition) returns indices "
+                        "and is not supported on owned-shard DTensor. Call "
+                        ".full_tensor() first."
+                    )
+                return cls._run_elementwise(func, ref, args, kw)
+
+            # 3. In-place elementwise ops.
+            if func in _TF_INPLACE_FUNCS:
+                return cls._run_inplace(func, args, kw)
+
+            # 4. Out-of-place elementwise / copy / cast / like-constructors.
+            if func in _TF_ELEMENTWISE_FUNCS:
+                if func in _TF_DEVICE_GUARDED_FUNCS:
+                    _check_device_for_tf(func, local.device, args, kw)
+                return cls._run_elementwise(func, ref, args, kw)
+
+            # 5. Everything else fails loudly.
+            raise NotImplementedError(
+                f"Operation {func} is not supported on owned-shard DTensor "
+                f"(global shape {tuple(ref.shape)}): the result would not "
+                f"preserve the 1-D owned-node partition layout or depends on "
+                f"global node ordering. Call .full_tensor() first for global "
+                f"operations, or .to_local() for rank-local operations."
+            )
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):  # type: ignore[override]
+            kw = {} if kwargs is None else dict(kwargs)
+
+            flat_inputs, _ = tree_flatten((args, kw))
+            ref: Optional[_OwnedShardDTensor] = None
+            for item in flat_inputs:
+                if isinstance(item, _OwnedShardDTensor):
+                    ref = item
+                    break
+            if ref is None:
+                return super().__torch_dispatch__(func, types, args, kw)
+
+            mesh = ref._spec.mesh
+            local = ref._local_tensor
+            n_global = ref._n_global
+
+            if func in _SUM_OPS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_sum(local, mesh, dim, keepdim, kw.get("dtype", None), func)
+            if func in _MEAN_OPS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_mean(
+                    local,
+                    mesh,
+                    n_global,
+                    dim,
+                    keepdim,
+                    kw.get("dtype", None),
+                    func,
+                )
+            if func in _NORM_OPS:
+                if func is getattr(torch.ops.aten.linalg_vector_norm, "default", None):
+                    ord_val = args[1] if len(args) > 1 else kw.get("ord", 2.0)
+                else:
+                    ord_val = args[1] if len(args) > 1 else kw.get("p", 2.0)
+                dim = args[2] if len(args) > 2 else kw.get("dim", None)
+                keepdim = bool(args[3]) if len(args) > 3 else bool(kw.get("keepdim", False))
+                return _compute_norm(
+                    local,
+                    mesh,
+                    n_global,
+                    ord_val,
+                    dim,
+                    keepdim,
+                    kw.get("dtype", None),
+                    func,
+                )
+            if func in _DOT_OPS:
+                return cls._run_dot(func, func, mesh, args, kw)
+            if func in _MIN_OPS or func in _MAX_OPS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_minmax(
+                    local,
+                    mesh,
+                    n_global,
+                    func in _MIN_OPS,
+                    dim,
+                    keepdim,
+                    func,
+                )
+            if func in _PROD_OPS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_prod(local, mesh, dim, keepdim, kw.get("dtype", None), func)
+            if func in _ANY_OPS or func in _ALL_OPS:
+                dim = args[1] if len(args) > 1 else kw.get("dim", None)
+                keepdim = bool(args[2]) if len(args) > 2 else bool(kw.get("keepdim", False))
+                return _compute_any_all(local, mesh, func in _ANY_OPS, dim, keepdim, func)
+            if func in _BOOL_COMPARE_OPS:
+                return cls._run_bool_compare(func, func, mesh, args, kw)
+            if func in _INPLACE_OPS:
+                return cls._run_inplace(func, args, kw)
+            if func in _ELEMENTWISE_OPS:
+                if func in _DEVICE_GUARDED_OPS and "device" in kw:
+                    _check_target_device(func, local.device, kw["device"])
+                return cls._run_elementwise(func, ref, args, kw)
+
             raise NotImplementedError(
                 f"Operation {func} is not supported on owned-shard DTensor "
                 f"(global shape {tuple(ref.shape)}): the result would not "
