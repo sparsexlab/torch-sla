@@ -58,18 +58,27 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     global value instead of a per-rank `Partial(...)` scalar, so `.to_local()`
     on e.g. `b_dt.sum()` now returns the global scalar rather than a rank-local
     partial sum.
-  - **Autograd:** gradients are preserved end-to-end through allowlisted
-    elementwise operations, scalar reductions, `.full_tensor()`, `D @ x`, and
-    `requires_grad_()`. In-place operations on owned-shard vectors with
-    `requires_grad=True` raise `RuntimeError` under autograd instead of
-    silently losing gradients.
+  - **Autograd (first-order, collective):** first-order gradients are preserved
+    through allowlisted elementwise operations, replicated scalar-with-vector
+    operations, scalar reductions, `.full_tensor()`, `D @ x`, and
+    `requires_grad_()`. `backward()` must be called collectively on all ranks
+    (calling it on a subset of ranks hangs on backward collectives), double
+    backward (`create_graph=True`) raises `RuntimeError`, and in-place
+    operations on owned-shard vectors when any operand has `requires_grad=True`
+    raise `RuntimeError` under autograd instead of silently losing gradients.
   - **Complex `.real` / `.imag`:** return contiguous owned-shard copies on
     complex vectors (rather than views).
-  - **PyTorch DTensor version compatibility:** supports PyTorch `2.1` through
-    `2.16` (including the `torch.distributed._tensor._Partial` fallback and
-    PyTorch `2.1` `DTensor.__new__` / replicated-scalar `.full_tensor()` shims)
-    without changing the declared `torch>=1.10.0` minimum requirement (PyTorch
-    `2.0` and `<2.0` DTensor paths are untested).
+  - **PyTorch DTensor version compatibility:** `_OwnedShardDTensor` itself is
+    verified on PyTorch `2.1.2` (when constructed with
+    `torch.distributed._tensor.device_mesh`), `2.2.2`, `2.4.1`, `2.8.0`,
+    `2.10.0`, and `2.16.0` (including the `_Partial` fallback and PyTorch `2.1`
+    `DTensor.__new__` / replicated-scalar `.full_tensor()` shims) without
+    changing the declared `torch>=1.10.0` minimum requirement. The distributed
+    examples and the rest of `tests/distributed/` require PyTorch `>=2.2`
+    (where `torch.distributed.device_mesh` was introduced; same as `main`).
+    GitHub Actions CI exercises the PyTorch `>=2.5` construction branch; the
+    `2.2–2.4` and `2.1` branches were verified locally. PyTorch `2.0` and
+    `<2.0` DTensor paths are untested.
 
 ### Fixed
 

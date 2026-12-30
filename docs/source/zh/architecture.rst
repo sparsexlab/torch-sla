@@ -234,6 +234,6 @@ torch-sla 的 :meth:`~torch_sla.SparseTensor.partition_for_rank` 通过
 与 placement 概念。由于 ``DSparseTensor`` 会将任意图划分为不规则且可能非单调的
 行集合,``scatter``、``D @ x``、``solve`` 与 ``nonlinear_solve`` 返回的向量结果
 是一个携带 ``owned_nodes`` 元数据的 ``DTensor[Shard(0)]`` 子类,直接支持白名单
-逐元素运算、精确的全局标量归约、自动求导与 ``.full_tensor()``;在接入通用
+逐元素运算、精确的全局标量归约、一阶集体自动求导与 ``.full_tensor()``;在接入通用
 FSDP/TP 模块或改变布局的张量操作之前,请先调用 ``.full_tensor()`` 或
 ``.to_local()``\ (否则这些操作会抛出 ``NotImplementedError``)。

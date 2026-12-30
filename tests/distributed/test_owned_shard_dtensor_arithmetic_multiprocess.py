@@ -828,6 +828,9 @@ def _review_b1_b2_b3_b6_b7_worker(rank: int, world_size: int) -> dict:
     assert torch.allclose(torch.imag(zc_dt).full_tensor(), torch.imag(zc))
     assert b_dt.type_as(b_dt.float()).dtype == torch.float32
     assert torch.allclose(b_dt.type_as(b_dt.float()).full_tensor(), b.float())
+    # Keyword form type_as(other=...)
+    assert b_dt.type_as(other=b_dt.float()).dtype == torch.float32
+    assert torch.allclose(b_dt.type_as(other=b_dt.float()).full_tensor(), b.float())
     assert torch.allclose(b_dt.t().full_tensor(), b.t())
     assert torch.count_nonzero(b_dt > 0).full_tensor().item() == int(
         torch.count_nonzero(b > 0).item()
@@ -835,6 +838,38 @@ def _review_b1_b2_b3_b6_b7_worker(rank: int, world_size: int) -> dict:
     u8_dt = (b_dt > 0).to(torch.uint8)
     assert u8_dt.any().dtype == torch.uint8 and u8_dt.any().full_tensor().item() == 1
     assert u8_dt.all().dtype == torch.uint8 and u8_dt.all().full_tensor().item() == 0
+
+    # Single-pass compute_part_key_from_ids matches compute_part_key_collective
+    # identically across monotone (simple), non-monotone (rcb), empty-shard, and n=0.
+    from torch_sla.distributed._owned_dtensor import (
+        compute_part_key_collective,
+        compute_part_key_from_ids,
+    )
+    from torch_sla.partition import resolve_partition_ids
+
+    for pm, pm_coords in [("simple", None), ("rcb", coords), ("hilbert", coords)]:
+        pids_check = resolve_partition_ids(
+            A.row_indices, A.col_indices, n, world_size, method=pm, coords=pm_coords
+        )
+        part_check = build_partition(A.row_indices, A.col_indices, n, pids_check, rank)
+        k_ids = compute_part_key_from_ids(pids_check, world_size)
+        k_col = compute_part_key_collective(part_check.owned_nodes, mesh)
+        assert k_ids == k_col, f"part_key mismatch for {pm}"
+
+    # Empty local shard [5, 4, 0] and empty global n=0 part_key parity
+    pids_empty_rank = torch.tensor([0] * 5 + [1] * 4, dtype=torch.int64)
+    owned_er = (pids_empty_rank == rank).nonzero().squeeze(-1)
+    assert compute_part_key_from_ids(pids_empty_rank, world_size) == compute_part_key_collective(
+        owned_er, mesh
+    )
+    assert compute_part_key_from_ids(
+        torch.empty(0, dtype=torch.int64), world_size
+    ) == compute_part_key_collective(torch.empty(0, dtype=torch.int64), mesh)
+
+    # __torch_dispatch__ device guard for aten.zeros_like(..., device="meta")
+    with pytest.raises(NotImplementedError, match="moved owned-shard"):
+        with torch._C.DisableTorchFunctionSubclass():
+            _ = torch.ops.aten.zeros_like.default(b_dt, device=torch.device("meta"))
 
     # Newly added in-place ops
     ip_dt = b_dt.clone()
@@ -991,10 +1026,157 @@ def _review_b4_autograd_worker(rank: int, world_size: int, method: str) -> dict:
     assert v_leaf.grad is not None
     assert torch.allclose(v_leaf.grad.full_tensor(), torch.full((n,), 5.0, dtype=torch.float64))
 
-    # 7. In-place op with requires_grad=True fails loudly (no silent grad loss)
+    # 7. In-place op with requires_grad=True fails loudly (no silent grad loss),
+    # including when target does not require grad but the RHS operand does.
     b_rg = D.scatter(b0.clone().requires_grad_(True))
     with pytest.raises(RuntimeError, match="In-place"):
         b_rg += 1.0
+    c_no_grad = torch.zeros_like(b_rg.detach())
+    with pytest.raises(RuntimeError, match="In-place"):
+        c_no_grad += b_rg
+    with pytest.raises(RuntimeError, match="In-place"):
+        c_no_grad += b_rg.sum()
+
+    # 8. R1: Replicated 0-D scalar (Replicate, Partial, plain 0-D Tensor; left/right,
+    # ternary, keyword, and 1-step CG) combined with owned-shard vector.
+    from torch_sla.distributed._owned_dtensor import DTensor, Partial
+
+    def _gather_cgrad(g: torch.Tensor) -> torch.Tensor:
+        out = g.clone()
+        if out.is_complex():
+            dist.all_reduce(torch.view_as_real(out), op=dist.ReduceOp.SUM)
+        else:
+            dist.all_reduce(out, op=dist.ReduceOp.SUM)
+        return out
+
+    def _check_r1_r2_on_partition(Dp, A_dp, n_p: int, check_empty_pnorms: bool = False) -> None:
+        torch.manual_seed(321)
+        bp = torch.randn(n_p, dtype=torch.float64)
+        yp = torch.randn(n_p, dtype=torch.float64)
+        wp = torch.randn(n_p, dtype=torch.float64)
+
+        # R1 expressions: x/norm, x-mean, x*sum, sum*x, plain 0-D full_tensor(),
+        # keyword forms, ternary where/lerp
+        r1_cases = [
+            ("x/norm", lambda x, y: x / x.norm(), lambda x, y: x / x.norm()),
+            ("x-mean", lambda x, y: x - x.mean(), lambda x, y: x - x.mean()),
+            ("x*sum", lambda x, y: x * x.sum(), lambda x, y: x * x.sum()),
+            ("sum*x", lambda x, y: x.sum() * x, lambda x, y: x.sum() * x),
+            (
+                "x/norm_plain0d",
+                lambda x, y: x / x.norm().full_tensor(),
+                lambda x, y: x / x.norm(),
+            ),
+            ("kw_mul", lambda x, y: x.mul(other=x.sum()), lambda x, y: x.mul(other=x.sum())),
+            (
+                "kw_add",
+                lambda x, y: torch.add(input=x, other=x.mean()),
+                lambda x, y: torch.add(input=x, other=x.mean()),
+            ),
+            (
+                "where_scalar",
+                lambda x, y: torch.where(x > 0, x, x.mean()),
+                lambda x, y: torch.where(x > 0, x, x.mean()),
+            ),
+            (
+                "lerp_scalar",
+                lambda x, y: torch.lerp(x, y, x.mean().sigmoid()),
+                lambda x, y: torch.lerp(x, y, x.mean().sigmoid()),
+            ),
+        ]
+        for cname, fn_d, fn_r in r1_cases:
+            bd = bp.clone().requires_grad_(True)
+            yd = yp.clone().requires_grad_(True)
+            (fn_d(Dp.scatter(bd), Dp.scatter(yd)).full_tensor() * wp).sum().backward()
+            br = bp.clone().requires_grad_(True)
+            yr = yp.clone().requires_grad_(True)
+            (fn_r(br, yr) * wp).sum().backward()
+            assert torch.allclose(
+                _gather_cgrad(bd.grad), br.grad, atol=1e-10
+            ), f"R1 {cname} failed on method={method}"
+
+        # R1: Replicated plain 0-D leaf parameter `lam * x`
+        lam_d = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+        bd = bp.clone().requires_grad_(True)
+        ((lam_d * Dp.scatter(bd)).full_tensor() * wp).sum().backward()
+        lam_r = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+        br = bp.clone().requires_grad_(True)
+        ((lam_r * br) * wp).sum().backward()
+        assert torch.allclose(lam_d.grad, lam_r.grad, atol=1e-11)
+        assert torch.allclose(_gather_cgrad(bd.grad), br.grad, atol=1e-11)
+
+        # R1: Partial("sum") 0-D DTensor combined with owned-shard vector (left & right)
+        for swapped in (False, True):
+            bd = bp.clone().requires_grad_(True)
+            xd = Dp.scatter(bd)
+            s_part = DTensor.from_local(xd.to_local().sum(), mesh, [Partial()], run_check=False)
+            prod_d = (s_part * xd) if swapped else (xd * s_part)
+            (prod_d.full_tensor() * wp).sum().backward()
+            br = bp.clone().requires_grad_(True)
+            ((br.sum() * br if swapped else br * br.sum()) * wp).sum().backward()
+            assert torch.allclose(_gather_cgrad(bd.grad), br.grad, atol=1e-10)
+
+        # R1: 1-step hand-written CG loss `(r1 * r1).sum()`
+        bd = bp.clone().requires_grad_(True)
+        r0 = Dp.scatter(bd)
+        Ap = Dp @ r0
+        alpha = torch.dot(r0, r0) / torch.dot(r0, Ap)
+        r1 = r0 - alpha * Ap
+        (r1 * r1).sum().full_tensor().backward()
+
+        br = bp.clone().requires_grad_(True)
+        Apr = A_dp @ br
+        alpha_r = torch.dot(br, br) / torch.dot(br, Apr)
+        r1_r = br - alpha_r * Apr
+        (r1_r * r1_r).sum().backward()
+        assert torch.allclose(_gather_cgrad(bd.grad), br.grad, atol=1e-10)
+
+        # R2: Complex norm(p=+-inf) backward (with cross-rank ties + zero for -inf)
+        z0 = bp + 1j * yp
+        z_tie = z0.clone()
+        z_tie[1] = 3.0 + 4.0j
+        z_tie[n_p - 2] = -3.0 - 4.0j
+        z_zero = z0.clone()
+        z_zero[0] = 0.0 + 0.0j
+        for z_case in (z0, z_tie, z_zero):
+            for p_inf in (float("inf"), float("-inf")):
+                zd = z_case.clone().requires_grad_(True)
+                Dp.scatter(zd).norm(p=p_inf).full_tensor().backward()
+                zr = z_case.clone().requires_grad_(True)
+                zr.norm(p=p_inf).backward()
+                assert torch.allclose(_gather_cgrad(zd.grad), zr.grad, atol=1e-10)
+
+        # R3: Empty local shard backward for finite p not in {0, 1, 2} (real & complex)
+        if check_empty_pnorms:
+            b_pos = torch.arange(1, n_p + 1, dtype=torch.float64) * 0.4 + 0.5
+            z_pos = b_pos + 1j * (torch.arange(n_p, 0, -1, dtype=torch.float64) * 0.2 + 0.3)
+            for p_fin in (3.0, 0.5, -2.0):
+                bd = b_pos.clone().requires_grad_(True)
+                Dp.scatter(bd).norm(p=p_fin).full_tensor().backward()
+                br = b_pos.clone().requires_grad_(True)
+                br.norm(p=p_fin).backward()
+                assert torch.allclose(_gather_cgrad(bd.grad), br.grad, atol=1e-10)
+
+                zd = z_pos.clone().requires_grad_(True)
+                Dp.scatter(zd).norm(p=p_fin).full_tensor().backward()
+                zr = z_pos.clone().requires_grad_(True)
+                zr.norm(p=p_fin).backward()
+                assert torch.allclose(_gather_cgrad(zd.grad), zr.grad, atol=1e-10)
+
+    _check_r1_r2_on_partition(D, A_dense, n, check_empty_pnorms=False)
+
+    # Also test R1, R2, R3 on an empty-local-shard partition [5, 4, 0] (run once on method=='simple')
+    if method == "simple":
+        from torch_sla.partition import build_partition
+
+        n_e = 9
+        A_e = SparseTensor.tridiagonal(n_e, diag=4.0, off_diag=-1.0)
+        pids_e = torch.tensor([0] * 5 + [1] * 4, dtype=torch.int64)
+        part_e = build_partition(A_e.row_indices, A_e.col_indices, n_e, pids_e, rank)
+        D_e = DSparseTensor.from_sparse_local(
+            A_e.extract_partition(part_e), mesh, part_e, global_shape=(n_e, n_e)
+        )
+        _check_r1_r2_on_partition(D_e, A_e.to_dense(), n_e, check_empty_pnorms=True)
 
     return {"rank": rank, "ok": True}
 
@@ -1006,6 +1188,61 @@ def test_regression_b4_autograd_uneven_and_nonmonotone(method: str):
         _review_b4_autograd_worker, world_size=3, args=(method,), timeout=120.0
     )
     assert len(results) == 3
+    assert all(r["ok"] for r in results)
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression test for R4: mesh=None must never enter a collective
+# ---------------------------------------------------------------------------
+
+
+def _review_r4_mesh_none_worker(rank: int, world_size: int, tmp_dir: str) -> dict:
+    from torch_sla import DSparseTensor, SparseTensor
+    from torch_sla.partition import build_partition
+
+    mesh = _init_mesh("cpu", world_size)
+    n = 10
+    A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
+    D = DSparseTensor.partition(A, mesh, partition_method="simple")
+    has_safetensors = True
+    try:
+        import safetensors  # noqa: F401
+    except ImportError:
+        has_safetensors = False
+
+    if has_safetensors:
+        D.save(tmp_dir)
+    dist.barrier()
+
+    # Only rank 0 performs mesh=None load, from_sparse_local, and full_tensor.
+    # If mesh=None entered a collective on the default process group, this
+    # would deadlock until timeout.
+    if rank == 0:
+        if has_safetensors:
+            D_loaded = DSparseTensor.load(tmp_dir, mesh=None, target_world_size=1, device="cpu")
+            assert D_loaded.shape == (n, n)
+            assert D_loaded.full_tensor().shape == (n, n)
+        pids_one = torch.zeros(n, dtype=torch.int64)
+        part_one = build_partition(A.row_indices, A.col_indices, n, pids_one, 0)
+        D_local = DSparseTensor.from_sparse_local(
+            A.extract_partition(part_one), mesh=None, partition=part_one, global_shape=(n, n)
+        )
+        assert D_local.shape == (n, n)
+        assert D_local.full_tensor().shape == (n, n)
+
+    dist.barrier()
+    return {"rank": rank, "ok": True}
+
+
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed not available")
+def test_regression_r4_mesh_none_no_collective_deadlock(tmp_path):
+    results = run_multiprocess(
+        _review_r4_mesh_none_worker,
+        world_size=2,
+        args=(str(tmp_path),),
+        timeout=30.0,
+    )
+    assert len(results) == 2
     assert all(r["ok"] for r in results)
 
 

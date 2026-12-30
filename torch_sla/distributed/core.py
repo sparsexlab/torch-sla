@@ -621,15 +621,18 @@ class DSparseTensor:
             r_full = r_dt.full_tensor()       # global vector in global node order
 
         The returned vector preserves its global ``.shape``, owned-node
-        partition metadata, and autograd across elementwise arithmetic (binary
-        ops with vectors from the same partition or scalars, unary ops, and
-        in-place variants when ``requires_grad=False``) and supports exact
-        scalar reductions (``sum``, ``nansum``, ``mean``, ``norm``, ``dot``,
-        ``inner``, ``vdot``, ``min``, ``max``, ``amin``, ``amax``, ``prod``,
-        ``any``, ``all``, ``count_nonzero``) for uneven shard sizes and
-        non-monotone partitions. Operations that would break the 1-D owned-node
-        layout (reshapes, indexing, slicing, ``keepdim=True`` reductions,
-        ``out=`` arguments, or mixing different partitions) raise loudly.
+        partition metadata, and first-order autograd across allowlisted
+        elementwise arithmetic (binary ops with vectors from the same
+        partition or scalars, unary ops, and in-place variants when no
+        operand requires grad under autograd; ``backward()`` must be called
+        collectively on all ranks; double backward raises ``RuntimeError``)
+        and supports exact scalar reductions (``sum``, ``nansum``, ``mean``,
+        ``norm``, ``dot``, ``inner``, ``vdot``, ``min``, ``max``, ``amin``,
+        ``amax``, ``prod``, ``any``, ``all``, ``count_nonzero``) for uneven
+        shard sizes and non-monotone partitions. Operations that would break
+        the 1-D owned-node layout (reshapes, indexing, slicing,
+        ``keepdim=True`` reductions, ``out=`` arguments, or mixing different
+        partitions) raise loudly.
 
         ``global_vec`` is a 1-D ``torch.Tensor`` of size
         ``global_shape[0]``. Every rank should hold the same copy
@@ -676,7 +679,7 @@ class DSparseTensor:
         if isinstance(self._spec.placement, BatchShard):
             placement = self._spec.placement
             local_vals = self._local_tensor.values.contiguous()
-            if not (DIST_AVAILABLE and dist.is_initialized()):
+            if self._spec.mesh is None or not (DIST_AVAILABLE and dist.is_initialized()):
                 full_vals = local_vals
             else:
                 world = dist.get_world_size()
@@ -735,7 +738,7 @@ class DSparseTensor:
         global_rows = l2g[local_rows]
         global_cols = l2g[local_cols]
 
-        if not (DIST_AVAILABLE and dist.is_initialized()):
+        if self._spec.mesh is None or not (DIST_AVAILABLE and dist.is_initialized()):
             return SparseTensor(local_vals, global_rows, global_cols,
                                  tuple(self._spec.global_shape))
 

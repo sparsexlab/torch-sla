@@ -23,14 +23,22 @@ overrides ``full_tensor()`` and ``redistribute()``, and enforces a
 single strict allowlist in ``__torch_function__`` with a fail-closed
 ``__torch_dispatch__`` guard. Overriding ``__torch_function__`` is
 essential because PyTorch 2.10's C++ DTensor fast path intercepts
-``DTensor`` subclasses before ``__torch_dispatch__`` is reached; the
-implementation is tested on PyTorch 2.1.2, 2.2.2, 2.4.1, 2.8.0, 2.10.0,
-and 2.16.0.
+``DTensor`` subclasses before ``__torch_dispatch__`` is reached.
+``_OwnedShardDTensor`` itself is tested on PyTorch 2.1.2 (using
+``torch.distributed._tensor.device_mesh``), 2.2.2, 2.4.1, 2.8.0, 2.10.0,
+and 2.16.0; the distributed examples and the rest of
+``tests/distributed/`` require PyTorch >= 2.2 (where
+``torch.distributed.device_mesh`` was introduced). GitHub Actions CI
+exercises the PyTorch >= 2.5 fast construction branch; the 2.2--2.4 and
+2.1 branches are verified locally.
 
 * **Elementwise unary / binary / ternary / in-place ops** execute on the
   rank-local owned slices, validate partition compatibility via the
   deterministic ``_part_key`` (no conditional collectives), and preserve
-  ``_OwnedShardDTensor`` metadata and autograd.
+  ``_OwnedShardDTensor`` metadata and first-order autograd (in-place ops
+  with ``requires_grad=True`` operands raise ``RuntimeError`` under
+  autograd; ``backward()`` must be called collectively on all ranks;
+  double backward / ``create_graph=True`` raises ``RuntimeError``).
 * **Exact full-vector scalar reductions** (``sum``, ``mean``, ``norm`` /
   ``linalg.norm`` / ``linalg.vector_norm``, ``dot`` / ``inner`` / ``@``,
   ``vdot``, ``min``/``amin``, ``max``/``amax``, ``prod``, ``any``,
@@ -132,15 +140,17 @@ def _mesh_group(mesh: Any) -> Any:
 
 
 def _mesh_size(mesh: Any) -> int:
-    if mesh is not None and hasattr(mesh, "size"):
+    if mesh is None:
+        return 1
+    if hasattr(mesh, "size"):
         return int(mesh.size())
-    if DIST_AVAILABLE and dist.is_initialized():
-        return int(dist.get_world_size())
     return 1
 
 
 def _is_distributed_mesh(mesh: Any) -> bool:
-    return bool(DIST_AVAILABLE and dist.is_initialized() and _mesh_size(mesh) > 1)
+    return bool(
+        mesh is not None and DIST_AVAILABLE and dist.is_initialized() and _mesh_size(mesh) > 1
+    )
 
 
 def _mesh_comm_device(mesh: Any, fallback: Optional[torch.device] = None) -> torch.device:
@@ -178,14 +188,65 @@ def _hash_owned_local(owned_nodes: torch.Tensor) -> bytes:
 
 
 def compute_part_key_from_ids(partition_ids: torch.Tensor, world_size: int) -> bytes:
-    """Compute the global partition key locally when every rank holds the
-    identical ``partition_ids`` vector (zero communication)."""
-    pids = partition_ids.detach().cpu().to(torch.int64)
-    digests = []
-    for r in range(int(world_size)):
-        owned_r = (pids == r).nonzero().squeeze(-1)
-        digests.append(_hash_owned_local(owned_r))
-    return hashlib.blake2b(b"".join(digests), digest_size=16).digest()
+    """Compute the global partition key locally in a single O(N) pass when
+    every rank holds the identical ``partition_ids`` vector (zero
+    communication). Produces the exact same 16-byte digest as
+    :func:`compute_part_key_collective`."""
+    import numpy as np
+
+    ws = int(world_size)
+    pids = partition_ids.detach().cpu().to(torch.int64).contiguous()
+    n = int(pids.numel())
+    if n == 0:
+        empty_digest = hashlib.blake2b(b"", digest_size=16).digest()
+        return hashlib.blake2b(empty_digest * ws, digest_size=16).digest()
+
+    chunk = 1 << 20
+    # Fast single-pass path when partition_ids is non-decreasing (e.g. simple).
+    if n == 1 or bool((pids[1:] >= pids[:-1]).all().item()):
+        counts = torch.bincount(pids, minlength=ws).tolist()
+        digests = []
+        off = 0
+        for r in range(ws):
+            c = int(counts[r])
+            h = hashlib.blake2b(digest_size=16)
+            end_r = off + c
+            while off < end_r:
+                nxt = min(off + chunk, end_r)
+                h.update(np.arange(off, nxt, dtype=np.int64).tobytes())
+                off = nxt
+            digests.append(h.digest())
+        return hashlib.blake2b(b"".join(digests), digest_size=16).digest()
+
+    # General non-monotone single-pass O(N) bucket sort (independent of P).
+    hashers = [hashlib.blake2b(digest_size=16) for _ in range(ws)]
+    try:
+        from scipy.sparse import coo_matrix
+
+        pids_np = pids.numpy()
+        ones = np.empty(min(chunk, n), dtype=np.int8)
+        local_cols = np.arange(min(chunk, n), dtype=np.int32)
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            m = end - start
+            sub = pids_np[start:end].astype(np.int32, copy=False)
+            csr = coo_matrix((ones[:m], (sub, local_cols[:m])), shape=(ws, m)).tocsr()
+            indptr = csr.indptr
+            idx64 = csr.indices.astype(np.int64) + start
+            for r in range(ws):
+                a, b = int(indptr[r]), int(indptr[r + 1])
+                if b > a:
+                    hashers[r].update(idx64[a:b].tobytes())
+    except ImportError:
+        order = torch.argsort(pids, stable=True)
+        counts = torch.bincount(pids, minlength=ws).tolist()
+        off = 0
+        for r in range(ws):
+            c = int(counts[r])
+            if c:
+                hashers[r].update(order[off : off + c].numpy().tobytes())
+                off += c
+    return hashlib.blake2b(b"".join(h.digest() for h in hashers), digest_size=16).digest()
 
 
 def compute_part_key_collective(
@@ -262,6 +323,24 @@ def _all_reduce_op_raw(t: torch.Tensor, op: Any, mesh: Any) -> torch.Tensor:
     out = t.clone()
     dist.all_reduce(out, op=op, group=group)
     return out
+
+
+class _BroadcastScalarToShardFn(torch.autograd.Function):
+    """Differentiable broadcast of a replicated 0-D scalar into a rank-local
+    owned-shard computation. Forward is a view; backward sums every rank's
+    partial cotangent via ``all_reduce(SUM)`` so the replicated scalar
+    receives the exact global gradient."""
+
+    @staticmethod
+    def forward(ctx, s: torch.Tensor, mesh: Any) -> torch.Tensor:  # type: ignore[override]
+        ctx.mesh = mesh
+        return s.view_as(s)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
+        if grad_output is None:
+            return None, None
+        return _all_reduce_sum_raw(grad_output, ctx.mesh), None
 
 
 class _DifferentiableAllReduceSum(torch.autograd.Function):
@@ -341,11 +420,12 @@ class _DifferentiableGlobalExtremum(torch.autograd.Function):
             return torch.full_like(local, float("nan")), None, None, None, None
         local, global_ext = ctx.saved_tensors
         work = local.abs() if ctx.use_abs else local
-        mask = (work == global_ext).to(local.dtype)
+        mask = (work == global_ext).to(work.dtype)
         local_cnt = mask.sum()
         global_cnt = _all_reduce_sum_raw(local_cnt, ctx.mesh).clamp_min(1.0)
         if ctx.use_abs:
-            grad_local = grad_output * mask * local.sign() / global_cnt
+            unit = local.sgn() if local.is_complex() else local.sign()
+            grad_local = grad_output * mask * unit / global_cnt
         else:
             grad_local = grad_output * mask / global_cnt
         return grad_local, None, None, None, None
@@ -1058,6 +1138,8 @@ if DTENSOR_AVAILABLE and DTensor is not None:
             """PyTorch 2.0--2.1 shim adding ``.full_tensor()`` to replicated
             scalar DTensors returned by owned-shard reductions."""
 
+            __torch_function__ = torch._C._disabled_torch_function_impl  # type: ignore[assignment]
+
             def full_tensor(self, *, grad_placements: Any = None) -> torch.Tensor:
                 return self.to_local()
 
@@ -1209,11 +1291,7 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                     local_m = torch.tensor(ident, dtype=out_dtype, device=dev)
                 res = _all_reduce_op_raw(local_m, op, mesh)
         else:
-            local_p = (
-                work.abs().pow(p).sum()
-                if work.numel() > 0
-                else torch.tensor(0.0, dtype=out_dtype, device=dev)
-            )
+            local_p = work.abs().pow(p).sum()
             res = _all_reduce_sum(local_p, mesh).pow(1.0 / p)
         return _wrap_replicated_scalar(res.to(out_dtype), mesh)
 
@@ -1429,10 +1507,33 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                             f"{ref._spec.mesh} vs {arg._spec.mesh}."
                         )
                     if any(isinstance(p, Partial) for p in arg.placements):
-                        return arg.full_tensor()
-                    if torch.is_grad_enabled() and arg.requires_grad:
-                        return arg.to_local()
-                    return arg._local_tensor
+                        p0 = arg.placements[0] if len(arg.placements) == 1 else None
+                        ro = getattr(p0, "reduce_op", None)
+                        is_sum_partial = isinstance(p0, Partial) and (
+                            ro == "sum"
+                            or ro == dist.ReduceOp.SUM
+                            or str(ro).lower().endswith("sum")
+                        )
+                        if is_sum_partial:
+                            s_loc = (
+                                arg.to_local()
+                                if (torch.is_grad_enabled() and arg.requires_grad)
+                                else arg._local_tensor
+                            )
+                            s = _all_reduce_sum(s_loc, ref._spec.mesh)
+                        else:
+                            s = (
+                                arg.full_tensor()
+                                if hasattr(arg, "full_tensor")
+                                else arg.redistribute(arg._spec.mesh, [Replicate()]).to_local()
+                            )
+                    elif torch.is_grad_enabled() and arg.requires_grad:
+                        s = arg.to_local()
+                    else:
+                        s = arg._local_tensor
+                    if torch.is_grad_enabled() and s.requires_grad:
+                        return _BroadcastScalarToShardFn.apply(s, ref._spec.mesh)
+                    return s
                 raise RuntimeError(
                     f"Operation {func} cannot combine an owned-shard DTensor "
                     f"with a plain {arg.ndim}-D DTensor "
@@ -1441,6 +1542,8 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                 )
             if isinstance(arg, torch.Tensor):
                 if arg.ndim == 0:
+                    if torch.is_grad_enabled() and arg.requires_grad:
+                        return _BroadcastScalarToShardFn.apply(arg, ref._spec.mesh)
                     return arg
                 raise RuntimeError(
                     f"Operation {func} cannot combine an owned-shard DTensor "
@@ -1535,15 +1638,16 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                     f"In-place operation {func} requires an owned-shard "
                     f"DTensor target, got {type(target).__name__}."
                 )
-            if target.requires_grad and torch.is_grad_enabled():
+            grad_on = torch.is_grad_enabled()
+            if grad_on and target.requires_grad:
                 raise RuntimeError(
                     f"In-place operation {func} is not supported on an "
                     f"owned-shard DTensor with requires_grad=True under "
                     f"autograd; use the out-of-place equivalent instead."
                 )
             unwrapped_args = cls._unwrap_seq(args, target, func)
-            if kw:
-                unwrapped_kw = {
+            unwrapped_kw = (
+                {
                     k: (
                         v
                         if (type(v) is float or type(v) is int or type(v) is bool or v is None)
@@ -1555,6 +1659,21 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                     )
                     for k, v in kw.items()
                 }
+                if kw
+                else {}
+            )
+            if grad_on and (
+                any(isinstance(x, torch.Tensor) and x.requires_grad for x in unwrapped_args)
+                or any(
+                    isinstance(x, torch.Tensor) and x.requires_grad for x in unwrapped_kw.values()
+                )
+            ):
+                raise RuntimeError(
+                    f"In-place operation {func} is not supported on an "
+                    f"owned-shard DTensor when autograd is active and an "
+                    f"operand requires grad; use the out-of-place equivalent instead."
+                )
+            if unwrapped_kw:
                 func(*unwrapped_args, **unwrapped_kw)
             else:
                 func(*unwrapped_args)
@@ -1674,8 +1793,20 @@ if DTENSOR_AVAILABLE and DTensor is not None:
             # --- type_as ---
             if func in _TF_TYPE_AS_FUNCS:
                 inp, rest, rem = _extract_input_arg(args, kw)
-                other = rest[0] if rest else rem.pop("tensor", None)
-                if not isinstance(inp, _OwnedShardDTensor) or not isinstance(other, torch.Tensor):
+                if rest:
+                    other, rest = rest[0], rest[1:]
+                elif "other" in rem:
+                    other = rem.pop("other")
+                elif "tensor" in rem:
+                    other = rem.pop("tensor")
+                else:
+                    other = None
+                if (
+                    rest
+                    or rem
+                    or not isinstance(inp, _OwnedShardDTensor)
+                    or not isinstance(other, torch.Tensor)
+                ):
                     raise TypeError("type_as expects a tensor argument.")
                 _check_target_device(func, inp._local_tensor.device, other.device)
                 return cls._wrap(
@@ -1831,6 +1962,12 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                 u_args = tree_map(lambda x: cls._unwrap_arg(x, ref, func), args)
                 u_kw = tree_map(lambda x: cls._unwrap_arg(x, ref, func), kw)
                 out_local = func(*u_args, **u_kw)
+                if out_local.device != ref._local_tensor.device:
+                    raise NotImplementedError(
+                        f"Direct ATen dispatch {func} moved owned-shard DTensor "
+                        f"local data from {ref._local_tensor.device} to "
+                        f"{out_local.device}."
+                    )
                 return _build_owned_dtensor_raw(
                     out_local,
                     ref._spec.mesh,

@@ -243,7 +243,7 @@ placement concepts with PyTorch's distributed ecosystem. Because
 non-monotone row sets, vector results from ``scatter``, ``D @ x``,
 ``solve``, and ``nonlinear_solve`` are returned as an owned-shard
 ``DTensor[Shard(0)]`` subclass that supports allowlisted elementwise
-arithmetic, exact global scalar reductions, autograd, and
-``.full_tensor()``; convert via ``.full_tensor()`` or ``.to_local()``
+arithmetic, exact global scalar reductions, first-order collective autograd,
+and ``.full_tensor()``; convert via ``.full_tensor()`` or ``.to_local()``
 before passing into general FSDP/TP modules or layout-changing tensor
 operations (which otherwise raise ``NotImplementedError``).

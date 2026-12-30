@@ -50,11 +50,16 @@ Scatter / gather move a global vector in and out of the sharded layout:
 The owned-shard ``DTensor`` returned by ``scatter``, ``D @ x``, ``solve``, and
 ``nonlinear_solve`` carries the partition's global ``owned_nodes`` map, a
 deterministic cross-rank partition fingerprint, and the true global ``.shape``
-on every rank (tested on PyTorch 2.1 through 2.16). Elementwise arithmetic
-(binary ops with vectors from the same partition or scalars, unary ops, and
-in-place variants) preserves the owned-node layout so ``.full_tensor()``
-reconstructs the vector in global node order for both uneven shard sizes and
-non-monotone partitions (``rcb`` / ``hilbert`` / ``metis``).
+on every rank. The distributed examples and full distributed test suite require
+PyTorch ``>=2.2`` (``torch.distributed.device_mesh``); ``_OwnedShardDTensor``
+itself was also verified on PyTorch ``2.1.2`` (using
+``torch.distributed._tensor.device_mesh``), as well as ``2.2.2``, ``2.4.1``,
+``2.8.0``, ``2.10.0``, and ``2.16.0`` (CI covers the ``>=2.5`` construction
+branch; ``2.2``--``2.4`` and ``2.1`` were verified locally). Elementwise
+arithmetic (binary ops with vectors from the same partition or scalars, unary
+ops, and in-place variants) preserves the owned-node layout so
+``.full_tensor()`` reconstructs the vector in global node order for both uneven
+shard sizes and non-monotone partitions (``rcb`` / ``hilbert`` / ``metis``).
 
 * **Global scalar reductions:** ``sum``, ``nansum``, ``mean``, ``norm`` /
   ``linalg.norm`` / ``linalg.vector_norm``, ``dot`` / ``inner`` / ``@``,
@@ -63,11 +68,14 @@ non-monotone partitions (``rcb`` / ``hilbert`` / ``metis``).
   exact global scalar (so ``.to_local()`` returns the global value rather than
   a rank-local partial value, unlike ``0.5.2``). ``equal`` and ``allclose``
   return a global Python ``bool``.
-* **Autograd:** gradients are preserved end-to-end through allowlisted
-  elementwise ops, scalar reductions, ``.full_tensor()``, ``D @ x``, and
-  ``requires_grad_()``. In-place ops on owned-shard vectors with
-  ``requires_grad=True`` raise ``RuntimeError`` under autograd rather than
-  silently losing gradients.
+* **Autograd (first-order, collective):** first-order gradients are preserved
+  through allowlisted elementwise ops, replicated scalar-with-vector ops,
+  scalar reductions, ``.full_tensor()``, ``D @ x``, and ``requires_grad_()``.
+  ``backward()`` must be called collectively on all ranks (calling it on a
+  subset of ranks hangs on backward collectives); double backward
+  (``create_graph=True``) raises ``RuntimeError``; and in-place ops when any
+  operand has ``requires_grad=True`` raise ``RuntimeError`` under autograd
+  rather than silently losing gradients.
 * **Complex parts:** ``.real`` / ``torch.real`` and ``.imag`` / ``torch.imag``
   return contiguous copies on complex vectors.
 * **Strict fail-closed behaviour:** operations outside the allowlist raise

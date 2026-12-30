@@ -245,8 +245,8 @@ b_dt = D.scatter(b_global)
 
 # Distributed Krylov solve via the unified API. SolverConfig flows in;
 # x_dt is an owned-shard DTensor[Shard(0)] supporting elementwise arithmetic,
-# global scalar reductions, autograd, and .full_tensor() (call .full_tensor()
-# or .to_local() before feeding into general FSDP/TP or layout-changing ops).
+# global scalar reductions, first-order autograd, and .full_tensor() (call
+# .full_tensor() or .to_local() before general FSDP/TP or layout-changing ops).
 with SolverConfig(method="cg", atol=1e-10, rtol=1e-10, maxiter=2000):
     x_dt = solve(D, b_dt)
 
