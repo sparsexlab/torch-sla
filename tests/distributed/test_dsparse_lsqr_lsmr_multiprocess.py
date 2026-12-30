@@ -60,8 +60,11 @@ def _lsqr_worker(rank, world_size, method, part, m):
         x_dt = solve(D, b_dt)
 
     r_dt = b_dt - D @ x_dt
-    rel_res = float(
-        (r_dt.full_tensor().norm() / b_dt.full_tensor().norm()).item())
+    r_full = r_dt.full_tensor()
+    b_full = b_dt.full_tensor()
+    assert tuple(b_dt.shape) == (A.shape[0],)
+    assert tuple(r_dt.shape) == (A.shape[0],)
+    rel_res = float((r_full.norm() / b_full.norm()).item())
 
     # scipy single-process reference
     import scipy.sparse as sp
@@ -79,6 +82,14 @@ def _lsqr_worker(rank, world_size, method, part, m):
     x_full = x_dt.full_tensor()
     rel_to_scipy = float(
         ((x_full - x_ref).norm() / (x_ref.norm() + 1e-12)).item())
+
+    # Entry-by-entry check in global node order (a norm alone cannot detect
+    # a silent permutation on non-monotone partitions like ``rcb``).
+    r0_full = (b_dt - D @ b_dt).full_tensor()
+    r0_ref = b_global - torch.from_numpy(A_sp @ b_global.numpy())
+    r0_entry_err = float((r0_full - r0_ref).abs().max().item())
+    r_ref = b_global - torch.from_numpy(A_sp @ x_full.numpy())
+    r_entry_err = float((r_full - r_ref).abs().max().item())
 
     # Confirm the rcb partition genuinely exercises the owned<->global
     # mapping, i.e. that ``full_tensor`` cannot just rank-order
@@ -110,6 +121,7 @@ def _lsqr_worker(rank, world_size, method, part, m):
     return {
         "rank": rank, "method": method, "part": part,
         "rel_residual": rel_res, "rel_to_scipy": rel_to_scipy,
+        "r0_entry_err": r0_entry_err, "r_entry_err": r_entry_err,
         "nonmono": nonmono,
     }
 
@@ -145,6 +157,12 @@ def test_shard_lsqr_lsmr_matches_scipy(method, part, world_size):
         assert r["rel_to_scipy"] < 1e-6, \
             f"{method}/{part}/rank {r['rank']}: vs scipy " \
             f"{r['rel_to_scipy']:.2e}"
+        assert r["r0_entry_err"] < 1e-11, \
+            f"{method}/{part}/rank {r['rank']}: (b - D @ b) entrywise err " \
+            f"{r['r0_entry_err']:.2e}"
+        assert r["r_entry_err"] < 1e-11, \
+            f"{method}/{part}/rank {r['rank']}: (b - D @ x) entrywise err " \
+            f"{r['r_entry_err']:.2e}"
     if part == "rcb":
         assert any(r["nonmono"] for r in results), \
             "rcb partition is rank-monotone; non-monotone path not exercised"

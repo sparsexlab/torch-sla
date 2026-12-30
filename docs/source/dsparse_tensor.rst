@@ -43,8 +43,64 @@ Scatter / gather move a global vector in and out of the sharded layout:
 
 .. code-block:: python
 
-   d = D.scatter(global_vec)     # global torch.Tensor -> DTensor[Shard(0)]
+   d = D.scatter(global_vec)     # global torch.Tensor -> owned-shard DTensor[Shard(0)]
    y = (D @ d).full_tensor()     # gather a sharded result back to global
+   r = (d - D @ d).full_tensor() # elementwise ops preserve owned-node order
+
+The owned-shard ``DTensor`` returned by ``scatter``, ``D @ x``, ``solve``, and
+``nonlinear_solve`` carries the partition's global ``owned_nodes`` map, a
+deterministic cross-rank partition fingerprint, and the true global ``.shape``
+on every rank. The distributed examples and full distributed test suite require
+PyTorch ``>=2.2`` (``torch.distributed.device_mesh``); ``_OwnedShardDTensor``
+itself was also verified on PyTorch ``2.1.2`` (using
+``torch.distributed._tensor.device_mesh``), as well as ``2.2.2``, ``2.4.1``,
+``2.8.0``, ``2.10.0``, and ``2.16.0`` (CI covers the ``>=2.5`` construction
+branch; ``2.2``--``2.4`` and ``2.1`` were verified locally). Elementwise
+arithmetic (binary ops with vectors from the same partition or scalars, unary
+ops, and in-place variants) preserves the owned-node layout so
+``.full_tensor()`` reconstructs the vector in global node order for both uneven
+shard sizes and non-monotone partitions (``rcb`` / ``hilbert`` / ``metis``).
+
+* **Global scalar reductions:** ``sum``, ``nansum``, ``mean``, ``norm`` /
+  ``linalg.norm`` / ``linalg.vector_norm``, ``dot`` / ``inner`` / ``@``,
+  ``vdot``, ``min`` / ``amin``, ``max`` / ``amax``, ``prod``, ``any``, ``all``,
+  and ``count_nonzero`` return a 0-D ``DTensor[Replicate()]`` holding the
+  exact global scalar (so ``.to_local()`` returns the global value rather than
+  a rank-local partial value, unlike ``0.5.2``). ``equal`` and ``allclose``
+  return a global Python ``bool``.
+* **Autograd (first-order, collective):** first-order gradients are preserved
+  through allowlisted elementwise ops, 0-D ``DTensor[Replicate()]`` /
+  ``DTensor[Partial]`` scalar-with-vector ops, scalar reductions,
+  ``.full_tensor()``, ``D @ x``, and ``requires_grad_()``. ``backward()`` must
+  be called collectively on all ranks (calling it on a subset of ranks hangs on
+  backward collectives); double backward (``create_graph=True``) raises
+  ``RuntimeError``; and in-place ops when any operand has
+  ``requires_grad=True`` raise ``RuntimeError`` under autograd rather than
+  silently losing gradients.
+* **Plain 0-D differentiable scalars rejected on distributed meshes:** on a
+  distributed mesh (``world_size > 1``) with autograd enabled, combining an
+  owned-shard ``DTensor`` with a plain 0-D ``torch.Tensor`` that has
+  ``requires_grad=True`` raises ``RuntimeError`` in forward because a plain
+  tensor carries no placement (replicated vs. rank-local). On ``0.5.2`` with
+  even ``simple`` shards a plain 0-D leaf scalar did work and returned a
+  per-rank partial gradient, so this is a behaviour change: keep reduction
+  results as ``DTensor``\ s (``x / x.norm()``, not
+  ``x / x.norm().full_tensor()``), wrap a replicated differentiable scalar
+  explicitly with ``DTensor.from_local(s, mesh, [Replicate()])``, or work on
+  ``.to_local()`` for rank-local values. Python scalars, plain 0-D tensors
+  with ``requires_grad=False``, ``torch.no_grad()``, and single-process
+  (``world_size == 1`` / ``mesh=None``) meshes remain supported.
+* **Complex parts:** ``.real`` / ``torch.real`` and ``.imag`` / ``torch.imag``
+  return contiguous copies on complex vectors.
+* **Strict fail-closed behaviour:** operations outside the allowlist raise
+  ``NotImplementedError``, ``ValueError``, or ``RuntimeError`` even on even
+  ``simple`` shards (including ``reshape`` / ``view`` / ``unsqueeze``,
+  indexing/slicing, ``cat`` / ``stack``, ``keepdim=True``,
+  ``min``/``max(dim=...)``, ``argmax`` / ``argmin``, ``flip`` / ``roll`` /
+  ``cumsum`` / ``sort`` / ``topk`` / ``outer``, ``out=``, ``detach_()``,
+  ``bool()``, cross-device ``.to()`` / ``.cuda()`` / ``.cpu()``, and mixing
+  vectors from different partitions). Call ``.full_tensor()`` or
+  ``.to_local()`` first for general tensor or FSDP/TP operations.
 
 Distributed solves and the sugar API
 -------------------------------------

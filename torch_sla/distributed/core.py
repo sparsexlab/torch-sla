@@ -47,89 +47,18 @@ try:
 except ImportError:
     DIST_AVAILABLE = False
 
-# DTensor support (PyTorch 2.0+). On torch >=2.2 these live under
-# ``torch.distributed.tensor``; torch 2.0-2.1 still keeps them under the
-# private ``_tensor`` namespace. Centralise the version check here so
-# every runtime import below can use the same names.
-try:
-    from torch.distributed.tensor import DTensor
-    from torch.distributed.tensor.placement_types import Shard, Replicate
-    DTENSOR_AVAILABLE = True
-    _dtensor_module = "torch.distributed.tensor"
-except ImportError:
-    try:
-        from torch.distributed._tensor import DTensor
-        from torch.distributed._tensor.placement_types import Shard, Replicate
-        DTENSOR_AVAILABLE = True
-        _dtensor_module = "torch.distributed._tensor"
-    except ImportError:
-        DTENSOR_AVAILABLE = False
-        DTensor = None
-        Shard = None
-        Replicate = None
-        _dtensor_module = None
-
-
-def _is_dtensor(x) -> bool:
-    """Check if x is a DTensor instance."""
-    if not DTENSOR_AVAILABLE or DTensor is None:
-        return False
-    return isinstance(x, DTensor)
-
-
-# ---------------------------------------------------------------------- #
-# Owned-aware Shard(0) DTensor.
-#
-# A plain ``DTensor[Shard(0)]`` reconstructs the global vector in
-# ``full_tensor()`` by concatenating each rank's local slice **in rank
-# order**. That is only correct when every rank's owned global node-ids
-# form a contiguous, rank-monotone block (``simple`` partitions). For
-# geometric / graph partitions (``rcb`` / ``hilbert`` / real ``metis``)
-# ownership is NOT globally sorted, so rank-order concatenation returns
-# a *permuted* -- silently wrong -- vector.
-#
-# ``_OwnedShardDTensor`` carries the partition's global ``owned_nodes``
-# indices and overrides ``full_tensor()`` to scatter each rank's slice
-# into its true global positions via ``gather_owned_to_global`` (the
-# same ``index_put_`` reconstruction used elsewhere in the codebase).
-# It is a thin subclass produced by re-tagging a real ``DTensor`` so
-# ``to_local`` / matmul / the Krylov solvers keep working unchanged.
-# ---------------------------------------------------------------------- #
-if DTENSOR_AVAILABLE and DTensor is not None:
-
-    class _OwnedShardDTensor(DTensor):
-        """``DTensor[Shard(0)]`` that reconstructs the global vector
-        through its partition's ``owned_nodes`` instead of relying on
-        rank-order concatenation."""
-
-        @staticmethod
-        def _wrap(local_slice, mesh, owned_nodes, n_global):
-            obj = DTensor.from_local(local_slice, mesh, [Shard(0)])
-            obj.__class__ = _OwnedShardDTensor
-            obj._owned_nodes = owned_nodes
-            obj._n_global = int(n_global)
-            return obj
-
-        def full_tensor(self):  # type: ignore[override]
-            from .collectives import gather_owned_to_global
-            local = self.to_local().contiguous()
-            owned = self._owned_nodes.to(device=local.device,
-                                         dtype=torch.int64)
-            return gather_owned_to_global(owned, local, self._n_global)
-
-else:
-    _OwnedShardDTensor = None
-
-
-def _wrap_owned_shard(local_slice, mesh, partition, n_global):
-    """Build an owned-aware ``DTensor[Shard(0)]`` if the subclass is
-    available, else fall back to a plain ``DTensor`` (single-process /
-    no-DTensor builds where rank-order == global order)."""
-    if _OwnedShardDTensor is not None:
-        return _OwnedShardDTensor._wrap(
-            local_slice, mesh,
-            partition.owned_nodes, n_global)
-    return DTensor.from_local(local_slice, mesh, [Shard(0)])
+from ._owned_dtensor import (
+    DTENSOR_AVAILABLE,
+    DTensor,
+    Replicate,
+    Shard,
+    _OwnedShardDTensor,
+    _check_owned_shard_matches_partition,
+    _dtensor_module,
+    _is_dtensor,
+    _wrap_owned_shard,
+    ensure_partition_key,
+)
 
 
 # Partition struct + partitioning algorithms (METIS / simple / RCB /
@@ -460,6 +389,7 @@ class DSparseTensor:
             placement = VertexShardReplicated(partition=partition)
         else:
             raise ValueError(f"axis must be 0 or 1, got {axis}")
+        ensure_partition_key(partition, mesh, device=local_tensor.values.device)
         self._spec = DSparseSpec(placement=placement, mesh=mesh,
                                  global_shape=global_shape)
         return self
@@ -665,6 +595,7 @@ class DSparseTensor:
             A.row_indices, A.col_indices,
             int(A.shape[0]), partition_ids, rank,
         )
+        ensure_partition_key(partition, mesh, partition_ids=partition_ids)
         local_st = A.extract_partition(partition)
         return cls.from_sparse_local(
             local_st, mesh, partition,
@@ -680,13 +611,38 @@ class DSparseTensor:
 
     def scatter(self, global_vec: torch.Tensor) -> "DTensor":
         """Convenience: extract this rank's owned slice from a global
-        vector and wrap as a ``DTensor[Shard(0)]``.
+        vector and wrap as an owned-aware ``DTensor[Shard(0)]``.
 
         Common usage::
 
             b_dt = D.scatter(b_global)        # build distributed RHS
             x_dt = solve(D, b_dt)             # distributed solve
             r_dt = b_dt - D @ x_dt            # distributed residual
+            r_full = r_dt.full_tensor()       # global vector in global node order
+
+        The returned vector preserves its global ``.shape``, owned-node
+        partition metadata, and first-order autograd across allowlisted
+        elementwise arithmetic (binary ops with vectors from the same
+        partition, Python scalars, plain 0-D tensors with
+        ``requires_grad=False``, or 0-D ``DTensor[Replicate()]`` /
+        ``DTensor[Partial]`` scalars; unary ops; and in-place variants when
+        no operand requires grad under autograd; ``backward()`` must be
+        called collectively on all ranks; double backward raises
+        ``RuntimeError``) and supports exact scalar reductions (``sum``,
+        ``nansum``, ``mean``, ``norm``, ``dot``, ``inner``, ``vdot``,
+        ``min``, ``max``, ``amin``, ``amax``, ``prod``, ``any``, ``all``,
+        ``count_nonzero``) for uneven shard sizes and non-monotone
+        partitions. On a distributed mesh with autograd enabled, combining an
+        owned-shard vector with a plain 0-D ``torch.Tensor`` that has
+        ``requires_grad=True`` raises ``RuntimeError`` because a plain tensor
+        carries no placement (replicated vs. rank-local): keep reduction
+        results as ``DTensor`` objects (``x / x.norm()``, not
+        ``x / x.norm().full_tensor()``), wrap a replicated differentiable
+        scalar with ``DTensor.from_local(s, mesh, [Replicate()])``, or work
+        on ``.to_local()`` for rank-local values. Operations that would break
+        the 1-D owned-node layout (reshapes, indexing, slicing,
+        ``keepdim=True`` reductions, ``out=`` arguments, or mixing different
+        partitions) raise loudly.
 
         ``global_vec`` is a 1-D ``torch.Tensor`` of size
         ``global_shape[0]``. Every rank should hold the same copy
@@ -698,6 +654,10 @@ class DSparseTensor:
             raise RuntimeError(
                 "scatter() requires a partition map -- build this "
                 "DSparseTensor via .partition(...) or .from_local(...)")
+        if global_vec.ndim != 1 or int(global_vec.shape[0]) != int(self._shape[0]):
+            raise ValueError(
+                f"scatter() expects a 1-D tensor of length {int(self._shape[0])}, "
+                f"got shape {tuple(global_vec.shape)}.")
         owned = partition.owned_nodes.to(device=global_vec.device,
                                           dtype=torch.int64)
         local_slice = global_vec[owned].contiguous()
@@ -788,7 +748,7 @@ class DSparseTensor:
         global_rows = l2g[local_rows]
         global_cols = l2g[local_cols]
 
-        if not (DIST_AVAILABLE and dist.is_initialized()):
+        if self._spec.mesh is None or not (DIST_AVAILABLE and dist.is_initialized()):
             return SparseTensor(local_vals, global_rows, global_cols,
                                  tuple(self._spec.global_shape))
 
@@ -925,6 +885,8 @@ class DSparseTensor:
             except ImportError:
                 from torch.distributed._tensor.device_mesh import init_device_mesh
             mesh = init_device_mesh(str(device.type), (world_size,))
+
+        ensure_partition_key(partition, mesh, partition_ids=partition_ids)
 
         return cls.from_sparse_local(
             local_st, mesh, partition, global_shape=tuple(shape),
@@ -1697,6 +1659,9 @@ class DSparseTensor:
         M_apply = _ds.make_preconditioner(self, preconditioner)
 
         if _is_dtensor(b):
+            _check_owned_shard_matches_partition(
+                b, self._spec.placement.partition, self._spec.mesh,
+                int(self._shape[0]), context="solve DSparseTensor with RHS")
             b_owned = b.to_local()
             wrap_output = True
         else:
@@ -1792,6 +1757,10 @@ class DSparseTensor:
         from . import solve as _ds
 
         if _is_dtensor(u0):
+            _check_owned_shard_matches_partition(
+                u0, self._spec.placement.partition, self._spec.mesh,
+                int(self._shape[0]),
+                context="nonlinear_solve DSparseTensor with initial guess")
             u0_owned = u0.to_local()
             wrap = True
         else:
@@ -1813,8 +1782,14 @@ class DSparseTensor:
             return v
 
         if adjoint_dLdu is not None:
-            dLdu_owned = (adjoint_dLdu.to_local()
-                          if _is_dtensor(adjoint_dLdu) else adjoint_dLdu)
+            if _is_dtensor(adjoint_dLdu):
+                _check_owned_shard_matches_partition(
+                    adjoint_dLdu, self._spec.placement.partition,
+                    self._spec.mesh, int(self._shape[0]),
+                    context="nonlinear_solve DSparseTensor with adjoint_dLdu")
+                dLdu_owned = adjoint_dLdu.to_local()
+            else:
+                dLdu_owned = adjoint_dLdu
             lam = _ds.newton_adjoint_shard(
                 self, u_owned, dLdu_owned, jac_diag_fn,
                 lin_maxiter=lin_maxiter)

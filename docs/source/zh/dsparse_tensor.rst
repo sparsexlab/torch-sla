@@ -40,8 +40,57 @@ Scatter / gather 在全局向量与分片布局之间来回搬运:
 
 .. code-block:: python
 
-   d = D.scatter(global_vec)     # global torch.Tensor -> DTensor[Shard(0)]
+   d = D.scatter(global_vec)     # global torch.Tensor -> owned-shard DTensor[Shard(0)]
    y = (D @ d).full_tensor()     # gather a sharded result back to global
+   r = (d - D @ d).full_tensor() # elementwise ops preserve owned-node order
+
+``scatter``、``D @ x``、``solve`` 和 ``nonlinear_solve`` 返回的 owned-shard
+``DTensor`` 在每个 rank 上都携带分区的全局 ``owned_nodes`` 映射、跨 rank
+确定性分区指纹以及真实的全局 ``.shape``。分布式示例与完整分布式测试套件需要
+PyTorch ``>=2.2``\ （引入 ``torch.distributed.device_mesh``）；
+``_OwnedShardDTensor`` 本身也在 PyTorch ``2.1.2``\ （使用
+``torch.distributed._tensor.device_mesh``）、``2.2.2``、``2.4.1``、
+``2.8.0``、``2.10.0`` 与 ``2.16.0`` 上验证过（CI 覆盖 ``>=2.5`` 分支，
+``2.2``–``2.4`` 与 ``2.1`` 分支为本地验证）。逐元素运算（同一分区向量之间或与
+标量的二元运算、一元运算及原地运算）都会保留 owned-node 布局，因此即使在不均匀
+分片或非单调分区（``rcb`` / ``hilbert`` / ``metis``）下，``.full_tensor()``
+也能按全局节点顺序还原向量。
+
+* **全局标量归约：** ``sum``、``nansum``、``mean``、``norm`` /
+  ``linalg.norm`` / ``linalg.vector_norm``、``dot`` / ``inner`` / ``@``、
+  ``vdot``、``min`` / ``amin``、``max`` / ``amax``、``prod``、``any``、
+  ``all`` 与 ``count_nonzero`` 返回携带精确全局值的 0 维
+  ``DTensor[Replicate()]``\ （因此 ``.to_local()`` 返回全局标量，而非像
+  ``0.5.2`` 那样返回各 rank 的局部部分和）。``equal`` 与 ``allclose`` 返回
+  全局 Python ``bool``。
+* **自动求导（仅一阶、需全 rank 集体调用）：** 允许列表内的逐元素运算、0 维
+  ``DTensor[Replicate()]`` / ``DTensor[Partial]`` 标量与分片向量运算、标量归约、
+  ``.full_tensor()``、``D @ x`` 及 ``requires_grad_()`` 均保留一阶梯度。
+  ``backward()`` 必须在所有 rank 上集体调用（仅在部分 rank 上调用会在反向集合
+  通信处挂起）；二阶求导（``create_graph=True``）会抛出 ``RuntimeError``；
+  开启 autograd 且任一操作数 ``requires_grad=True`` 时，原地运算会明确抛出
+  ``RuntimeError`` 而不会静默丢失梯度。
+* **分布式 mesh 上拒绝需要梯度的普通 0 维张量：** 在分布式 mesh
+  （``world_size > 1``）且开启 autograd 时，将 owned-shard ``DTensor`` 与
+  ``requires_grad=True`` 的普通 0 维 ``torch.Tensor`` 混用会在前向抛出
+  ``RuntimeError``，因为普通张量不携带 placement 信息（无法区分全局复制还是
+  rank 本地）。在 ``0.5.2`` 的均匀 ``simple`` 分片上，普通 0 维叶子标量曾可运行并
+  返回各 rank 局部梯度，因此属于行为变更：请保持归约结果为 ``DTensor``\
+  （例如使用 ``x / x.norm()`` 而非 ``x / x.norm().full_tensor()``），或使用
+  ``DTensor.from_local(s, mesh, [Replicate()])`` 显式包装全局复制的可微标量，
+  或对 rank 本地标量在 ``.to_local()`` 上运算。Python 标量、
+  ``requires_grad=False`` 的普通 0 维张量、``torch.no_grad()`` 以及单进程
+  （``world_size == 1`` / ``mesh=None``）mesh 仍正常支持。
+* **复数实部与虚部：** 复数张量上的 ``.real`` / ``torch.real`` 与 ``.imag`` /
+  ``torch.imag`` 返回连续拷贝而非视图。
+* **严格失败关闭（fail-closed）：** 不在允许列表内的操作即使在均匀
+  ``simple`` 分片上也会抛出 ``NotImplementedError``、``ValueError`` 或
+  ``RuntimeError``\ （包括 ``reshape`` / ``view`` / ``unsqueeze``、索引与切片、
+  ``cat`` / ``stack``、``keepdim=True``、``min``/``max(dim=...)``、
+  ``argmax`` / ``argmin``、``flip`` / ``roll`` / ``cumsum`` / ``sort`` /
+  ``topk`` / ``outer``、``out=``、``detach_()``、``bool()``、跨设备
+  ``.to()`` / ``.cuda()`` / ``.cpu()`` 以及混用不同分区的向量）。若需执行通用
+  张量或 FSDP/TP 操作，请先调用 ``.full_tensor()`` 或 ``.to_local()``。
 
 分布式求解与语法糖 API
 ----------------------
