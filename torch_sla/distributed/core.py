@@ -57,6 +57,7 @@ from ._owned_dtensor import (
     _dtensor_module,
     _is_dtensor,
     _wrap_owned_shard,
+    ensure_partition_key,
 )
 
 
@@ -388,6 +389,7 @@ class DSparseTensor:
             placement = VertexShardReplicated(partition=partition)
         else:
             raise ValueError(f"axis must be 0 or 1, got {axis}")
+        ensure_partition_key(partition, mesh, device=local_tensor.values.device)
         self._spec = DSparseSpec(placement=placement, mesh=mesh,
                                  global_shape=global_shape)
         return self
@@ -593,6 +595,7 @@ class DSparseTensor:
             A.row_indices, A.col_indices,
             int(A.shape[0]), partition_ids, rank,
         )
+        ensure_partition_key(partition, mesh, partition_ids=partition_ids)
         local_st = A.extract_partition(partition)
         return cls.from_sparse_local(
             local_st, mesh, partition,
@@ -617,14 +620,16 @@ class DSparseTensor:
             r_dt = b_dt - D @ x_dt            # distributed residual
             r_full = r_dt.full_tensor()       # global vector in global node order
 
-        The returned vector preserves its global ``.shape`` and owned-node
-        partition metadata across elementwise arithmetic (binary ops with
-        vectors from the same partition or scalars, unary ops, and in-place
-        variants) and supports exact scalar reductions (``sum``, ``mean``,
-        ``norm``, ``dot``, ``min``, ``max``, ``prod``, ``any``, ``all``)
-        for uneven shard sizes and non-monotone partitions. Operations that
-        would break the 1-D owned-node layout (reshapes, indexing, slicing,
-        non-scalar reductions, or mixing different partitions) raise loudly.
+        The returned vector preserves its global ``.shape``, owned-node
+        partition metadata, and autograd across elementwise arithmetic (binary
+        ops with vectors from the same partition or scalars, unary ops, and
+        in-place variants when ``requires_grad=False``) and supports exact
+        scalar reductions (``sum``, ``nansum``, ``mean``, ``norm``, ``dot``,
+        ``inner``, ``vdot``, ``min``, ``max``, ``amin``, ``amax``, ``prod``,
+        ``any``, ``all``, ``count_nonzero``) for uneven shard sizes and
+        non-monotone partitions. Operations that would break the 1-D owned-node
+        layout (reshapes, indexing, slicing, ``keepdim=True`` reductions,
+        ``out=`` arguments, or mixing different partitions) raise loudly.
 
         ``global_vec`` is a 1-D ``torch.Tensor`` of size
         ``global_shape[0]``. Every rank should hold the same copy
@@ -867,6 +872,8 @@ class DSparseTensor:
             except ImportError:
                 from torch.distributed._tensor.device_mesh import init_device_mesh
             mesh = init_device_mesh(str(device.type), (world_size,))
+
+        ensure_partition_key(partition, mesh, partition_ids=partition_ids)
 
         return cls.from_sparse_local(
             local_st, mesh, partition, global_shape=tuple(shape),

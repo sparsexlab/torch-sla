@@ -170,6 +170,33 @@ def reverse_halo_exchange(D, w: torch.Tensor, partition) -> torch.Tensor:
     return w
 
 
+class _HaloExchangePadFn(torch.autograd.Function):
+    """Differentiable owned -> padded-local halo exchange for ``D @ x``.
+
+    Forward pads ``x_owned`` to ``(num_local,)`` and fills halo slots via
+    :func:`halo_exchange`. Backward ships halo-slot gradients back to their
+    owning ranks via :func:`reverse_halo_exchange` and returns the owned slice.
+    """
+
+    @staticmethod
+    def forward(ctx, x_owned: torch.Tensor, D, partition, num_owned: int, num_local: int):  # type: ignore[override]
+        ctx.D = D
+        ctx.partition = partition
+        ctx.num_owned = num_owned
+        x_padded = torch.zeros(num_local, dtype=x_owned.dtype, device=x_owned.device)
+        x_padded[:num_owned] = x_owned.detach()
+        halo_exchange(D, x_padded, partition)
+        return x_padded
+
+    @staticmethod
+    def backward(ctx, grad_x_padded: torch.Tensor):  # type: ignore[override]
+        if grad_x_padded is None:
+            return None, None, None, None, None
+        w = grad_x_padded.clone()
+        reverse_halo_exchange(ctx.D, w, ctx.partition)
+        return w[: ctx.num_owned].contiguous(), None, None, None, None
+
+
 def matmul_row_shard(D, x: Any) -> Any:
     """Row-sharded ``D @ x``. Pad owned -> local, halo exchange, local
     SpMV, slice back to owned-row range. Returns ``DTensor[Shard(0)]``
@@ -194,17 +221,32 @@ def matmul_row_shard(D, x: Any) -> Any:
     else:
         x_local = x
 
+    needs_grad = bool(
+        torch.is_grad_enabled()
+        and (x_local.requires_grad or D._local_tensor.values.requires_grad)
+    )
     if x_local.shape[0] == num_owned:
-        x_padded = torch.zeros(num_local, dtype=x_local.dtype, device=x_local.device)
-        x_padded[:num_owned] = x_local
+        if needs_grad:
+            x_padded = _HaloExchangePadFn.apply(
+                x_local, D, partition, num_owned, num_local
+            )
+        else:
+            x_padded = torch.zeros(num_local, dtype=x_local.dtype, device=x_local.device)
+            x_padded[:num_owned] = x_local
+            halo_exchange(D, x_padded, partition)
     elif x_local.shape[0] == num_local:
+        if needs_grad:
+            raise RuntimeError(
+                "Autograd through D @ x_local with pre-padded length num_local "
+                "is not supported; pass an owned-length vector (num_owned)."
+            )
         x_padded = x_local
+        halo_exchange(D, x_padded, partition)
     else:
         raise ValueError(
             f"x has shape[0]={x_local.shape[0]}, expected num_owned "
             f"({num_owned}) or num_local ({num_local}).")
 
-    halo_exchange(D, x_padded, partition)
     y_owned = (D._local_tensor @ x_padded)[:num_owned]
 
     if _is_dtensor(x):

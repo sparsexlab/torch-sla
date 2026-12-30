@@ -48,16 +48,37 @@ Scatter / gather move a global vector in and out of the sharded layout:
    r = (d - D @ d).full_tensor() # elementwise ops preserve owned-node order
 
 The owned-shard ``DTensor`` returned by ``scatter``, ``D @ x``, ``solve``, and
-``nonlinear_solve`` carries the partition's global ``owned_nodes`` map and the
-true global ``.shape`` on every rank. Elementwise arithmetic (binary ops with
-vectors from the same partition or scalars, unary ops, and in-place variants)
-preserves the owned-node layout so ``.full_tensor()`` reconstructs the vector
-in global node order for both uneven shard sizes and non-monotone partitions
-(``rcb`` / ``hilbert`` / ``metis``). Exact full-vector scalar reductions
-(``sum``, ``mean``, ``norm``, ``dot``, ``vdot``, ``min``, ``max``, ``prod``,
-``any``, ``all``) are also supported; operations that break the 1-D owned-node
-layout (reshapes, indexing, slicing, non-scalar reductions, or mixing vectors
-from different partitions) raise an explicit error.
+``nonlinear_solve`` carries the partition's global ``owned_nodes`` map, a
+deterministic cross-rank partition fingerprint, and the true global ``.shape``
+on every rank (tested on PyTorch 2.1 through 2.16). Elementwise arithmetic
+(binary ops with vectors from the same partition or scalars, unary ops, and
+in-place variants) preserves the owned-node layout so ``.full_tensor()``
+reconstructs the vector in global node order for both uneven shard sizes and
+non-monotone partitions (``rcb`` / ``hilbert`` / ``metis``).
+
+* **Global scalar reductions:** ``sum``, ``nansum``, ``mean``, ``norm`` /
+  ``linalg.norm`` / ``linalg.vector_norm``, ``dot`` / ``inner`` / ``@``,
+  ``vdot``, ``min`` / ``amin``, ``max`` / ``amax``, ``prod``, ``any``, ``all``,
+  and ``count_nonzero`` return a 0-D ``DTensor[Replicate()]`` holding the
+  exact global scalar (so ``.to_local()`` returns the global value rather than
+  a rank-local partial value, unlike ``0.5.2``). ``equal`` and ``allclose``
+  return a global Python ``bool``.
+* **Autograd:** gradients are preserved end-to-end through allowlisted
+  elementwise ops, scalar reductions, ``.full_tensor()``, ``D @ x``, and
+  ``requires_grad_()``. In-place ops on owned-shard vectors with
+  ``requires_grad=True`` raise ``RuntimeError`` under autograd rather than
+  silently losing gradients.
+* **Complex parts:** ``.real`` / ``torch.real`` and ``.imag`` / ``torch.imag``
+  return contiguous copies on complex vectors.
+* **Strict fail-closed behaviour:** operations outside the allowlist raise
+  ``NotImplementedError``, ``ValueError``, or ``RuntimeError`` even on even
+  ``simple`` shards (including ``reshape`` / ``view`` / ``unsqueeze``,
+  indexing/slicing, ``cat`` / ``stack``, ``keepdim=True``,
+  ``min``/``max(dim=...)``, ``argmax`` / ``argmin``, ``flip`` / ``roll`` /
+  ``cumsum`` / ``sort`` / ``topk`` / ``outer``, ``out=``, ``detach_()``,
+  ``bool()``, cross-device ``.to()`` / ``.cuda()`` / ``.cpu()``, and mixing
+  vectors from different partitions). Call ``.full_tensor()`` or
+  ``.to_local()`` first for general tensor or FSDP/TP operations.
 
 Distributed solves and the sugar API
 -------------------------------------

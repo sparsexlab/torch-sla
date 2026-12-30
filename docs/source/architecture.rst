@@ -237,7 +237,13 @@ decision:
 * Placement *list* over mesh dims ≅ DTensor's multi-axis sharding.
 * Spec's ``mesh`` + ``global_shape`` separation ≅ DTensorSpec.
 
-By staying parallel to DTensor, torch-sla composes cleanly with
-PyTorch's distributed ecosystem (FSDP, TP, DCP) -- a sparse vector
-result from ``DSparseTensor.matvec`` is already a ``DTensor`` with the
-right placement, ready to feed into a downstream FSDP module.
+By staying parallel to DTensor, torch-sla shares ``DeviceMesh`` and
+placement concepts with PyTorch's distributed ecosystem. Because
+``DSparseTensor`` partitions arbitrary graphs into irregular, possibly
+non-monotone row sets, vector results from ``scatter``, ``D @ x``,
+``solve``, and ``nonlinear_solve`` are returned as an owned-shard
+``DTensor[Shard(0)]`` subclass that supports allowlisted elementwise
+arithmetic, exact global scalar reductions, autograd, and
+``.full_tensor()``; convert via ``.full_tensor()`` or ``.to_local()``
+before passing into general FSDP/TP modules or layout-changing tensor
+operations (which otherwise raise ``NotImplementedError``).

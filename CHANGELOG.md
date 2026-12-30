@@ -40,6 +40,37 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `examples/distributed/README.md` (table and API-at-a-glance snippet); and
   aligned the distributed launch command in the top-level `README.md`.
 
+- **Owned-shard `DTensor` semantics (behaviour changes vs. `0.5.2`):**
+  - **Strict op allowlist:** operations on owned-shard `DTensor` vectors that
+    are not on the supported elementwise / scalar-reduction allowlist now raise
+    `NotImplementedError` (or `ValueError` / `RuntimeError`) even on even
+    `simple` shards where plain `DTensor` happened to accept them in `0.5.2`.
+    This includes `reshape` / `view` / `unsqueeze`, indexing and slicing,
+    `cat` / `stack`, `keepdim=True` reductions, `min`/`max(dim=...)`,
+    `argmax` / `argmin`, `flip` / `roll` / `cumsum` / `sort` / `topk` /
+    `outer`, `out=` arguments, `detach_()`, `bool()`, and cross-device moves
+    (`.to(other_device)` / `.cuda()` / `.cpu()`). Call `.full_tensor()` or
+    `.to_local()` first when you need general tensor layout or FSDP/TP ops.
+  - **Replicated scalar reductions:** scalar reductions (`sum`, `nansum`,
+    `mean`, `norm`, `linalg.norm`, `linalg.vector_norm`, `dot`, `inner`, `@`,
+    `vdot`, `min`, `max`, `amin`, `amax`, `prod`, `any`, `all`,
+    `count_nonzero`) now return a 0-D `DTensor[Replicate()]` holding the exact
+    global value instead of a per-rank `Partial(...)` scalar, so `.to_local()`
+    on e.g. `b_dt.sum()` now returns the global scalar rather than a rank-local
+    partial sum.
+  - **Autograd:** gradients are preserved end-to-end through allowlisted
+    elementwise operations, scalar reductions, `.full_tensor()`, `D @ x`, and
+    `requires_grad_()`. In-place operations on owned-shard vectors with
+    `requires_grad=True` raise `RuntimeError` under autograd instead of
+    silently losing gradients.
+  - **Complex `.real` / `.imag`:** return contiguous owned-shard copies on
+    complex vectors (rather than views).
+  - **PyTorch DTensor version compatibility:** supports PyTorch `2.1` through
+    `2.16` (including the `torch.distributed._tensor._Partial` fallback and
+    PyTorch `2.1` `DTensor.__new__` / replicated-scalar `.full_tensor()` shims)
+    without changing the declared `torch>=1.10.0` minimum requirement (PyTorch
+    `2.0` and `<2.0` DTensor paths are untested).
+
 ### Fixed
 
 - **Owned-shard `DTensor` arithmetic, `.shape`, and `.full_tensor()` on uneven
@@ -47,7 +78,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   In `0.5.2` and earlier releases, `_OwnedShardDTensor` omitted the global
   `shape` when wrapping local owned slices via `DTensor.from_local` (producing
   wrong, rank-inconsistent `.shape` values whenever `n % world_size != 0`) and
-  did not override `__torch_dispatch__`, so any `DTensor` arithmetic (such as
+  did not intercept `DTensor` operations, so any `DTensor` arithmetic (such as
   `b_dt - D @ x_dt`, `b_dt + y_dt`, `2.0 * b_dt`, or `-x_dt`) stripped the
   subclass to a plain `DTensor`. Calling `.full_tensor()` on that result either
   aborted the process on uneven shards (`SIGABRT` in Gloo `op.nread ==
@@ -55,15 +86,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   returned a rank-order permuted vector on non-monotone partitions (`rcb`,
   `hilbert`, `metis`) even with equal shard sizes. `_OwnedShardDTensor` now
   passes the true global `shape=(n_global,)` / `stride=(1,)` on every rank,
-  preserves its subclass and `owned_nodes` metadata across allowlisted
-  elementwise unary, binary, ternary, and in-place operations (validating
-  partition compatibility across operands as well as in `D @ x`, `solve`, and
-  `nonlinear_solve`), computes exact full-vector scalar reductions (`sum`,
-  `mean`, `norm`, `dot`, `vdot`, `min`, `max`, `prod`, `any`, `all`, `equal`,
-  `allclose`) across arbitrary uneven and empty shards, supports synchronous
-  `redistribute(placements=[Replicate()])`, and raises explicit errors
-  (`NotImplementedError`, `ValueError`, or `RuntimeError`) for layout-breaking
-  operations or mismatched partitions.
+  enforces a single allowlist in `__torch_function__` with a fail-closed
+  `__torch_dispatch__` guard (covering both positional and keyword argument
+  forms), validates partition compatibility via a deterministic cross-rank
+  partition fingerprint (no conditional collectives), computes exact
+  full-vector scalar reductions with NaN/inf propagation, empty-shard/empty-vector
+  handling, and `int16` wire widening, preserves autograd across elementwise
+  ops, reductions, `.full_tensor()`, and `D @ x`, supports synchronous
+  `redistribute(placements=[Replicate()])`, and raises explicit errors for
+  layout-breaking operations, `out=` arguments, cross-device moves, or
+  mismatched partitions.
 
 ## [0.5.2] - 2026-12-28
 

@@ -230,6 +230,10 @@ torch-sla 的 :meth:`~torch_sla.SparseTensor.partition_for_rank` 通过
 * mesh 维度上的 placement *列表* ≅ DTensor 的多轴分片。
 * spec 中 ``mesh`` + ``global_shape`` 的分离 ≅ DTensorSpec。
 
-通过与 DTensor 保持平行,torch-sla 能干净地与 PyTorch 的分布式生态
-(FSDP、TP、DCP)组合 —— ``DSparseTensor.matvec`` 给出的稀疏向量结果,本身
-就是一个带有正确 placement 的 ``DTensor``,可以直接喂给下游的 FSDP 模块。
+通过与 DTensor 保持平行,torch-sla 与 PyTorch 分布式生态共享 ``DeviceMesh``
+与 placement 概念。由于 ``DSparseTensor`` 会将任意图划分为不规则且可能非单调的
+行集合,``scatter``、``D @ x``、``solve`` 与 ``nonlinear_solve`` 返回的向量结果
+是一个携带 ``owned_nodes`` 元数据的 ``DTensor[Shard(0)]`` 子类,直接支持白名单
+逐元素运算、精确的全局标量归约、自动求导与 ``.full_tensor()``;在接入通用
+FSDP/TP 模块或改变布局的张量操作之前,请先调用 ``.full_tensor()`` 或
+``.to_local()``\ (否则这些操作会抛出 ``NotImplementedError``)。

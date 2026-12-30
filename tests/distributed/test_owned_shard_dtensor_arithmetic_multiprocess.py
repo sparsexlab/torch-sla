@@ -17,10 +17,17 @@ Covers the defects previously present on ``_OwnedShardDTensor``:
 3. Exact scalar reductions (``sum``, ``mean``, ``norm``, ``dot``,
    ``vdot``, ``min``, ``max``, ``prod``, ``any``, ``all``, ``equal``,
    ``allclose``) on irregular/uneven/non-monotone partitions.
-4. Loud errors (``ValueError``, ``TypeError``, ``NotImplementedError``)
+4. Loud errors (``ValueError``, ``RuntimeError``, ``NotImplementedError``)
    when mixing vectors from different partitions, mixing with non-scalar
    plain tensors/DTensors, or invoking operations that do not preserve
    the 1-D owned-node layout.
+5. Regression coverage for keyword-argument forms (B1), central ``out=``
+   rejection (B2), NaN/inf propagation in reductions (B3), autograd
+   entry-by-entry parity on uneven/non-monotone shards including
+   ``D @ x`` and ``requires_grad_`` (B4), cross-version PyTorch DTensor
+   compatibility (B5), empty-global-vector ``norm`` semantics (B6), and
+   deterministic partition-key identity without conditional collectives
+   (B7).
 """
 
 from __future__ import annotations
@@ -34,6 +41,14 @@ import torch.distributed as dist
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from _mp_helpers import run_multiprocess
+
+
+def _init_mesh(device_type: str, world_size: int):
+    try:
+        from torch.distributed.device_mesh import init_device_mesh
+    except ImportError:
+        from torch.distributed._tensor.device_mesh import init_device_mesh
+    return init_device_mesh(device_type, (world_size,))
 
 
 def _is_nonmonotone_across_ranks(owned: torch.Tensor, world_size: int) -> bool:
@@ -68,7 +83,7 @@ def _check_entrywise_ops(D, A, b_global: torch.Tensor, y_global: torch.Tensor) -
     """Exercise arithmetic, unary, in-place, complex, scalar reductions,
     and redistribute on ``D``, asserting entry-by-entry equality against
     the single-process reference on this rank."""
-    from torch.distributed.tensor.placement_types import Replicate
+    from torch_sla.distributed._owned_dtensor import Replicate
 
     n = int(A.shape[0])
     b_dt = D.scatter(b_global)
@@ -236,10 +251,9 @@ def _check_entrywise_ops(D, A, b_global: torch.Tensor, y_global: torch.Tensor) -
 
 
 def _uneven_worker(rank: int, world_size: int, n: int) -> dict:
-    from torch.distributed.device_mesh import init_device_mesh
     from torch_sla import DSparseTensor, SparseTensor, solve, SolverConfig
 
-    mesh = init_device_mesh("cpu", (world_size,))
+    mesh = _init_mesh("cpu", world_size)
     A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
     D = DSparseTensor.partition(A, mesh, partition_method="simple")
 
@@ -287,11 +301,10 @@ def test_uneven_shards_arithmetic_and_shape(world_size: int, n: int):
 
 
 def _unbalanced_and_empty_worker(rank: int, world_size: int) -> dict:
-    from torch.distributed.device_mesh import init_device_mesh
     from torch_sla import DSparseTensor, SparseTensor
     from torch_sla.partition import build_partition
 
-    mesh = init_device_mesh("cpu", (world_size,))
+    mesh = _init_mesh("cpu", world_size)
 
     # Case A: heavily unbalanced non-chunk sizes [1, 1, 23] (n=25, ws=3),
     # also non-monotone: rank 0 owns [12], rank 1 owns [5], rank 2 owns the rest.
@@ -364,10 +377,9 @@ def test_heavily_unbalanced_and_empty_shard():
 
 
 def _nonmonotone_worker(rank: int, world_size: int, method: str, n: int) -> dict:
-    from torch.distributed.device_mesh import init_device_mesh
     from torch_sla import DSparseTensor, SparseTensor
 
-    mesh = init_device_mesh("cpu", (world_size,))
+    mesh = _init_mesh("cpu", world_size)
     A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
     coords = _interleaved_coords(n)
     D = DSparseTensor.partition(A, mesh, partition_method=method, coords=coords)
@@ -426,10 +438,9 @@ def test_nonmonotone_partitions_entrywise(
 
 
 def _metis_worker(rank: int, world_size: int, n: int) -> dict:
-    from torch.distributed.device_mesh import init_device_mesh
     from torch_sla import DSparseTensor, SparseTensor
 
-    mesh = init_device_mesh("cpu", (world_size,))
+    mesh = _init_mesh("cpu", world_size)
     # 2-D grid graph so METIS has a real graph to partition non-monotonely
     m = 5
     rows, cols, vals = [], [], []
@@ -472,13 +483,17 @@ def test_metis_partition_entrywise(world_size: int, n: int):
 
 
 def _loud_errors_worker(rank: int, world_size: int) -> dict:
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import DTensor
-    from torch.distributed.tensor.placement_types import Partial, Replicate, Shard
     from torch_sla import DSparseTensor, SparseTensor, solve
+    from torch_sla.distributed._owned_dtensor import (
+        DTensor,
+        Partial,
+        Replicate,
+        Shard,
+        _FROM_LOCAL_HAS_SHAPE,
+    )
     from torch_sla.partition import build_partition
 
-    mesh = init_device_mesh("cpu", (world_size,))
+    mesh = _init_mesh("cpu", world_size)
     n = 25
     A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
     coords = _interleaved_coords(n)
@@ -552,13 +567,25 @@ def _loud_errors_worker(rank: int, world_size: int) -> dict:
         _ = b_simple + torch.ones_like(b_simple.to_local())
 
     # Mixing with non-scalar plain DTensor -> RuntimeError
-    plain_dt = DTensor.from_local(
-        torch.ones_like(b_simple.to_local()),
-        mesh,
-        [Shard(0)],
-        shape=torch.Size((n,)),
-        stride=(1,),
-    )
+    if _FROM_LOCAL_HAS_SHAPE:
+        plain_dt = DTensor.from_local(
+            torch.ones_like(b_simple.to_local()),
+            mesh,
+            [Shard(0)],
+            run_check=False,
+            shape=torch.Size((n,)),
+            stride=(1,),
+        )
+    else:
+        plain_dt = DTensor(
+            torch.ones_like(b_simple.to_local()),
+            mesh,
+            (Shard(0),),
+            shape=torch.Size((n,)),
+            dtype=b_simple.dtype,
+            requires_grad=False,
+            stride=(1,),
+        )
     with pytest.raises(RuntimeError, match="plain 1-D DTensor"):
         _ = b_simple + plain_dt
 
@@ -590,6 +617,8 @@ def _loud_errors_worker(rank: int, world_size: int) -> dict:
         ("topk", lambda: b_simple.topk(3)),
         ("outer", lambda: torch.outer(b_simple, b_simple)),
         ("nonzero", lambda: torch.nonzero(b_simple)),
+        ("detach_", lambda: b_simple.detach_()),
+        ("bool_cast", lambda: bool(b_simple)),
         ("redistribute_partial", lambda: b_simple.redistribute(placements=[Partial()])),
         (
             "redistribute_async",
@@ -616,7 +645,384 @@ def test_loud_errors_on_invalid_ops_and_mismatched_partitions():
     results = run_multiprocess(_loud_errors_worker, world_size=3, timeout=120.0)
     assert len(results) == 3
     for r in results:
-        assert r["checked_unsupported"] == 28
+        assert r["checked_unsupported"] == 30
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for review findings B1, B2, B3, B6, B7 & added ops
+# ---------------------------------------------------------------------------
+
+
+def _review_b1_b2_b3_b6_b7_worker(rank: int, world_size: int) -> dict:
+    import math
+
+    from torch_sla import DSparseTensor, SparseTensor
+    from torch_sla.distributed._owned_dtensor import _OwnedShardDTensor
+    from torch_sla.partition import build_partition
+
+    mesh = _init_mesh("cpu", world_size)
+    n = 11
+    A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
+    coords = _interleaved_coords(n)
+    D = DSparseTensor.partition(A, mesh, partition_method="rcb", coords=coords)
+
+    b = torch.arange(1, n + 1, dtype=torch.float64) - 5.5
+    y = torch.arange(n, 0, -1, dtype=torch.float64) * 0.5 - 2.0
+    b_dt = D.scatter(b)
+    y_dt = D.scatter(y)
+    zc = b + 1j * y
+    zc_dt = b_dt + 1j * y_dt
+
+    # --- B1: keyword arguments must match positional semantics ---
+    assert torch.allclose(torch.min(b_dt, other=y_dt).full_tensor(), torch.minimum(b, y))
+    assert torch.allclose(torch.max(b_dt, other=y_dt).full_tensor(), torch.maximum(b, y))
+    assert torch.allclose(torch.min(input=b_dt, other=y_dt).full_tensor(), torch.minimum(b, y))
+    assert torch.allclose(torch.max(input=b_dt, other=y_dt).full_tensor(), torch.maximum(b, y))
+    assert torch.allclose(torch.min(b_dt, y_dt).full_tensor(), torch.minimum(b, y))
+    assert torch.allclose(torch.max(b_dt, y_dt).full_tensor(), torch.maximum(b, y))
+    assert abs(torch.sum(input=b_dt, dim=0).full_tensor().item() - b.sum().item()) < 1e-12
+    assert (
+        abs(torch.mean(input=b_dt, dtype=torch.float64).full_tensor().item() - b.mean().item())
+        < 1e-12
+    )
+    assert abs(torch.norm(input=b_dt, p=1).full_tensor().item() - b.norm(p=1).item()) < 1e-12
+    assert (
+        abs(
+            torch.linalg.vector_norm(x=b_dt, ord=float("inf")).full_tensor().item()
+            - torch.linalg.vector_norm(b, ord=float("inf")).item()
+        )
+        < 1e-12
+    )
+    assert (
+        abs(torch.dot(input=b_dt, tensor=y_dt).full_tensor().item() - torch.dot(b, y).item())
+        < 1e-12
+    )
+    assert (
+        abs(torch.inner(input=b_dt, other=y_dt).full_tensor().item() - torch.inner(b, y).item())
+        < 1e-12
+    )
+    assert (
+        abs(torch.vdot(input=zc_dt, other=zc_dt).full_tensor().item() - torch.vdot(zc, zc).item())
+        < 1e-11
+    )
+    assert torch.allclose(
+        torch.where(condition=b_dt > 0, input=b_dt, other=y_dt).full_tensor(),
+        torch.where(b > 0, b, y),
+    )
+    assert torch.allclose(b_dt.add(other=y_dt, alpha=2.5).full_tensor(), b.add(y, alpha=2.5))
+    assert torch.allclose(b_dt.clamp(min=-1.0, max=1.5).full_tensor(), b.clamp(min=-1.0, max=1.5))
+    assert torch.allclose(b_dt.pow(exponent=2.0).full_tensor(), b.pow(2.0))
+
+    # --- B2: out= rejected centrally without modifying the buffer ---
+    buf_s = torch.tensor(-999.0, dtype=torch.float64)
+    buf_b = torch.tensor(False)
+    buf_i = torch.tensor(-999, dtype=torch.int64)
+    buf_v = torch.full((n,), -999.0, dtype=torch.float64)
+    out_calls = [
+        lambda: torch.sum(b_dt, dim=0, out=buf_s),
+        lambda: torch.nansum(b_dt, dim=0, out=buf_s),
+        lambda: torch.mean(b_dt, dim=0, out=buf_s),
+        lambda: torch.norm(b_dt, out=buf_s),
+        lambda: torch.linalg.vector_norm(b_dt, out=buf_s),
+        lambda: torch.amin(b_dt, dim=0, out=buf_s),
+        lambda: torch.amax(b_dt, dim=0, out=buf_s),
+        lambda: torch.min(b_dt, out=buf_s),
+        lambda: torch.max(b_dt, out=buf_s),
+        lambda: torch.prod(b_dt, dim=0, out=buf_s),
+        lambda: torch.any(b_dt > 0, dim=0, out=buf_b),
+        lambda: torch.all(b_dt > 0, dim=0, out=buf_b),
+        lambda: torch.dot(b_dt, y_dt, out=buf_s),
+        lambda: torch.add(b_dt, y_dt, out=buf_v),
+        lambda: torch.min(b_dt, other=y_dt, out=buf_v),
+    ]
+    for fn in out_calls:
+        with pytest.raises(NotImplementedError, match="out="):
+            fn()
+    assert buf_s.item() == -999.0
+    assert buf_b.item() is False
+    assert buf_i.item() == -999
+    assert (buf_v == -999.0).all()
+
+    # --- B3: NaN and inf propagation across ranks ---
+    D_s = DSparseTensor.partition(A, mesh, partition_method="simple")
+    # Put NaN on rank 0 (idx 1), rank 1 (idx 5), rank 2 (idx 9) separately
+    for nan_idx in (1, 5, 9):
+        v_nan = torch.arange(1, n + 1, dtype=torch.float64)
+        v_nan[nan_idx] = float("nan")
+        v_dt = D_s.scatter(v_nan)
+        for name, val in [
+            ("min", v_dt.min().full_tensor().item()),
+            ("max", v_dt.max().full_tensor().item()),
+            ("amin", v_dt.amin().full_tensor().item()),
+            ("amax", v_dt.amax().full_tensor().item()),
+            ("norm_inf", v_dt.norm(p=float("inf")).full_tensor().item()),
+            ("norm_ninf", v_dt.norm(p=float("-inf")).full_tensor().item()),
+            ("sum", v_dt.sum().full_tensor().item()),
+            ("mean", v_dt.mean().full_tensor().item()),
+            ("prod", (v_dt * 0.1).prod().full_tensor().item()),
+            ("norm2", v_dt.norm().full_tensor().item()),
+            ("norm1", v_dt.norm(p=1).full_tensor().item()),
+            ("dot", torch.dot(v_dt, D_s.scatter(y)).full_tensor().item()),
+        ]:
+            assert math.isnan(val), f"nan_idx={nan_idx} {name}: expected NaN, got {val}"
+        # nansum ignores NaN
+        assert abs(torch.nansum(v_dt).full_tensor().item() - torch.nansum(v_nan).item()) < 1e-12
+        # allclose equal_nan=True vs False
+        assert torch.allclose(v_dt, v_dt.clone(), equal_nan=True) is True
+        assert torch.allclose(v_dt, v_dt.clone(), equal_nan=False) is False
+
+    # +/-inf propagation
+    v_inf = torch.arange(1, n + 1, dtype=torch.float64)
+    v_inf[5] = float("inf")
+    v_inf[9] = float("-inf")
+    v_inf_dt = D_s.scatter(v_inf)
+    assert (
+        math.isinf(v_inf_dt.max().full_tensor().item()) and v_inf_dt.max().full_tensor().item() > 0
+    )
+    assert (
+        math.isinf(v_inf_dt.min().full_tensor().item()) and v_inf_dt.min().full_tensor().item() < 0
+    )
+    assert math.isinf(v_inf_dt.norm(p=float("inf")).full_tensor().item())
+    assert abs(v_inf_dt.norm(p=float("-inf")).full_tensor().item() - 1.0) < 1e-12
+
+    # --- B6: empty global vector (n_global == 0) ---
+    empty_local = torch.empty(0, dtype=torch.float64)
+    empty_owned = torch.empty(0, dtype=torch.int64)
+    empty_dt = _OwnedShardDTensor._wrap(empty_local, mesh, empty_owned, 0)
+    assert tuple(empty_dt.shape) == (0,)
+    for bad_p in (float("inf"), float("-inf"), -2.0):
+        with pytest.raises(RuntimeError):
+            _ = empty_dt.norm(p=bad_p)
+    for ok_p in (0.0, 1.0, 2.0):
+        assert empty_dt.norm(p=ok_p).full_tensor().item() == 0.0
+    for fn in (empty_dt.min, empty_dt.max, empty_dt.amin, empty_dt.amax):
+        with pytest.raises(RuntimeError):
+            _ = fn()
+    assert empty_dt.sum().full_tensor().item() == 0.0
+    assert math.isnan(empty_dt.mean().full_tensor().item())
+
+    # --- B7: rank-asymmetric owned_nodes object identity must not deadlock ---
+    owned = D_s.spec.placement.partition.owned_nodes
+    owned_b = owned.clone() if rank == 1 else owned
+    loc = torch.arange(1, owned.numel() + 1, dtype=torch.float64)
+    dt1 = _OwnedShardDTensor._wrap(loc, mesh, owned, n)
+    dt2 = _OwnedShardDTensor._wrap(loc * 2.0, mesh, owned_b, n)
+    # Without B7 fix, rank 0/2 skip collective while rank 1 enters MIN -> deadlock!
+    s_asym = (dt1 + dt2).sum().full_tensor().item()
+    assert abs(s_asym - 3.0 * dt1.sum().full_tensor().item()) < 1e-12
+
+    # --- Notes 3 & 5: int16/short, real/imag funcs, type_as, new ops, uint8 any/all ---
+    b_int = torch.arange(1, n + 1, dtype=torch.int16)
+    bi_dt = D.scatter(b_int)
+    assert bi_dt.dtype == torch.int16
+    assert torch.equal(bi_dt.full_tensor(), b_int)
+    assert torch.equal(b_dt.short().full_tensor(), b.short())
+    assert bi_dt.min().full_tensor().item() == 1
+    assert bi_dt.max().full_tensor().item() == n
+    assert bi_dt.sum().full_tensor().item() == int(b_int.sum().item())
+    assert bi_dt.sum(dtype=torch.int16).full_tensor().item() == int(
+        b_int.sum(dtype=torch.int16).item()
+    )
+
+    assert torch.allclose(torch.real(zc_dt).full_tensor(), torch.real(zc))
+    assert torch.allclose(torch.imag(zc_dt).full_tensor(), torch.imag(zc))
+    assert b_dt.type_as(b_dt.float()).dtype == torch.float32
+    assert torch.allclose(b_dt.type_as(b_dt.float()).full_tensor(), b.float())
+    assert torch.allclose(b_dt.t().full_tensor(), b.t())
+    assert torch.count_nonzero(b_dt > 0).full_tensor().item() == int(
+        torch.count_nonzero(b > 0).item()
+    )
+    u8_dt = (b_dt > 0).to(torch.uint8)
+    assert u8_dt.any().dtype == torch.uint8 and u8_dt.any().full_tensor().item() == 1
+    assert u8_dt.all().dtype == torch.uint8 and u8_dt.all().full_tensor().item() == 0
+
+    # Newly added in-place ops
+    ip_dt = b_dt.clone()
+    ip_ref = b.clone()
+    for op_name in ("square_", "floor_", "ceil_", "round_", "trunc_", "frac_", "sign_"):
+        d_tmp = b_dt.clone()
+        r_tmp = b.clone()
+        getattr(d_tmp, op_name)()
+        getattr(r_tmp, op_name)()
+        assert torch.allclose(d_tmp.full_tensor(), r_tmp, atol=1e-12), f"failed {op_name}"
+    ip_dt.square_()
+    ip_ref.square_()
+    assert torch.allclose(ip_dt.full_tensor(), ip_ref, atol=1e-12)
+
+    return {"rank": rank, "ok": True}
+
+
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed not available")
+def test_regression_b1_b2_b3_b6_b7_and_new_ops():
+    results = run_multiprocess(_review_b1_b2_b3_b6_b7_worker, world_size=3, timeout=120.0)
+    assert len(results) == 3
+    assert all(r["ok"] for r in results)
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression test for B4: autograd entry-by-entry parity
+# ---------------------------------------------------------------------------
+
+
+def _review_b4_autograd_worker(rank: int, world_size: int, method: str) -> dict:
+    from torch_sla import DSparseTensor, SparseTensor
+
+    mesh = _init_mesh("cpu", world_size)
+    n = 11
+    # Non-symmetric matrix so halo reverse-exchange is exercised properly.
+    rows, cols, vals = [], [], []
+    for i in range(n):
+        rows.append(i)
+        cols.append(i)
+        vals.append(4.0)
+        if i + 1 < n:
+            rows.append(i)
+            cols.append(i + 1)
+            vals.append(-1.25)
+        if i - 1 >= 0:
+            rows.append(i)
+            cols.append(i - 1)
+            vals.append(-0.75)
+    row_t = torch.tensor(rows, dtype=torch.int64)
+    col_t = torch.tensor(cols, dtype=torch.int64)
+    val_t = torch.tensor(vals, dtype=torch.float64)
+    A = SparseTensor(val_t, row_t, col_t, (n, n))
+    coords = _interleaved_coords(n) if method != "simple" else None
+    D = DSparseTensor.partition(A, mesh, partition_method=method, coords=coords)
+    A_dense = A.to_dense()
+
+    torch.manual_seed(123)
+    b0 = torch.randn(n, dtype=torch.float64)
+    y0 = torch.randn(n, dtype=torch.float64)
+    w0 = torch.randn(n, dtype=torch.float64)
+
+    def _gather_grad(local_b_grad: torch.Tensor) -> torch.Tensor:
+        # Each rank differentiates the global scalar wrt its owned entries of b,
+        # so summing rank-local grads reconstructs the full gradient.
+        g = local_b_grad.clone()
+        dist.all_reduce(g, op=dist.ReduceOp.SUM)
+        return g
+
+    # 1. Exact reviewer reproducer: (D.scatter(b) * 2.0).sum().full_tensor().backward()
+    b_dist = b0.clone().requires_grad_(True)
+    loss_d = (D.scatter(b_dist) * 2.0).sum().full_tensor()
+    loss_d.backward()
+    assert b_dist.grad is not None
+    b_ref = b0.clone().requires_grad_(True)
+    (b_ref * 2.0).sum().backward()
+    assert torch.allclose(_gather_grad(b_dist.grad), b_ref.grad, atol=1e-12)
+
+    # 2. Elementwise chain + mean + norm(2) + norm(1) + dot + full_tensor()
+    b_dist = b0.clone().requires_grad_(True)
+    y_dist = y0.clone().requires_grad_(True)
+    b_dt = D.scatter(b_dist)
+    y_dt = D.scatter(y_dist)
+    z_dt = 2.0 * b_dt - y_dt + (b_dt * b_dt + 1.0).sqrt()
+    loss_d = (
+        z_dt.mean().full_tensor()
+        + z_dt.norm().full_tensor()
+        + z_dt.norm(p=1).full_tensor()
+        + torch.dot(z_dt, y_dt).full_tensor()
+        + (z_dt.full_tensor() * w0).sum()
+    )
+    loss_d.backward()
+
+    b_ref = b0.clone().requires_grad_(True)
+    y_ref = y0.clone().requires_grad_(True)
+    z_ref = 2.0 * b_ref - y_ref + (b_ref * b_ref + 1.0).sqrt()
+    loss_r = (
+        z_ref.mean() + z_ref.norm() + z_ref.norm(p=1) + torch.dot(z_ref, y_ref) + (z_ref * w0).sum()
+    )
+    loss_r.backward()
+    assert torch.allclose(_gather_grad(b_dist.grad), b_ref.grad, atol=1e-11)
+    assert torch.allclose(_gather_grad(y_dist.grad), y_ref.grad, atol=1e-11)
+
+    # 3. Extremum (min / max / norm(inf)) with cross-rank ties
+    b_tie = torch.tensor(
+        [1.0, 5.0, -3.0, 2.0, 5.0, -3.0, 0.5, 4.0, -3.0, 5.0, 1.5], dtype=torch.float64
+    )
+    for fn_d, fn_r in [
+        (lambda x: x.max().full_tensor(), lambda x: x.max()),
+        (lambda x: x.min().full_tensor(), lambda x: x.min()),
+        (lambda x: x.norm(p=float("inf")).full_tensor(), lambda x: x.norm(p=float("inf"))),
+    ]:
+        bd = b_tie.clone().requires_grad_(True)
+        fn_d(D.scatter(bd)).backward()
+        br = b_tie.clone().requires_grad_(True)
+        fn_r(br).backward()
+        assert torch.allclose(_gather_grad(bd.grad), br.grad, atol=1e-12)
+
+    # 4. Product (including a zero entry on one rank)
+    b_prod = torch.arange(1, n + 1, dtype=torch.float64) * 0.25
+    b_prod[5] = 0.0
+    bd = b_prod.clone().requires_grad_(True)
+    D.scatter(bd).prod().full_tensor().backward()
+    br = b_prod.clone().requires_grad_(True)
+    br.prod().backward()
+    assert torch.allclose(_gather_grad(bd.grad), br.grad, atol=1e-11)
+
+    # 5. Distributed matvec D @ x_dt: gradients wrt BOTH x AND D.values
+    val_leaf = val_t.clone().requires_grad_(True)
+    D_grad = DSparseTensor.partition(
+        SparseTensor(val_leaf, row_t, col_t, (n, n)),
+        mesh,
+        partition_method=method,
+        coords=coords,
+    )
+    x_dist = b0.clone().requires_grad_(True)
+    r_dt = D_grad @ D_grad.scatter(x_dist)
+    loss_mv = (r_dt.full_tensor() * w0).sum()
+    loss_mv.backward()
+
+    x_ref = b0.clone().requires_grad_(True)
+    loss_mv_ref = ((A_dense @ x_ref) * w0).sum()
+    loss_mv_ref.backward()
+    assert torch.allclose(_gather_grad(x_dist.grad), x_ref.grad, atol=1e-11)
+    # Check global val_leaf.grad against reference: d(w^T A x)/d(A_ij) = w_i * x_j
+    assert val_leaf.grad is not None
+    expected_val_grad = w0[row_t] * b0[col_t]
+    assert torch.allclose(_gather_grad(val_leaf.grad), expected_val_grad, atol=1e-11)
+
+    # 6. requires_grad_ on a leaf owned-shard DTensor (including grad accumulation)
+    v_leaf = D.scatter(b0.clone()).requires_grad_(True)
+    assert v_leaf.requires_grad is True
+    (v_leaf * 3.0).sum().full_tensor().backward()
+    (v_leaf * 2.0).sum().full_tensor().backward()
+    assert v_leaf.grad is not None
+    assert torch.allclose(v_leaf.grad.full_tensor(), torch.full((n,), 5.0, dtype=torch.float64))
+
+    # 7. In-place op with requires_grad=True fails loudly (no silent grad loss)
+    b_rg = D.scatter(b0.clone().requires_grad_(True))
+    with pytest.raises(RuntimeError, match="In-place"):
+        b_rg += 1.0
+
+    return {"rank": rank, "ok": True}
+
+
+@pytest.mark.parametrize("method", ["simple", "rcb"])
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed not available")
+def test_regression_b4_autograd_uneven_and_nonmonotone(method: str):
+    results = run_multiprocess(
+        _review_b4_autograd_worker, world_size=3, args=(method,), timeout=120.0
+    )
+    assert len(results) == 3
+    assert all(r["ok"] for r in results)
+
+
+def test_regression_b5_dtensor_version_compat():
+    from torch_sla.distributed._owned_dtensor import (
+        DTENSOR_AVAILABLE,
+        DTensor,
+        Partial,
+        Replicate,
+        Shard,
+    )
+
+    assert DTENSOR_AVAILABLE is True
+    assert DTensor is not None
+    assert Shard is not None
+    assert Replicate is not None
+    assert Partial is not None
 
 
 if __name__ == "__main__":

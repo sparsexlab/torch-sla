@@ -66,7 +66,7 @@ class Partition:
         :meth:`DSparseTensor.to` so halo exchange tensors live alongside
         the local matrix data.
         """
-        return Partition(
+        out = Partition(
             partition_id=self.partition_id,
             local_nodes=self.local_nodes.to(device),
             owned_nodes=self.owned_nodes.to(device),
@@ -79,6 +79,10 @@ class Partition:
             global_to_local=self.global_to_local.to(device),
             local_to_global=self.local_to_global.to(device),
         )
+        part_key = getattr(self, "_part_key", None)
+        if part_key is not None:
+            out._part_key = part_key
+        return out
 
 
 def partition_graph_metis(

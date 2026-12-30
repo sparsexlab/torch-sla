@@ -45,13 +45,33 @@ Scatter / gather 在全局向量与分片布局之间来回搬运:
    r = (d - D @ d).full_tensor() # elementwise ops preserve owned-node order
 
 ``scatter``、``D @ x``、``solve`` 和 ``nonlinear_solve`` 返回的 owned-shard
-``DTensor`` 在每个 rank 上都携带分区的全局 ``owned_nodes`` 映射以及真实的全局
-``.shape``。逐元素运算（同一分区向量之间或与标量的二元运算、一元运算及原地运算）
-都会保留 owned-node 布局，因此即使在不均匀分片或非单调分区（``rcb`` /
-``hilbert`` / ``metis``）下，``.full_tensor()`` 也能按全局节点顺序还原向量。
-同时支持精确的全向量标量归约（``sum``、``mean``、``norm``、``dot``、``vdot``、
-``min``、``max``、``prod``、``any``、``all``）；任何破坏 1-D owned-node 布局的
-操作（reshape、索引、切片、非标量归约或混用不同分区的向量）都会明确报错。
+``DTensor`` 在每个 rank 上都携带分区的全局 ``owned_nodes`` 映射、跨 rank
+确定性分区指纹以及真实的全局 ``.shape``\ （已在 PyTorch 2.1 至 2.16 上验证）。
+逐元素运算（同一分区向量之间或与标量的二元运算、一元运算及原地运算）都会保留
+owned-node 布局，因此即使在不均匀分片或非单调分区（``rcb`` / ``hilbert`` /
+``metis``）下，``.full_tensor()`` 也能按全局节点顺序还原向量。
+
+* **全局标量归约：** ``sum``、``nansum``、``mean``、``norm`` /
+  ``linalg.norm`` / ``linalg.vector_norm``、``dot`` / ``inner`` / ``@``、
+  ``vdot``、``min`` / ``amin``、``max`` / ``amax``、``prod``、``any``、
+  ``all`` 与 ``count_nonzero`` 返回携带精确全局值的 0 维
+  ``DTensor[Replicate()]``\ （因此 ``.to_local()`` 返回全局标量，而非像
+  ``0.5.2`` 那样返回各 rank 的局部部分和）。``equal`` 与 ``allclose`` 返回
+  全局 Python ``bool``。
+* **自动求导：** 允许列表内的逐元素运算、标量归约、``.full_tensor()``、
+  ``D @ x`` 及 ``requires_grad_()`` 均端到端保留梯度。在开启 autograd 且
+  ``requires_grad=True`` 时，原地运算会明确抛出 ``RuntimeError`` 而不会静默
+  丢失梯度。
+* **复数实部与虚部：** 复数张量上的 ``.real`` / ``torch.real`` 与 ``.imag`` /
+  ``torch.imag`` 返回连续拷贝而非视图。
+* **严格失败关闭（fail-closed）：** 不在允许列表内的操作即使在均匀
+  ``simple`` 分片上也会抛出 ``NotImplementedError``、``ValueError`` 或
+  ``RuntimeError``\ （包括 ``reshape`` / ``view`` / ``unsqueeze``、索引与切片、
+  ``cat`` / ``stack``、``keepdim=True``、``min``/``max(dim=...)``、
+  ``argmax`` / ``argmin``、``flip`` / ``roll`` / ``cumsum`` / ``sort`` /
+  ``topk`` / ``outer``、``out=``、``detach_()``、``bool()``、跨设备
+  ``.to()`` / ``.cuda()`` / ``.cpu()`` 以及混用不同分区的向量）。若需执行通用
+  张量或 FSDP/TP 操作，请先调用 ``.full_tensor()`` 或 ``.to_local()``。
 
 分布式求解与语法糖 API
 ----------------------
