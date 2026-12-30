@@ -679,7 +679,7 @@ class DSparseTensor:
         if isinstance(self._spec.placement, BatchShard):
             placement = self._spec.placement
             local_vals = self._local_tensor.values.contiguous()
-            if self._spec.mesh is None or not (DIST_AVAILABLE and dist.is_initialized()):
+            if not (DIST_AVAILABLE and dist.is_initialized()):
                 full_vals = local_vals
             else:
                 world = dist.get_world_size()
