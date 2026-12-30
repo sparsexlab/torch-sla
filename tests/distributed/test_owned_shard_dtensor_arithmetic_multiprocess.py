@@ -1037,9 +1037,10 @@ def _review_b4_autograd_worker(rank: int, world_size: int, method: str) -> dict:
     with pytest.raises(RuntimeError, match="In-place"):
         c_no_grad += b_rg.sum()
 
-    # 8. R1: Replicated 0-D scalar (Replicate, Partial, plain 0-D Tensor; left/right,
-    # ternary, keyword, and 1-step CG) combined with owned-shard vector.
-    from torch_sla.distributed._owned_dtensor import DTensor, Partial
+    # 8. R1: Replicated 0-D scalar (Replicate, Partial; left/right,
+    # ternary, keyword, and 1-step CG) combined with owned-shard vector;
+    # F1: plain 0-D torch.Tensor with requires_grad=True raises RuntimeError.
+    from torch_sla.distributed._owned_dtensor import DTensor, Partial, Replicate
 
     def _gather_cgrad(g: torch.Tensor) -> torch.Tensor:
         out = g.clone()
@@ -1055,18 +1056,12 @@ def _review_b4_autograd_worker(rank: int, world_size: int, method: str) -> dict:
         yp = torch.randn(n_p, dtype=torch.float64)
         wp = torch.randn(n_p, dtype=torch.float64)
 
-        # R1 expressions: x/norm, x-mean, x*sum, sum*x, plain 0-D full_tensor(),
-        # keyword forms, ternary where/lerp
+        # R1 expressions: x/norm, x-mean, x*sum, sum*x, keyword forms, ternary where/lerp
         r1_cases = [
             ("x/norm", lambda x, y: x / x.norm(), lambda x, y: x / x.norm()),
             ("x-mean", lambda x, y: x - x.mean(), lambda x, y: x - x.mean()),
             ("x*sum", lambda x, y: x * x.sum(), lambda x, y: x * x.sum()),
             ("sum*x", lambda x, y: x.sum() * x, lambda x, y: x.sum() * x),
-            (
-                "x/norm_plain0d",
-                lambda x, y: x / x.norm().full_tensor(),
-                lambda x, y: x / x.norm(),
-            ),
             ("kw_mul", lambda x, y: x.mul(other=x.sum()), lambda x, y: x.mul(other=x.sum())),
             (
                 "kw_add",
@@ -1095,15 +1090,41 @@ def _review_b4_autograd_worker(rank: int, world_size: int, method: str) -> dict:
                 _gather_cgrad(bd.grad), br.grad, atol=1e-10
             ), f"R1 {cname} failed on method={method}"
 
-        # R1: Replicated plain 0-D leaf parameter `lam * x`
-        lam_d = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
-        bd = bp.clone().requires_grad_(True)
-        ((lam_d * Dp.scatter(bd)).full_tensor() * wp).sum().backward()
-        lam_r = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
-        br = bp.clone().requires_grad_(True)
-        ((lam_r * br) * wp).sum().backward()
-        assert torch.allclose(lam_d.grad, lam_r.grad, atol=1e-11)
-        assert torch.allclose(_gather_cgrad(bd.grad), br.grad, atol=1e-11)
+        # R1: Explicitly wrapped replicated 0-D leaf parameter `DTensor.from_local(lam, mesh, [Replicate()])`
+        for swapped in (False, True):
+            lam_d = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+            lam_dt = DTensor.from_local(lam_d, mesh, [Replicate()], run_check=False)
+            bd = bp.clone().requires_grad_(True)
+            xd = Dp.scatter(bd)
+            expr_d = (xd * lam_dt) if swapped else (lam_dt * xd)
+            (expr_d.full_tensor() * wp).sum().backward()
+            lam_r = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+            br = bp.clone().requires_grad_(True)
+            ((br * lam_r if swapped else lam_r * br) * wp).sum().backward()
+            assert torch.allclose(lam_d.grad, lam_r.grad, atol=1e-11)
+            assert torch.allclose(_gather_cgrad(bd.grad), br.grad, atol=1e-11)
+
+        # F1: Plain 0-D torch.Tensor with requires_grad=True raises RuntimeError on distributed mesh
+        bd_f1 = bp.clone().requires_grad_(True)
+        x_f1 = Dp.scatter(bd_f1)
+        with pytest.raises(RuntimeError, match="plain 0-D torch.Tensor"):
+            _ = x_f1 / x_f1.norm().full_tensor()
+        with pytest.raises(RuntimeError, match="plain 0-D torch.Tensor"):
+            _ = x_f1.to_local().sum() * x_f1
+        lam_plain = torch.tensor(float(rank + 1), dtype=torch.float64, requires_grad=True)
+        with pytest.raises(RuntimeError, match="plain 0-D torch.Tensor"):
+            _ = lam_plain * x_f1
+        with pytest.raises(RuntimeError, match="plain 0-D torch.Tensor"):
+            _ = x_f1 * lam_plain
+        # Plain 0-D with requires_grad=False or under torch.no_grad() remains allowed
+        lam_ng = torch.tensor(2.5, dtype=torch.float64, requires_grad=False)
+        assert torch.allclose((lam_ng * x_f1).full_tensor(), 2.5 * bp, atol=1e-11)
+        with torch.no_grad():
+            assert torch.allclose(
+                (lam_plain * x_f1.detach()).to_local(),
+                float(rank + 1) * x_f1.detach().to_local(),
+                atol=1e-11,
+            )
 
         # R1: Partial("sum") 0-D DTensor combined with owned-shard vector (left & right)
         for swapped in (False, True):
@@ -1244,6 +1265,63 @@ def test_regression_r4_mesh_none_no_collective_deadlock(tmp_path):
     )
     assert len(results) == 2
     assert all(r["ok"] for r in results)
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression test for F1: asymmetric plain 0-D requires_grad fails fast
+#    (never hangs), while single-process (world_size=1) allows plain 0-D
+# ---------------------------------------------------------------------------
+
+
+def _review_f1_asym_worker(rank: int, world_size: int) -> dict:
+    from torch_sla import DSparseTensor, SparseTensor
+
+    mesh = _init_mesh("cpu", world_size)
+    n = 10
+    A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
+    D = DSparseTensor.partition(A, mesh, partition_method="simple")
+    b0 = torch.arange(1, n + 1, dtype=torch.float64)
+    lam = torch.tensor(2.5, dtype=torch.float64, requires_grad=(rank == 0))
+    loss = (lam * D.scatter(b0)).sum().full_tensor()
+    if loss.requires_grad:
+        loss.backward()
+    return {"rank": rank}
+
+
+def _review_f1_single_proc_worker(rank: int, world_size: int) -> dict:
+    from torch_sla import DSparseTensor, SparseTensor
+
+    mesh = _init_mesh("cpu", world_size)
+    n = 10
+    A = SparseTensor.tridiagonal(n, diag=4.0, off_diag=-1.0)
+    D = DSparseTensor.partition(A, mesh, partition_method="simple")
+    torch.manual_seed(0)
+    b0 = torch.randn(n, dtype=torch.float64)
+    w0 = torch.randn(n, dtype=torch.float64)
+    lam = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+    bd = b0.clone().requires_grad_(True)
+    ((lam * D.scatter(bd)).full_tensor() * w0).sum().backward()
+
+    lam_r = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+    br = b0.clone().requires_grad_(True)
+    ((lam_r * br) * w0).sum().backward()
+    assert torch.allclose(lam.grad, lam_r.grad, atol=1e-12)
+    assert torch.allclose(bd.grad, br.grad, atol=1e-12)
+    return {"rank": rank, "ok": True}
+
+
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed not available")
+def test_regression_f1_plain_scalar_asymmetric_no_hang_and_single_proc():
+    # On world_size=2 with requires_grad=(rank==0), rank 0 must fail loudly
+    # in forward with RuntimeError and the harness must tear down quickly
+    # (AssertionError with RuntimeError, NOT TimeoutError).
+    with pytest.raises(AssertionError, match="plain 0-D torch.Tensor"):
+        run_multiprocess(_review_f1_asym_worker, world_size=2, timeout=15.0)
+
+    # On a single-process mesh (world_size=1, consistent with R4), there is no
+    # placement ambiguity so plain 0-D requires_grad=True scalars succeed.
+    res = run_multiprocess(_review_f1_single_proc_worker, world_size=1, timeout=30.0)
+    assert len(res) == 1 and res[0]["ok"]
 
 
 def test_regression_b5_dtensor_version_compat():

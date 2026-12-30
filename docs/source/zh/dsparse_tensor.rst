@@ -63,13 +63,24 @@ PyTorch ``>=2.2``\ （引入 ``torch.distributed.device_mesh``）；
   ``DTensor[Replicate()]``\ （因此 ``.to_local()`` 返回全局标量，而非像
   ``0.5.2`` 那样返回各 rank 的局部部分和）。``equal`` 与 ``allclose`` 返回
   全局 Python ``bool``。
-* **自动求导（仅一阶、需全 rank 集体调用）：** 允许列表内的逐元素运算、复制标量
-  与分片向量运算、标量归约、``.full_tensor()``、``D @ x`` 及
-  ``requires_grad_()`` 均保留一阶梯度。``backward()`` 必须在所有 rank 上集体调用
-  （仅在部分 rank 上调用会在反向集合通信处挂起）；二阶求导
-  （``create_graph=True``）会抛出 ``RuntimeError``；开启 autograd 且任一操作数
-  ``requires_grad=True`` 时，原地运算会明确抛出 ``RuntimeError`` 而不会静默
-  丢失梯度。
+* **自动求导（仅一阶、需全 rank 集体调用）：** 允许列表内的逐元素运算、0 维
+  ``DTensor[Replicate()]`` / ``DTensor[Partial]`` 标量与分片向量运算、标量归约、
+  ``.full_tensor()``、``D @ x`` 及 ``requires_grad_()`` 均保留一阶梯度。
+  ``backward()`` 必须在所有 rank 上集体调用（仅在部分 rank 上调用会在反向集合
+  通信处挂起）；二阶求导（``create_graph=True``）会抛出 ``RuntimeError``；
+  开启 autograd 且任一操作数 ``requires_grad=True`` 时，原地运算会明确抛出
+  ``RuntimeError`` 而不会静默丢失梯度。
+* **分布式 mesh 上拒绝需要梯度的普通 0 维张量：** 在分布式 mesh
+  （``world_size > 1``）且开启 autograd 时，将 owned-shard ``DTensor`` 与
+  ``requires_grad=True`` 的普通 0 维 ``torch.Tensor`` 混用会在前向抛出
+  ``RuntimeError``，因为普通张量不携带 placement 信息（无法区分全局复制还是
+  rank 本地）。在 ``0.5.2`` 的均匀 ``simple`` 分片上，普通 0 维叶子标量曾可运行并
+  返回各 rank 局部梯度，因此属于行为变更：请保持归约结果为 ``DTensor``\
+  （例如使用 ``x / x.norm()`` 而非 ``x / x.norm().full_tensor()``），或使用
+  ``DTensor.from_local(s, mesh, [Replicate()])`` 显式包装全局复制的可微标量，
+  或对 rank 本地标量在 ``.to_local()`` 上运算。Python 标量、
+  ``requires_grad=False`` 的普通 0 维张量、``torch.no_grad()`` 以及单进程
+  （``world_size == 1`` / ``mesh=None``）mesh 仍正常支持。
 * **复数实部与虚部：** 复数张量上的 ``.real`` / ``torch.real`` 与 ``.imag`` /
   ``torch.imag`` 返回连续拷贝而非视图。
 * **严格失败关闭（fail-closed）：** 不在允许列表内的操作即使在均匀

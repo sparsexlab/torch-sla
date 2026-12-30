@@ -69,13 +69,27 @@ shard sizes and non-monotone partitions (``rcb`` / ``hilbert`` / ``metis``).
   a rank-local partial value, unlike ``0.5.2``). ``equal`` and ``allclose``
   return a global Python ``bool``.
 * **Autograd (first-order, collective):** first-order gradients are preserved
-  through allowlisted elementwise ops, replicated scalar-with-vector ops,
-  scalar reductions, ``.full_tensor()``, ``D @ x``, and ``requires_grad_()``.
-  ``backward()`` must be called collectively on all ranks (calling it on a
-  subset of ranks hangs on backward collectives); double backward
-  (``create_graph=True``) raises ``RuntimeError``; and in-place ops when any
-  operand has ``requires_grad=True`` raise ``RuntimeError`` under autograd
-  rather than silently losing gradients.
+  through allowlisted elementwise ops, 0-D ``DTensor[Replicate()]`` /
+  ``DTensor[Partial]`` scalar-with-vector ops, scalar reductions,
+  ``.full_tensor()``, ``D @ x``, and ``requires_grad_()``. ``backward()`` must
+  be called collectively on all ranks (calling it on a subset of ranks hangs on
+  backward collectives); double backward (``create_graph=True``) raises
+  ``RuntimeError``; and in-place ops when any operand has
+  ``requires_grad=True`` raise ``RuntimeError`` under autograd rather than
+  silently losing gradients.
+* **Plain 0-D differentiable scalars rejected on distributed meshes:** on a
+  distributed mesh (``world_size > 1``) with autograd enabled, combining an
+  owned-shard ``DTensor`` with a plain 0-D ``torch.Tensor`` that has
+  ``requires_grad=True`` raises ``RuntimeError`` in forward because a plain
+  tensor carries no placement (replicated vs. rank-local). On ``0.5.2`` with
+  even ``simple`` shards a plain 0-D leaf scalar did work and returned a
+  per-rank partial gradient, so this is a behaviour change: keep reduction
+  results as ``DTensor``\ s (``x / x.norm()``, not
+  ``x / x.norm().full_tensor()``), wrap a replicated differentiable scalar
+  explicitly with ``DTensor.from_local(s, mesh, [Replicate()])``, or work on
+  ``.to_local()`` for rank-local values. Python scalars, plain 0-D tensors
+  with ``requires_grad=False``, ``torch.no_grad()``, and single-process
+  (``world_size == 1`` / ``mesh=None``) meshes remain supported.
 * **Complex parts:** ``.real`` / ``torch.real`` and ``.imag`` / ``torch.imag``
   return contiguous copies on complex vectors.
 * **Strict fail-closed behaviour:** operations outside the allowlist raise

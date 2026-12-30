@@ -224,7 +224,7 @@ def compute_part_key_from_ids(partition_ids: torch.Tensor, world_size: int) -> b
         from scipy.sparse import coo_matrix
 
         pids_np = pids.numpy()
-        ones = np.empty(min(chunk, n), dtype=np.int8)
+        ones = np.ones(min(chunk, n), dtype=np.int8)
         local_cols = np.arange(min(chunk, n), dtype=np.int32)
         for start in range(0, n, chunk):
             end = min(start + chunk, n)
@@ -1542,8 +1542,24 @@ if DTENSOR_AVAILABLE and DTensor is not None:
                 )
             if isinstance(arg, torch.Tensor):
                 if arg.ndim == 0:
-                    if torch.is_grad_enabled() and arg.requires_grad:
-                        return _BroadcastScalarToShardFn.apply(arg, ref._spec.mesh)
+                    if (
+                        torch.is_grad_enabled()
+                        and arg.requires_grad
+                        and _is_distributed_mesh(ref._spec.mesh)
+                    ):
+                        raise RuntimeError(
+                            f"Operation {func} cannot combine an owned-shard "
+                            f"DTensor with a plain 0-D torch.Tensor that "
+                            f"requires grad on a distributed mesh because a "
+                            f"plain tensor carries no placement (replicated vs. "
+                            f"rank-local). Keep reduction results as DTensors "
+                            f"(e.g. x / x.norm() instead of "
+                            f"x / x.norm().full_tensor()), wrap a replicated "
+                            f"differentiable scalar explicitly with "
+                            f"DTensor.from_local(s, mesh, [Replicate()]), or "
+                            f"operate on .to_local() slices for rank-local "
+                            f"scalars."
+                        )
                     return arg
                 raise RuntimeError(
                     f"Operation {func} cannot combine an owned-shard DTensor "

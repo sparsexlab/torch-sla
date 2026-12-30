@@ -59,13 +59,29 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     on e.g. `b_dt.sum()` now returns the global scalar rather than a rank-local
     partial sum.
   - **Autograd (first-order, collective):** first-order gradients are preserved
-    through allowlisted elementwise operations, replicated scalar-with-vector
-    operations, scalar reductions, `.full_tensor()`, `D @ x`, and
-    `requires_grad_()`. `backward()` must be called collectively on all ranks
-    (calling it on a subset of ranks hangs on backward collectives), double
-    backward (`create_graph=True`) raises `RuntimeError`, and in-place
-    operations on owned-shard vectors when any operand has `requires_grad=True`
-    raise `RuntimeError` under autograd instead of silently losing gradients.
+    through allowlisted elementwise operations, replicated/partial 0-D
+    `DTensor` scalar-with-vector operations, scalar reductions,
+    `.full_tensor()`, `D @ x`, and `requires_grad_()`. `backward()` must be
+    called collectively on all ranks (calling it on a subset of ranks hangs on
+    backward collectives), double backward (`create_graph=True`) raises
+    `RuntimeError`, and in-place operations on owned-shard vectors when any
+    operand has `requires_grad=True` raise `RuntimeError` under autograd
+    instead of silently losing gradients.
+  - **Plain 0-D `torch.Tensor` scalars with `requires_grad=True` rejected on
+    distributed meshes:** with autograd enabled on a distributed mesh
+    (`world_size > 1`), combining an owned-shard `DTensor` with a plain 0-D
+    `torch.Tensor` that has `requires_grad=True` now raises `RuntimeError` in
+    the forward pass because a plain tensor carries no placement (replicated
+    vs. rank-local). On `0.5.2` with even `simple` shards, a plain 0-D leaf
+    scalar did work and returned a per-rank partial gradient
+    (`DTensor[Partial(sum)]`), so this is a behaviour change. Use one of three
+    alternatives: (1) keep reduction outputs as `DTensor`s (`x / x.norm()`,
+    not `x / x.norm().full_tensor()`), (2) wrap a replicated differentiable
+    scalar explicitly as `DTensor.from_local(s, mesh, [Replicate()])`, or (3)
+    work on `.to_local()` for rank-local values. Python scalars, plain 0-D
+    tensors with `requires_grad=False`, `torch.no_grad()`, and single-process
+    (`world_size == 1` / `mesh=None`) meshes continue to accept plain 0-D
+    tensors.
   - **Complex `.real` / `.imag`:** return contiguous owned-shard copies on
     complex vectors (rather than views).
   - **PyTorch DTensor version compatibility:** `_OwnedShardDTensor` itself is

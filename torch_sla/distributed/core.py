@@ -623,13 +623,23 @@ class DSparseTensor:
         The returned vector preserves its global ``.shape``, owned-node
         partition metadata, and first-order autograd across allowlisted
         elementwise arithmetic (binary ops with vectors from the same
-        partition or scalars, unary ops, and in-place variants when no
-        operand requires grad under autograd; ``backward()`` must be called
-        collectively on all ranks; double backward raises ``RuntimeError``)
-        and supports exact scalar reductions (``sum``, ``nansum``, ``mean``,
-        ``norm``, ``dot``, ``inner``, ``vdot``, ``min``, ``max``, ``amin``,
-        ``amax``, ``prod``, ``any``, ``all``, ``count_nonzero``) for uneven
-        shard sizes and non-monotone partitions. Operations that would break
+        partition, Python scalars, plain 0-D tensors with
+        ``requires_grad=False``, or 0-D ``DTensor[Replicate()]`` /
+        ``DTensor[Partial]`` scalars; unary ops; and in-place variants when
+        no operand requires grad under autograd; ``backward()`` must be
+        called collectively on all ranks; double backward raises
+        ``RuntimeError``) and supports exact scalar reductions (``sum``,
+        ``nansum``, ``mean``, ``norm``, ``dot``, ``inner``, ``vdot``,
+        ``min``, ``max``, ``amin``, ``amax``, ``prod``, ``any``, ``all``,
+        ``count_nonzero``) for uneven shard sizes and non-monotone
+        partitions. On a distributed mesh with autograd enabled, combining an
+        owned-shard vector with a plain 0-D ``torch.Tensor`` that has
+        ``requires_grad=True`` raises ``RuntimeError`` because a plain tensor
+        carries no placement (replicated vs. rank-local): keep reduction
+        results as ``DTensor`` objects (``x / x.norm()``, not
+        ``x / x.norm().full_tensor()``), wrap a replicated differentiable
+        scalar with ``DTensor.from_local(s, mesh, [Replicate()])``, or work
+        on ``.to_local()`` for rank-local values. Operations that would break
         the 1-D owned-node layout (reshapes, indexing, slicing,
         ``keepdim=True`` reductions, ``out=`` arguments, or mixing different
         partitions) raise loudly.
